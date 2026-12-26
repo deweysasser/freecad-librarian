@@ -236,7 +236,8 @@ func (u *upload) rename(target *os.Root, name string, flags uint) error {
 	if err := unix.Renameat2(int(from.Fd()), u.tmp, int(to.Fd()), name, flags); err != nil {
 		return os.NewSyscallError("renameat2", err)
 	}
-	return to.Sync()
+	_ = to.Sync() // an error here must not look as if nothing was moved
+	return nil
 }
 
 // create gives the upload its name if that is free, and otherwise removes it.
