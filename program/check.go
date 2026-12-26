@@ -120,7 +120,7 @@ func checkBatch(ctx context.Context, client *convert.Client, root *os.Root, batc
 		last = time.Now()
 		results <- *d
 	}
-	err := client.Batch(ctx, requests(root, batch, pending, finish), finish)
+	err := client.Batch(ctx, requests(ctx, root, batch, pending, finish), finish)
 	for _, p := range batch {
 		if pending[p] != nil {
 			finish(convert.Reply{ID: p, Reason: "failed", Detail: fmt.Sprintf("the batch broke off: %v", err)})
@@ -129,10 +129,10 @@ func checkBatch(ctx context.Context, client *convert.Client, root *os.Root, batc
 }
 
 // requests opens each design's files only while that design is being converted.
-func requests(root *os.Root, batch []string, pending map[string]*checked, finish func(convert.Reply)) iter.Seq[convert.Request] {
+func requests(ctx context.Context, root *os.Root, batch []string, pending map[string]*checked, finish func(convert.Reply)) iter.Seq[convert.Request] {
 	return func(yield func(convert.Request) bool) {
 		for _, p := range batch {
-			files, more, err := openDesign(root, p, pending[p])
+			files, more, err := openDesign(ctx, root, p, pending[p])
 			if err != nil {
 				finish(convert.Reply{ID: p, Reason: "failed", Detail: err.Error()})
 				continue
@@ -146,7 +146,7 @@ func requests(root *os.Root, batch []string, pending map[string]*checked, finish
 	}
 }
 
-func openDesign(root *os.Root, p string, d *checked) (files []convert.File, closeAll func(), err error) {
+func openDesign(ctx context.Context, root *os.Root, p string, d *checked) (files []convert.File, closeAll func(), err error) {
 	var opened []*os.File
 	closeAll = func() {
 		for _, f := range opened {
@@ -158,7 +158,7 @@ func openDesign(root *os.Root, p string, d *checked) (files []convert.File, clos
 			closeAll()
 		}
 	}()
-	paths, missing, err := fcstd.Closure(root, p)
+	paths, missing, err := fcstd.Closure(ctx, root, p)
 	if err != nil {
 		return nil, nil, err
 	}

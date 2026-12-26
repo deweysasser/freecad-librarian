@@ -37,7 +37,7 @@ func closure(t *testing.T, dir, main string) (files, missing []string, err error
 	root, err := os.OpenRoot(dir)
 	require.NoError(t, err)
 	defer root.Close()
-	return Closure(root, main)
+	return Closure(t.Context(), root, main)
 }
 
 func TestClosure(t *testing.T) {
