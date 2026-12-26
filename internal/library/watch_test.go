@@ -95,7 +95,7 @@ func TestWatchMovedFolder(t *testing.T) {
 	l.indexed("moved/b/Jar v1.FCStd", "4")
 }
 
-// Without files in them, only the watches can tell of these.
+// An empty folder that moves changes no file, so nothing but its watch makes the library look.
 func TestWatchMovedEmptyFolder(t *testing.T) {
 	l := newLib(t)
 	l.write("Hook.FCStd", "1")
@@ -104,6 +104,8 @@ func TestWatchMovedEmptyFolder(t *testing.T) {
 	l.indexed("Hook.FCStd", "1")
 	l.rename("a", "moved")
 	time.Sleep(300 * time.Millisecond)
+	l.write("moved/b/Hook.FCStd", "1")
+	l.indexed("moved/b/Hook.FCStd", "1")
 	require.NoError(t, os.MkdirAll(filepath.Join(l.dir, "a/b"), 0o755))
 	time.Sleep(300 * time.Millisecond)
 	l.write("moved/b/Jar v1.FCStd", "1")
