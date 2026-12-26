@@ -282,6 +282,15 @@ func TestSearch(t *testing.T) {
 	assert.Equal(t, ErrBadQuery, err)
 }
 
+// A name that is not UTF-8 keeps its case, and the note's text must not.
+func TestSearchNoteWithOddName(t *testing.T) {
+	l := newLib(t)
+	note := entry("Jar\xff.md")
+	note.Text = "TALL"
+	l.replace(l.ann, entry("Jar\xff.FCStd"), note)
+	assert.Len(t, l.found(l.ann, Query{Words: []string{"tall"}}), 1)
+}
+
 func TestCursor(t *testing.T) {
 	for _, sort := range []string{SortRecent, SortName} {
 		l := newLib(t)

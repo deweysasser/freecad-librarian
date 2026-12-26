@@ -46,12 +46,25 @@ CREATE TABLE files (
 	design      TEXT,             -- NULL when it matches none
 	made_from   TEXT REFERENCES files (id) ON DELETE SET NULL, -- the version of an export or note
 	current     INTEGER NOT NULL, -- the design's highest version
-	owner_only  INTEGER NOT NULL, -- it may belong to another design: never shared
+	home        TEXT NOT NULL,    -- the first design an export or note was on, as folder/key, or ''
+	doubtful    INTEGER NOT NULL, -- its name has fitted another design as well; this never goes away
+	owner_only  INTEGER NOT NULL, -- never shared: doubtful, or not on its first design
 	UNIQUE (account, path),
 	FOREIGN KEY (account, design) REFERENCES designs (account, id)
 ) STRICT;
 CREATE INDEX files_design ON files (design);
 CREATE INDEX files_made_from ON files (made_from);
+
+-- What is remembered of an export or note that has vanished, in case it returns or has moved.
+CREATE TABLE vanished_files (
+	account  TEXT NOT NULL REFERENCES accounts (id),
+	path     TEXT NOT NULL,
+	sha256   TEXT NOT NULL,
+	home     TEXT NOT NULL,
+	doubtful INTEGER NOT NULL,
+	vanished INTEGER NOT NULL,
+	PRIMARY KEY (account, path, sha256)
+) STRICT, WITHOUT ROWID;
 
 -- The contents of vanished versions, to know a renamed design by.
 CREATE TABLE vanished_versions (

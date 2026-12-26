@@ -39,9 +39,9 @@ type Entry struct {
 
 // place is where a file belongs.
 type place struct {
-	design    *group // nil if nowhere
-	from      string // path of the version an export or note belongs to
-	ownerOnly bool
+	design   *group // nil if nowhere
+	from     string // path of the version an export or note belongs to
+	doubtful bool   // the name fits another design as well
 }
 
 // group is a design as its files describe it.
@@ -96,6 +96,22 @@ func (s *Store) Replace(ctx context.Context, account string, entries []Entry) (c
 type indexed struct {
 	id, path, kind, sha256, design string
 	size, modified                 int64
+	past
+}
+
+// past is what matching an export or note must not forget: visibility may only narrow when
+// the files around it change. See the columns of the same names.
+type past struct {
+	home     string
+	doubtful bool
+}
+
+// and joins what is remembered of one file in several places.
+func (p past) and(q past) past {
+	return past{
+		home:     cmp.Or(p.home, q.home),
+		doubtful: p.doubtful || q.doubtful || p.home != "" && q.home != "" && p.home != q.home,
+	}
 }
 
 // indexOf is an account's files by path.
@@ -107,9 +123,9 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 	if known == 0 {
 		return nil, ErrNotFound
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, path, kind, sha256, ifnull(design, ''), size, modified FROM files WHERE account = ?`, account)
+	rows, err := tx.QueryContext(ctx, `SELECT id, path, kind, sha256, ifnull(design, ''), size, modified, home, doubtful FROM files WHERE account = ?`, account)
 	files, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
-		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.design, &f.size, &f.modified)
+		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.design, &f.size, &f.modified, &f.home, &f.doubtful)
 		return f, err
 	})
 	had := map[string]indexed{}
@@ -117,6 +133,35 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 		had[f.path] = f
 	}
 	return had, err
+}
+
+// pastOf finds what is remembered of each file that is new to the index: a file that was at
+// its path, or one of the same name and content that is or was in any folder. An owner who
+// renames a file starts it afresh.
+func pastOf(ctx context.Context, tx *sql.Tx, account string, had map[string]indexed) (func(Entry) past, error) {
+	type content struct{ name, sha256 string }
+	contentOf := func(p, sha256 string) content { return content{names.Key(path.Base(p)), sha256} }
+	byPath, byContent := map[string]past{}, map[content]past{}
+	for _, f := range had {
+		c := contentOf(f.path, f.sha256)
+		byContent[c] = byContent[c].and(f.past)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT path, sha256, home, doubtful FROM vanished_files WHERE account = ?`, account)
+	gone, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
+		err = rows.Scan(&f.path, &f.sha256, &f.home, &f.doubtful)
+		return f, err
+	})
+	for _, f := range gone {
+		c := contentOf(f.path, f.sha256)
+		byContent[c] = byContent[c].and(f.past)
+		byPath[f.path] = byPath[f.path].and(f.past)
+	}
+	return func(e Entry) past {
+		if f, ok := had[e.Path]; ok {
+			return f.past
+		}
+		return byPath[e.Path].and(byContent[contentOf(e.Path, e.SHA256)])
+	}, err
 }
 
 func same(had map[string]indexed, entries []Entry) bool {
@@ -160,6 +205,7 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 		})
 	}
 
+	matcher := names.NewMatcher(versions)
 	for _, e := range entries {
 		if e.Kind == KindDesign {
 			continue
@@ -179,11 +225,11 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 		if e.Kind == KindConflict {
 			item.Stem = original
 		}
-		m, ok := names.MatchExport(item, versions, e.Kind == KindNote || ext == ".md")
+		m, ok := matcher.Match(item, e.Kind == KindNote || ext == ".md")
 		if !ok {
 			continue
 		}
-		p := place{ownerOnly: m.OwnerOnly}
+		p := place{doubtful: m.OwnerOnly}
 		if m.DesignStem != nil {
 			p.design, p.from = places[m.DesignStem.ID].design, m.DesignStem.ID
 		} else {
@@ -194,6 +240,9 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 	}
 	return groups, places, nil
 }
+
+// home names a design in the way files.home does. A key has no slash.
+func (g *group) home() string { return g.folder + "/" + g.key }
 
 // newestFirst orders versions of one design: the highest first, then the last saved.
 func newestFirst(stemA, stemB string, savedA, savedB time.Time) int {
@@ -221,6 +270,20 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 		return err
 	}
 
+	if err := exec(`DELETE FROM vanished_files WHERE account = ? AND vanished < ?`, account, limit); err != nil {
+		return err
+	}
+	remembered, err := pastOf(ctx, tx, account, had)
+	if err != nil {
+		return err
+	}
+
+	earlier := map[string][]indexed{} // versions by design ID
+	for _, f := range had {
+		if f.kind == KindDesign {
+			earlier[f.design] = append(earlier[f.design], f)
+		}
+	}
 	ids := map[string]string{} // file IDs by path
 	for _, e := range entries {
 		ids[e.Path] = cmp.Or(had[e.Path].id, rand.Text())
@@ -245,6 +308,16 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 		if err != nil {
 			return err
 		}
+		// When not one version is left of those it had, these may be other files that took its
+		// name, and nobody has agreed to share them.
+		stays := func(old indexed) bool {
+			return slices.ContainsFunc(g.versions, func(v Entry) bool { return v.Path == old.path || v.SHA256 == old.sha256 })
+		}
+		if old := earlier[g.id]; len(old) > 0 && !slices.ContainsFunc(old, stays) {
+			if err := exec(`DELETE FROM tags WHERE design = ? AND tag = ?`, g.id, Public); err != nil {
+				return err
+			}
+		}
 	}
 
 	for _, f := range had {
@@ -257,17 +330,25 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 				return err
 			}
 		}
+		if f.home != "" || f.doubtful {
+			if err := exec(`INSERT INTO vanished_files (account, path, sha256, home, doubtful, vanished) VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT DO UPDATE SET home = excluded.home, doubtful = excluded.doubtful, vanished = excluded.vanished`,
+				account, f.path, f.sha256, f.home, f.doubtful, nanos(now)); err != nil {
+				return err
+			}
+		}
 		if err := exec(`DELETE FROM files WHERE id = ?`, f.id); err != nil {
 			return err
 		}
 	}
 
 	put, err := tx.PrepareContext(ctx, `
-		INSERT INTO files (id, account, path, folder, kind, size, modified, sha256, search, design, made_from, current, owner_only)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, ''), nullif(?, ''), ?, ?)
+		INSERT INTO files (id, account, path, folder, kind, size, modified, sha256, search, design, made_from, current, home, doubtful, owner_only)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, ''), nullif(?, ''), ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE
 		SET kind = excluded.kind, size = excluded.size, modified = excluded.modified, sha256 = excluded.sha256, search = excluded.search,
-			design = excluded.design, made_from = excluded.made_from, current = excluded.current, owner_only = excluded.owner_only`)
+			design = excluded.design, made_from = excluded.made_from, current = excluded.current,
+			home = excluded.home, doubtful = excluded.doubtful, owner_only = excluded.owner_only`)
 	if err != nil {
 		return err
 	}
@@ -282,12 +363,24 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 				design = p.design.id
 			}
 			current := versions && p.design.versions[0].Path == e.Path
-			search := path.Base(e.Path)
+			search := names.Key(path.Base(e.Path))
 			if e.Kind == KindNote {
-				search += "\n" + strings.ToValidUTF8(e.Text[:min(len(e.Text), maxText)], "\uFFFD")
+				search += "\n" + names.Key(strings.ToValidUTF8(e.Text[:min(len(e.Text), maxText)], "\uFFFD"))
+			}
+			var known past
+			ownerOnly := false
+			if e.Kind == KindExport || e.Kind == KindNote {
+				here := ""
+				if p.design != nil {
+					here = p.design.home()
+				}
+				known = remembered(e)
+				known.home = cmp.Or(known.home, here)
+				known.doubtful = known.doubtful || p.doubtful
+				ownerOnly = known.doubtful || known.home != here
 			}
 			if _, err := put.ExecContext(ctx, ids[e.Path], account, e.Path, path.Dir(e.Path), e.Kind, e.Size, nanos(e.ModTime), e.SHA256,
-				names.Key(search), design, ids[p.from], current, p.ownerOnly); err != nil {
+				search, design, ids[p.from], current, known.home, known.doubtful, ownerOnly); err != nil {
 				return err
 			}
 		}
