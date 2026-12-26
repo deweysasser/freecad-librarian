@@ -18,6 +18,7 @@ var exitFunc = os.Exit
 type Options struct {
 	Version versionFlag `help:"Show program version"`
 
+	Serve          Serve          `cmd:"" help:"Run the server"`
 	CheckConverter CheckConverter `cmd:"" help:"Convert a whole library and compare it with a baseline"`
 	Account        Account        `cmd:"" help:"Manage who may use the library"`
 
