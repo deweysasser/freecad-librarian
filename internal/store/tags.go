@@ -75,15 +75,19 @@ func (s *Store) RemoveTag(ctx context.Context, account, design, tag string) erro
 	})
 }
 
-// grantAll shares what a design has now.
+// grantAll shares what a design has now, and nothing else.
 func grantAll(ctx context.Context, tx *sql.Tx, design string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE design = ?`, design); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256)
 		SELECT d.id, f.sha256 FROM files f JOIN designs d ON d.id = f.design
 		WHERE d.id = ? AND `+publishable("f")+` ON CONFLICT DO NOTHING`, design)
 	return err
 }
 
-// unpublish takes Public off a design, and with it all that was shared.
+// unpublish takes Public off a design, and with it all that was shared. Nothing else may take
+// it off: a design that is not public has no grants.
 func unpublish(ctx context.Context, tx *sql.Tx, design string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE design = ?`, design); err != nil {
 		return err

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -78,7 +79,9 @@ func TestSharingAtRandom(t *testing.T) {
 	paths = append(paths, "Stray.stl")
 
 	served, hidden := 0, 0
-	for seed := range uint64(5) {
+	// Pure Go SQLite is slow under -race, so time is the limit. A seed always does the same.
+	start := time.Now()
+	for seed := uint64(0); seed < 50 && (time.Since(start) < 4*time.Second || served == 0 || hidden == 0); seed++ {
 		r := rand.New(rand.NewPCG(seed, 4))
 		l := newLib(t)
 		m := &model{map[string]string{}, map[string]set{}, map[string]set{}, map[string]set{}}
@@ -122,10 +125,14 @@ func TestSharingAtRandom(t *testing.T) {
 		gone := map[string]string{} // deleted content that may come back, by path
 		before := map[string]string{}
 
-		for range 40 {
+		for range 6 {
+			m.files[anyPath()] = fresh()
+		}
+		history = append(history, "start", fmt.Sprint(m.files))
+		for range 25 {
 			_, wasPublic := designs()
-			switch r.IntN(8) {
-			case 0: // the owner publishes
+			switch r.IntN(9) {
+			case 0, 1: // the owner publishes
 				ids, public := designs()
 				for _, d := range slices.Sorted(maps.Keys(ids)) {
 					if !public[d] && r.IntN(2) == 0 {
@@ -139,7 +146,7 @@ func TestSharingAtRandom(t *testing.T) {
 						}
 					}
 				}
-			case 1:
+			case 2:
 				ids, public := designs()
 				if d := designOf(anyPath()); public[d] && r.IntN(2) == 0 {
 					history = append(history, "unpublish "+d)
@@ -154,7 +161,7 @@ func TestSharingAtRandom(t *testing.T) {
 				}
 				for range 1 + r.IntN(2) {
 					from, to := existing(), anyPath()
-					switch op := r.IntN(6); {
+					switch op := r.IntN(13) / 2; { // the last one half as often
 					case op <= 1 || from == "":
 						m.files[to] = fresh()
 						history = append(history, "save "+to+"="+m.files[to])
@@ -174,6 +181,14 @@ func TestSharingAtRandom(t *testing.T) {
 						p := slices.Sorted(maps.Keys(gone))[r.IntN(len(gone))]
 						m.files[to] = gone[p]
 						history = append(history, "restore "+gone[p]+" as "+to)
+					case op == 6: // a design goes, and its exports may stay
+						for p, content := range m.files {
+							if isVersion(p) && designOf(p) == designOf(from) {
+								gone[p] = content
+								delete(m.files, p)
+							}
+						}
+						history = append(history, "delete all versions of "+designOf(from))
 					default:
 						m.files[to] = m.files[from]
 						history = append(history, "copy "+from+" to "+to)
@@ -195,13 +210,13 @@ func TestSharingAtRandom(t *testing.T) {
 					if public[d] {
 						continue
 					}
+					delete(m.published, d) // what was shared before counts no more
 					if ids[d] != "" {
 						for p := range m.files {
 							content := m.files[p]
 							require.False(t, isVersion(p) && designOf(p) == d && before[p] == content && content != "",
 								"seed %d: %s is no longer public, and still has a version that was shared: %v", seed, d, history)
 						}
-						delete(m.published, d) // what was shared before counts no more
 					}
 					delete(m.promised, d)
 				}
@@ -222,6 +237,10 @@ func TestSharingAtRandom(t *testing.T) {
 
 			before = bob()
 			_, public := designs()
+			var orphans int
+			require.NoError(t, l.db.QueryRow(`SELECT count(*) FROM grants g
+				WHERE NOT EXISTS (SELECT 1 FROM tags t WHERE t.design = g.design AND t.tag = 'public')`).Scan(&orphans))
+			require.Zero(t, orphans, "seed %d: grants of a design that is not public: %v", seed, history)
 			for p, content := range before {
 				require.True(t, public[designOf(p)] && m.files[p] == content && m.published[designOf(p)][content],
 					"seed %d: others are served %s=%s: %v", seed, p, content, history)
@@ -249,8 +268,9 @@ func TestSharingAtRandom(t *testing.T) {
 			}
 		}
 	}
-	assert.Greater(t, served, 20, "the test shares something")
-	assert.Greater(t, hidden, 20, "and has something to hide")
+	t.Logf("shared files seen %d times, and hidden ones of public designs %d times", served, hidden)
+	assert.Positive(t, served)
+	assert.Positive(t, hidden)
 }
 
 // ids is the designs that Ann sees.

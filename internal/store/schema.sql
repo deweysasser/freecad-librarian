@@ -51,7 +51,8 @@ CREATE INDEX files_design ON files (design);
 CREATE INDEX files_made_from ON files (made_from);
 CREATE INDEX files_sha256 ON files (account, sha256);
 
--- What others may see of a design while it is public: this content, whatever its path.
+-- What others may see of a public design: this content, whatever its path. A design that is
+-- not public has none.
 CREATE TABLE grants (
 	design TEXT NOT NULL REFERENCES designs (id) ON DELETE CASCADE,
 	sha256 TEXT NOT NULL,

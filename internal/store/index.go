@@ -298,13 +298,9 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 		return err
 	}
 
-	// A design with no version left is hidden, and is no longer public if it returns: another
-	// file may take its name.
-	const empty = ` account = ? AND vanished IS NULL AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = designs.id)`
-	if err := exec(`DELETE FROM tags WHERE tag = ? AND design IN (SELECT id FROM designs WHERE`+empty+`)`, Public, account); err != nil {
-		return err
-	}
-	return exec(`UPDATE designs SET vanished = ? WHERE`+empty, nanos(now), account)
+	// A design with no version left is hidden.
+	return exec(`UPDATE designs SET vanished = ? WHERE account = ? AND vanished IS NULL
+		AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = designs.id)`, nanos(now), account)
 }
 
 // putFiles makes the files of an account those in entries.
@@ -401,9 +397,9 @@ func share(ctx context.Context, tx *sql.Tx, account string, entries []Entry, gro
 		}
 	}
 
-	// A public design has a version that others see. The last such one may have just gone.
+	// A public design has a version that others see. The last such one may have just gone, or
+	// every version: such a design is not public if it returns, as another file may take its name.
 	rows, err = tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND `+isPublic+`
-		AND EXISTS (SELECT 1 FROM files f WHERE f.design = d.id)
 		AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = d.id AND f.kind = '`+KindDesign+`' AND `+granted("f")+`)`, account)
 	bare, err := collect(rows, err, scanString)
 	if err != nil {

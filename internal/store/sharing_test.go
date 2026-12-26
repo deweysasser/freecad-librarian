@@ -451,6 +451,33 @@ func TestUnpublishForgetsWhatWasShared(t *testing.T) {
 	assert.Empty(t, l.design(l.bob, id).Exports)
 }
 
+// A design that vanished starts afresh when it is published again.
+func TestVanishingForgetsWhatWasShared(t *testing.T) {
+	l := newLib(t)
+	jar, lid, pot := as("Jar.FCStd", "J"), as("Jar.stl", "L"), as("Pot.FCStd", "P")
+	l.replace(l.ann, jar, lid, pot)
+	id := l.find(l.ann, ".", "Jar")
+	l.tag(l.ann, id, "public")
+	l.replace(l.ann, pot, as("Pot.stl", "L"))
+	l.replace(l.ann, jar, pot, as("Pot.stl", "L"))
+	l.tag(l.ann, id, "public")
+	l.replace(l.ann, jar, pot, lid)
+	assert.Empty(t, l.design(l.bob, id).Exports)
+}
+
+// AddTag relies on nothing that may be left from before.
+func TestPublishStartsAfresh(t *testing.T) {
+	l := newLib(t)
+	jar, lid := as("Jar.FCStd", "J"), as("Jar.stl", "L")
+	l.replace(l.ann, jar, as("Pot.stl", "L"))
+	id := l.find(l.ann, ".", "Jar")
+	_, err := l.db.Exec(`INSERT INTO grants (design, sha256) VALUES (?, 'L')`, id)
+	require.NoError(t, err)
+	l.tag(l.ann, id, "public")
+	l.replace(l.ann, jar, lid)
+	assert.Empty(t, l.design(l.bob, id).Exports)
+}
+
 // Content is remembered for as long as it is anywhere in the library, and 90 days more.
 func TestContentIsForgotten(t *testing.T) {
 	l := newLib(t)
