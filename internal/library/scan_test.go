@@ -286,22 +286,28 @@ func TestPatienceEnds(t *testing.T) {
 	l.write("Jar v1.FCStd", "1")
 	l.write("Growing.stl", "")
 	l.remove("Hook.FCStd")
-	indexed := 0
-	for i := range 90 {
+	indexed := map[string]int{}
+	for i := range 130 {
+		if i == 70 {
+			l.write("Late.FCStd", "1")
+		}
 		l.write("Log.md", strings.Repeat("x", i+2))
 		l.write("Growing.stl", strings.Repeat("x", i+2))
 		l.after(time.Second)
-		if _, ok := l.entries()["Jar v1.FCStd"]; ok && indexed == 0 {
-			indexed = i
+		for _, p := range l.paths() {
+			if _, ok := indexed[p]; !ok {
+				indexed[p] = i
+			}
 		}
 	}
-	assert.Equal(t, 60, indexed)
-	assert.Equal(t, []string{"Jar v1.FCStd", "Log.md"}, l.paths(), "one that never was still is not there")
+	assert.Equal(t, 60, indexed["Jar v1.FCStd"])
+	assert.Equal(t, 120, indexed["Late.FCStd"], "the next change waits as long")
+	assert.Equal(t, []string{"Jar v1.FCStd", "Late.FCStd", "Log.md"}, l.paths(), "one that never was still is not there")
 	got := l.entries()["Log.md"]
 	assert.Equal(t, was.SHA256, got.SHA256, "the old one stays")
 	l.after(5 * time.Second)
-	assert.Equal(t, []string{"Growing.stl", "Jar v1.FCStd", "Log.md"}, l.paths())
-	assert.Equal(t, sha(strings.Repeat("x", 91)), l.entries()["Log.md"].SHA256)
+	assert.Equal(t, []string{"Growing.stl", "Jar v1.FCStd", "Late.FCStd", "Log.md"}, l.paths())
+	assert.Equal(t, sha(strings.Repeat("x", 131)), l.entries()["Log.md"].SHA256)
 }
 
 func TestMissingFolderKeepsTheIndex(t *testing.T) {
