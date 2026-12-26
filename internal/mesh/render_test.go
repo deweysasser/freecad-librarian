@@ -5,7 +5,6 @@ import (
 	"image/color"
 	"math"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -81,8 +80,10 @@ func TestThumbnailEndsWhenEveryTriangleFillsTheFrame(t *testing.T) {
 	for len(m.Index) < 3*1_000_000 {
 		m.Index = append(m.Index, m.Index[:36]...)
 	}
-	start := time.Now()
-	r := drawn(m.Thumbnail(400))
-	assert.Less(t, time.Since(start), 30*time.Second)
+	const limit = 1 << 22
+	c := m.draw(400, limit)
+	assert.GreaterOrEqual(t, c.work, limit)
+	assert.LessOrEqual(t, c.work, limit+c.size+1, "it stops within a row")
+	r := drawn(c.scaledDown())
 	assert.InDelta(t, 360, math.Max(float64(r.Dx()), float64(r.Dy())), 2)
 }

@@ -31,12 +31,15 @@ type canvas struct {
 	color []color.RGBA
 	depth []float32
 	work  int
+	limit int // for work
 }
 
 // Thumbnail draws the mesh as the viewer first shows it, px wide and high, on a transparent background.
-func (m *Mesh) Thumbnail(px int) *image.NRGBA {
+func (m *Mesh) Thumbnail(px int) *image.NRGBA { return m.draw(px, maxWork).scaledDown() }
+
+func (m *Mesh) draw(px, limit int) *canvas {
 	size := px * samples
-	c := &canvas{size: size, color: make([]color.RGBA, size*size), depth: make([]float32, size*size)}
+	c := &canvas{size: size, limit: limit, color: make([]color.RGBA, size*size), depth: make([]float32, size*size)}
 	for i := range c.depth {
 		c.depth[i] = float32(math.Inf(-1))
 	}
@@ -61,7 +64,7 @@ func (m *Mesh) Thumbnail(px int) *image.NRGBA {
 	for i := 0; i < len(lines); i += 2 {
 		c.line(screen(view(lines[i])), screen(view(lines[i+1])))
 	}
-	return c.scaledDown()
+	return c
 }
 
 // view gives the place of a vertex as the camera sees it: x right, y up, z towards the viewer. The middle of
@@ -131,7 +134,7 @@ func (c *canvas) triangle(p, q, r [3]float64, col color.RGBA) {
 	last := float64(c.size - 1)
 	top := max(0, math.Ceil(min(p[1], q[1], r[1])-.5))
 	bottom := min(last, math.Floor(max(p[1], q[1], r[1])-.5))
-	for y := top; y <= bottom && c.work < maxWork; y++ {
+	for y := top; y <= bottom && c.work < c.limit; y++ {
 		// Where the row crosses the sides.
 		from, to := math.Inf(1), math.Inf(-1)
 		for _, s := range [3][2]*[3]float64{{&p, &q}, {&q, &r}, {&r, &p}} {
