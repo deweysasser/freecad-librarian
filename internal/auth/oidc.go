@@ -149,7 +149,7 @@ func (a *Auth) finish(ctx context.Context, l login, code string) (person, error)
 // Login sends the browser to the identity provider, and afterwards to the path in "next".
 func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
 	next := safeNext(r.URL.Query().Get("next"))
-	if a.cfg.DevUser != "" {
+	if a.cfg.LocalUser != "" {
 		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
 	}
@@ -173,7 +173,7 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
 
 // Callback is where the identity provider sends the browser back to. Serve it at CallbackPath.
 func (a *Auth) Callback(w http.ResponseWriter, r *http.Request) {
-	if a.cfg.DevUser != "" {
+	if a.cfg.LocalUser != "" {
 		http.NotFound(w, r)
 		return
 	}

@@ -28,7 +28,7 @@ const sessionLife = 7 * 24 * time.Hour
 
 const sessionCookie, loginCookie = "freecad-librarian", "freecad-librarian-login"
 
-// Config sets up an Auth: either for an identity provider, or for DevUser.
+// Config sets up an Auth: either for an identity provider, or for LocalUser.
 type Config struct {
 	Issuer, ClientID, ClientSecret string
 	Group                          string // who may sign in; "" for everyone the provider knows
@@ -36,9 +36,9 @@ type Config struct {
 	PublicURL                      string // as browsers see this server, without a path
 	Links                          []Link
 
-	// DevUser is who every request is from, for trying this out without an identity provider.
+	// LocalUser is who every request is from, for trying this out without an identity provider.
 	// Listen is the server's address, which then must be a loopback one.
-	DevUser, Listen string
+	LocalUser, Listen string
 
 	Library string // the folder with everyone's folders
 }
@@ -51,7 +51,7 @@ type Auth struct {
 	issuer string // whose accounts may be used
 	secure bool   // the public URL has https
 	seal   cipher.AEAD
-	dev    string // the ID of DevUser's account
+	local  string // the ID of LocalUser's account
 	guard  *http.CrossOriginProtection
 
 	first sync.Mutex // held while a person may get an account
@@ -65,14 +65,14 @@ type Who struct {
 	Account store.Account
 	Write   bool // false for a token that may only read; Account.ReadOnly is another matter
 	Token   bool // it came with a token, so not from a browser
-	Dev     bool // nobody signed in: the server runs for development
+	Local   bool // nobody signed in: the server runs for LocalUser
 }
 
 // New checks the settings, and gives accounts the folders that Links names.
 func New(ctx context.Context, cfg Config, st *store.Store, log zerolog.Logger) (*Auth, error) {
 	a := &Auth{cfg: cfg, st: st, log: log, issuer: cfg.Issuer, guard: http.NewCrossOriginProtection()}
-	if cfg.DevUser != "" {
-		return a, a.startDev(ctx)
+	if cfg.LocalUser != "" {
+		return a, a.startLocal(ctx)
 	}
 	if cfg.Issuer == "" || cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.GroupsClaim == "" || cfg.PublicURL == "" {
 		return nil, errors.New("sign-in needs --oidc-issuer, --oidc-client-id, OIDC_CLIENT_SECRET in the environment, --oidc-groups-claim and --public-url")
@@ -117,18 +117,18 @@ func loopback(host string) bool {
 // store each time, so that disabling an account works at once. A request that changes something
 // needs a check of its origin too, if it did not come with a token.
 func (a *Auth) Identify(r *http.Request) (Who, bool) {
-	dev := a.cfg.DevUser != ""
-	if dev && !a.fromHere(r) {
+	local := a.cfg.LocalUser != ""
+	if local && !a.fromHere(r) {
 		return Who{}, false
 	}
-	who := Who{Dev: dev, Write: true}
+	who := Who{Local: local, Write: true}
 	var err error
 	if h, ok := r.Header["Authorization"]; ok {
 		// Only the token counts then, so that a bad one is noticed.
 		who.Token = true
 		who.Account, who.Write, err = a.byToken(r.Context(), h)
-	} else if dev {
-		who.Account, err = a.st.Account(r.Context(), a.dev)
+	} else if local {
+		who.Account, err = a.st.Account(r.Context(), a.local)
 	} else if key := a.cookie(r, sessionCookie); key != "" {
 		who.Account, err = a.st.SessionAccount(r.Context(), sha256.Sum256([]byte(key)))
 	} else {
@@ -141,7 +141,7 @@ func (a *Auth) Identify(r *http.Request) (Who, bool) {
 		return Who{}, false
 	}
 	// Nobody checks any more whether a person from an earlier provider may still come in.
-	if who.Account.Disabled || who.Account.Issuer != a.issuer || dev && who.Account.ID != a.dev {
+	if who.Account.Disabled || who.Account.Issuer != a.issuer || local && who.Account.ID != a.local {
 		return Who{}, false
 	}
 	return who, true

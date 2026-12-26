@@ -21,9 +21,9 @@ type Options struct {
 	CheckConverter CheckConverter `cmd:"" help:"Convert a whole library and compare it with a baseline"`
 	Account        Account        `cmd:"" help:"Manage who may use the library"`
 
-	Debug        bool   `group:"Info" help:"Show debugging information"`
-	OutputFormat string `group:"Info" enum:"auto,jsonl,terminal" default:"auto" help:"How to show program output (auto|terminal|jsonl)"`
-	Quiet        bool   `group:"Info" help:"Be less verbose than usual"`
+	Debug        bool   `env:"FCL_DEBUG" group:"Info" help:"Show debugging information"`
+	OutputFormat string `env:"FCL_OUTPUT_FORMAT" group:"Info" enum:"auto,jsonl,terminal" default:"auto" help:"How to show program output (auto|terminal|jsonl)"`
+	Quiet        bool   `env:"FCL_QUIET" group:"Info" help:"Be less verbose than usual"`
 }
 
 // versionFlag acts before kong asks for a command.

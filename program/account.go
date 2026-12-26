@@ -20,7 +20,7 @@ const databaseName = "librarian.db"
 
 // Account has the operator's commands. They work while the server runs.
 type Account struct {
-	Data string `required:"" type:"existingdir" help:"The server's data directory"`
+	Data string `env:"FCL_DATA" required:"" type:"existingdir" help:"The server's data directory"`
 
 	List        AccountList    `cmd:"" help:"List the accounts, with their folders"`
 	Disable     AccountDisable `cmd:"" help:"End an account's sessions and delete its tokens at once, and refuse its sign-in"`
@@ -115,7 +115,7 @@ func (e *AccountEnable) Run(ctx context.Context, parent *Account) error {
 // AcceptEmpty empties the index of an account whose folder is empty.
 type AcceptEmpty struct {
 	Name    string `arg:"" help:"The account's folder, as 'account list' shows it"`
-	Library string `required:"" type:"existingdir" help:"Folder with everyone's folders"`
+	Library string `env:"FCL_LIBRARY" required:"" type:"existingdir" help:"Folder with everyone's folders"`
 }
 
 // Help is the longer text for --help.

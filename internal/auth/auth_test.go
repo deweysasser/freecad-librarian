@@ -130,7 +130,7 @@ func newSite(t *testing.T, change ...func(*Config)) *site {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		fmt.Fprintf(w, "%s write=%t token=%t dev=%t at %s", who.Account.Dir, who.Write, who.Token, who.Dev, r.URL.Path)
+		fmt.Fprintf(w, "%s write=%t token=%t local=%t at %s", who.Account.Dir, who.Write, who.Token, who.Local, r.URL.Path)
 	})
 	s.Server = httptest.NewTLSServer(mux)
 	t.Cleanup(s.Close)
@@ -210,7 +210,7 @@ func TestSignIn(t *testing.T) {
 	s := newSite(t)
 	c, status, body := s.signIn("sub-ann", "Ann")
 	assert.Equal(t, 200, status)
-	assert.Equal(t, "ann write=true token=false dev=false at /x", body)
+	assert.Equal(t, "ann write=true token=false local=false at /x", body)
 	assert.Equal(t, "S256", s.p.asked.Get("code_challenge_method"))
 	assert.Equal(t, "openid profile groups", s.p.asked.Get("scope"))
 	info, err := os.Stat(filepath.Join(s.library, "ann"))
@@ -644,22 +644,22 @@ func TestAnotherIssuersAccounts(t *testing.T) {
 	assert.Equal(t, 401, status)
 }
 
-func devConfig(s *site) Config {
-	return Config{DevUser: "ann", Listen: "127.0.0.1:8080", Library: s.library}
+func localConfig(s *site) Config {
+	return Config{LocalUser: "ann", Listen: "127.0.0.1:8080", Library: s.library}
 }
 
-func TestDevUser(t *testing.T) {
+func TestLocalUser(t *testing.T) {
 	s := newSite(t)
 	require.NoError(t, os.Mkdir(filepath.Join(s.library, "ann"), 0o700))
-	s.cfg = devConfig(s)
+	s.cfg = localConfig(s)
 	require.NoError(t, s.restart())
 	assert.Contains(t, s.log.String(), `"level":"warn"`)
 	require.NoError(t, s.restart(), "again, with the same account")
 	assert.Equal(t, 1, s.accounts())
 	_, body := s.get(s.Client(), "/x")
-	assert.Equal(t, "ann write=true token=false dev=true at /x", body)
+	assert.Equal(t, "ann write=true token=false local=true at /x", body)
 	_, body = s.get(s.Client(), "/login?next=/y")
-	assert.Contains(t, body, "dev=true at /y")
+	assert.Contains(t, body, "local=true at /y")
 	status, _ := s.get(s.Client(), CallbackPath)
 	assert.Equal(t, 404, status)
 
@@ -668,7 +668,7 @@ func TestDevUser(t *testing.T) {
 	secret, err := s.NewToken(t.Context(), all[0].ID, "x", false, time.Time{})
 	require.NoError(t, err)
 	_, body = s.bearer(secret)
-	assert.Contains(t, body, "write=false token=true dev=true")
+	assert.Contains(t, body, "write=false token=true local=true")
 
 	ask := func(host string, header ...string) bool {
 		r := httptest.NewRequest("POST", "/x", nil)
@@ -693,12 +693,12 @@ func TestDevUser(t *testing.T) {
 	assert.Error(t, s.restart())
 }
 
-func TestDevUserKeepsOffOthersFolders(t *testing.T) {
+func TestLocalUserKeepsOffOthersFolders(t *testing.T) {
 	s := newSite(t)
 	s.signIn("ann", "ann")
-	s.cfg = devConfig(s)
+	s.cfg = localConfig(s)
 	assert.ErrorIs(t, s.restart(), store.ErrDirTaken)
-	s.cfg.DevUser = "new"
+	s.cfg.LocalUser = "new"
 	require.NoError(t, s.restart())
 	assert.DirExists(t, filepath.Join(s.library, "new"))
 }
@@ -738,15 +738,15 @@ func TestConfig(t *testing.T) {
 		"group":         func(c *Config) { c.Group = "x" },
 		"public URL":    func(c *Config) { c.PublicURL = "https://x.example" },
 		"links":         func(c *Config) { c.Links = []Link{{"i", "s", "d", false}} },
-		"unsafe name":   func(c *Config) { c.DevUser = "../ann" },
-		"upper case":    func(c *Config) { c.DevUser = "Ann" },
+		"unsafe name":   func(c *Config) { c.LocalUser = "../ann" },
+		"upper case":    func(c *Config) { c.LocalUser = "Ann" },
 	} {
-		s.cfg = devConfig(s)
+		s.cfg = localConfig(s)
 		change(&s.cfg)
 		assert.Error(t, s.restart(), name)
 	}
 	assert.Zero(t, s.accounts())
-	s.cfg = devConfig(s)
+	s.cfg = localConfig(s)
 	s.cfg.Listen = "[::1]:0"
 	assert.NoError(t, s.restart())
 }

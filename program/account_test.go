@@ -110,8 +110,8 @@ func TestAuthSettings(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// What the flags give reaches the checks: --dev-user with a secret in the environment, too.
-func TestDevUserFlag(t *testing.T) {
+// What the flags give reaches the checks: --local-user with a secret in the environment, too.
+func TestLocalUserFlag(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "x.db"))
 	require.NoError(t, err)
 	defer st.Close()
@@ -129,12 +129,41 @@ func TestDevUserFlag(t *testing.T) {
 		return err
 	}
 	t.Setenv("OIDC_CLIENT_SECRET", "")
-	assert.NoError(t, start("127.0.0.1:0", "--dev-user", "ann"))
-	assert.Error(t, start(":0", "--dev-user", "ann"))
-	assert.Error(t, start("127.0.0.1:0", "--dev-user", "ann", "--oidc-group", "x"))
-	assert.Error(t, start("127.0.0.1:0", "--dev-user", "ann", "--oidc-groups-claim", "x"))
+	assert.NoError(t, start("127.0.0.1:0", "--local-user", "ann"))
+	assert.Error(t, start(":0", "--local-user", "ann"))
+	assert.Error(t, start("127.0.0.1:0", "--local-user", "ann", "--oidc-group", "x"))
+	assert.Error(t, start("127.0.0.1:0", "--local-user", "ann", "--oidc-groups-claim", "x"))
 	assert.Error(t, start("127.0.0.1:0"), "no way to sign in")
 	t.Setenv("OIDC_CLIENT_SECRET", "x")
-	assert.Error(t, start("127.0.0.1:0", "--dev-user", "ann"))
+	assert.Error(t, start("127.0.0.1:0", "--local-user", "ann"))
 	assert.NoError(t, start("127.0.0.1:0", "--oidc-issuer", "https://id.example", "--oidc-client-id", "c", "--public-url", "https://x.example"))
+}
+
+// Every setting has a variable, which a flag overrules.
+func TestSettingsFromTheEnvironment(t *testing.T) {
+	links := filepath.Join(t.TempDir(), "accounts.yaml")
+	require.NoError(t, os.WriteFile(links, nil, 0o600))
+	want := AuthSettings{OIDCIssuer: "i", OIDCClientID: "c", OIDCGroup: "g", OIDCGroupsClaim: "r", PublicURL: "p", Accounts: links, LocalUser: "l"}
+	for k, v := range map[string]string{"OIDC_ISSUER": "i", "OIDC_CLIENT_ID": "c", "OIDC_GROUP": "g", "OIDC_GROUPS_CLAIM": "r",
+		"PUBLIC_URL": "p", "ACCOUNTS": links, "LOCAL_USER": "l"} {
+		t.Setenv("FCL_"+k, v)
+	}
+	var o struct{ AuthSettings }
+	k, err := kong.New(&o)
+	require.NoError(t, err)
+	_, err = k.Parse(nil)
+	require.NoError(t, err)
+	assert.Equal(t, want, o.AuthSettings)
+	_, err = k.Parse([]string{"--oidc-issuer", "flag"})
+	require.NoError(t, err)
+	assert.Equal(t, "flag", o.OIDCIssuer)
+
+	data := t.TempDir()
+	t.Setenv("FCL_DATA", data)
+	t.Setenv("FCL_LIBRARY", data)
+	var all Options
+	_, err = all.Parse([]string{"account", "accept-empty", "ann"})
+	require.NoError(t, err)
+	assert.Equal(t, data, all.Account.Data)
+	assert.Equal(t, data, all.Account.AcceptEmpty.Library)
 }

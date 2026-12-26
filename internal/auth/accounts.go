@@ -17,8 +17,8 @@ import (
 	"github.com/deweysasser/freecad-librarian/internal/store"
 )
 
-// devIssuer is the issuer of DevUser's account. No provider has it, as it is not an address.
-const devIssuer = "dev-user"
+// localIssuer is the issuer of LocalUser's account. No provider has it, as it is not an address.
+const localIssuer = "local-user"
 
 // Link is the operator's word that a person has a folder that exists.
 type Link struct {
@@ -219,50 +219,50 @@ func displayName(s string) string {
 	return s
 }
 
-// startDev signs DevUser in for every request. Naming the user on the command line is the
+// startLocal signs LocalUser in for every request. Naming the user on the command line is the
 // operator's word that the folder of that name is theirs, so it may exist already.
-func (a *Auth) startDev(ctx context.Context) error {
+func (a *Auth) startLocal(ctx context.Context) error {
 	c := a.cfg
 	host, _, err := net.SplitHostPort(c.Listen)
 	if err != nil || host == "localhost" || !loopback(host) { // that name may lead elsewhere
-		return errors.New("--dev-user lets everyone in who can connect, so the server must listen on 127.0.0.1:PORT")
+		return errors.New("--local-user lets everyone in who can connect, so the server must listen on 127.0.0.1:PORT")
 	}
 	if c.Issuer != "" || c.ClientID != "" || c.ClientSecret != "" || c.Group != "" || c.GroupsClaim != "" || c.PublicURL != "" || len(c.Links) > 0 {
-		return errors.New("--dev-user is only for trying this out, and can't be combined with OIDC settings, --public-url or --accounts")
+		return errors.New("--local-user is only for trying this out, and can't be combined with OIDC settings, --public-url or --accounts")
 	}
-	if c.DevUser != safeDir(c.DevUser) {
-		return fmt.Errorf("--dev-user is a folder's name too: use one like %q", safeDir(c.DevUser))
+	if c.LocalUser != safeDir(c.LocalUser) {
+		return fmt.Errorf("--local-user is a folder's name too: use one like %q", safeDir(c.LocalUser))
 	}
-	a.issuer = devIssuer
-	who, err := a.st.AccountBySubject(ctx, devIssuer, c.DevUser)
+	a.issuer = localIssuer
+	who, err := a.st.AccountBySubject(ctx, localIssuer, c.LocalUser)
 	if errors.Is(err, store.ErrNotFound) {
-		who, err = a.newDev(ctx)
+		who, err = a.newLocal(ctx)
 	} else if err == nil && who.Disabled {
-		err = errors.New("the account for --dev-user is disabled")
+		err = errors.New("the account for --local-user is disabled")
 	} else if err == nil {
-		err = a.st.SignedIn(ctx, who.ID, c.DevUser) // or its tokens would stop
+		err = a.st.SignedIn(ctx, who.ID, c.LocalUser) // or its tokens would stop
 	}
 	if err != nil {
 		return err
 	}
-	a.dev = who.ID
-	a.log.Warn().Msg("--dev-user is set: everyone who can connect to this machine's own address is signed in without a password. Use it only to try this out")
+	a.local = who.ID
+	a.log.Warn().Msg("--local-user is set: everyone who can connect to this machine's own address is signed in without a password. Use it only to try this out")
 	return nil
 }
 
-func (a *Auth) newDev(ctx context.Context) (store.Account, error) {
+func (a *Auth) newLocal(ctx context.Context) (store.Account, error) {
 	root, err := os.OpenRoot(a.cfg.Library)
 	if err != nil {
 		return store.Account{}, err
 	}
 	defer root.Close()
-	made := store.Account{Issuer: devIssuer, Subject: a.cfg.DevUser, Name: a.cfg.DevUser, Dir: a.cfg.DevUser, LastSignIn: a.st.Now()}
+	made := store.Account{Issuer: localIssuer, Subject: a.cfg.LocalUser, Name: a.cfg.LocalUser, Dir: a.cfg.LocalUser, LastSignIn: a.st.Now()}
 	info, err := root.Lstat(made.Dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return a.createWithDir(ctx, root, made)
 	}
 	if err == nil && !info.IsDir() {
-		err = errors.New("--dev-user: that name in the library is not a folder")
+		err = errors.New("--local-user: that name in the library is not a folder")
 	}
 	if err != nil {
 		return store.Account{}, err
