@@ -55,7 +55,8 @@ CREATE TABLE files (
 CREATE INDEX files_design ON files (design);
 CREATE INDEX files_made_from ON files (made_from);
 
--- What is remembered of an export or note that has vanished, in case it returns or has moved.
+-- What is remembered of an export or note that has vanished or was replaced, in case it
+-- returns or has moved.
 CREATE TABLE vanished_files (
 	account  TEXT NOT NULL REFERENCES accounts (id),
 	path     TEXT NOT NULL,
@@ -66,7 +67,7 @@ CREATE TABLE vanished_files (
 	PRIMARY KEY (account, path, sha256)
 ) STRICT, WITHOUT ROWID;
 
--- The contents of vanished versions, to know a renamed design by.
+-- The contents of versions that have vanished or were replaced, to know a renamed design by.
 CREATE TABLE vanished_versions (
 	design   TEXT NOT NULL REFERENCES designs (id) ON DELETE CASCADE,
 	sha256   TEXT NOT NULL,

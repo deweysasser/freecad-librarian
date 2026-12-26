@@ -135,16 +135,21 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 	return had, err
 }
 
-// pastOf finds what is remembered of each file that is new to the index: a file that was at
-// its path, or one of the same name and content that is or was in any folder. An owner who
-// renames a file starts it afresh.
+// pastOf finds what is remembered of a file. For one that is new to the index, that is of a
+// file that was at its path, or one of the same name and content that is or was in any folder:
+// an owner who renames a file starts it afresh. For one whose content changed, it is its own
+// past and that of the new content under any name, as another file may have replaced it.
 func pastOf(ctx context.Context, tx *sql.Tx, account string, had map[string]indexed) (func(Entry) past, error) {
 	type content struct{ name, sha256 string }
 	contentOf := func(p, sha256 string) content { return content{names.Key(path.Base(p)), sha256} }
-	byPath, byContent := map[string]past{}, map[content]past{}
-	for _, f := range had {
+	byPath, byContent, bySHA256 := map[string]past{}, map[content]past{}, map[string]past{}
+	remember := func(f indexed) {
 		c := contentOf(f.path, f.sha256)
 		byContent[c] = byContent[c].and(f.past)
+		bySHA256[f.sha256] = bySHA256[f.sha256].and(f.past)
+	}
+	for _, f := range had {
+		remember(f)
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT path, sha256, home, doubtful FROM vanished_files WHERE account = ?`, account)
 	gone, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
@@ -152,13 +157,15 @@ func pastOf(ctx context.Context, tx *sql.Tx, account string, had map[string]inde
 		return f, err
 	})
 	for _, f := range gone {
-		c := contentOf(f.path, f.sha256)
-		byContent[c] = byContent[c].and(f.past)
+		remember(f)
 		byPath[f.path] = byPath[f.path].and(f.past)
 	}
 	return func(e Entry) past {
 		if f, ok := had[e.Path]; ok {
-			return f.past
+			if f.sha256 == e.SHA256 {
+				return f.past
+			}
+			return f.past.and(bySHA256[e.SHA256])
 		}
 		return byPath[e.Path].and(byContent[contentOf(e.Path, e.SHA256)])
 	}, err
@@ -278,11 +285,24 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 		return err
 	}
 
+	rows, err := tx.QueryContext(ctx, `SELECT design, sha256 FROM vanished_versions WHERE design IN (SELECT id FROM designs WHERE account = ?)`, account)
+	versions, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
+		err = rows.Scan(&f.design, &f.sha256)
+		return f, err
+	})
+	if err != nil {
+		return err
+	}
 	earlier := map[string][]indexed{} // versions by design ID
 	for _, f := range had {
 		if f.kind == KindDesign {
 			earlier[f.design] = append(earlier[f.design], f)
+			versions = append(versions, f)
 		}
+	}
+	designsOf := map[string][]string{} // IDs of the designs that have or had a content
+	for _, v := range versions {
+		designsOf[v.sha256] = append(designsOf[v.sha256], v.design)
 	}
 	ids := map[string]string{} // file IDs by path
 	for _, e := range entries {
@@ -309,9 +329,15 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 			return err
 		}
 		// When not one version is left of those it had, these may be other files that took its
-		// name, and nobody has agreed to share them.
+		// name, and nobody has agreed to share them. One that was saved again is left, unless
+		// its new content is another design's.
+		foreign := func(v Entry) bool {
+			return slices.ContainsFunc(designsOf[v.SHA256], func(id string) bool { return id != g.id })
+		}
 		stays := func(old indexed) bool {
-			return slices.ContainsFunc(g.versions, func(v Entry) bool { return v.Path == old.path || v.SHA256 == old.sha256 })
+			return slices.ContainsFunc(g.versions, func(v Entry) bool {
+				return v.SHA256 == old.sha256 || v.Path == old.path && !foreign(v)
+			})
 		}
 		if old := earlier[g.id]; len(old) > 0 && !slices.ContainsFunc(old, stays) {
 			if err := exec(`DELETE FROM tags WHERE design = ? AND tag = ?`, g.id, Public); err != nil {
@@ -320,10 +346,16 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 		}
 	}
 
+	contents := map[string]string{} // content by path
+	for _, e := range entries {
+		contents[e.Path] = e.SHA256
+	}
 	for _, f := range had {
-		if _, stays := ids[f.path]; stays {
+		content, stays := contents[f.path]
+		if stays && content == f.sha256 {
 			continue
 		}
+		// This content is gone from here. It may turn up somewhere else.
 		if f.kind == KindDesign {
 			if err := exec(`INSERT INTO vanished_versions (design, sha256, vanished) VALUES (?, ?, ?)
 				ON CONFLICT DO UPDATE SET vanished = excluded.vanished`, f.design, f.sha256, nanos(now)); err != nil {
@@ -336,6 +368,9 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 				account, f.path, f.sha256, f.home, f.doubtful, nanos(now)); err != nil {
 				return err
 			}
+		}
+		if stays {
+			continue
 		}
 		if err := exec(`DELETE FROM files WHERE id = ?`, f.id); err != nil {
 			return err
