@@ -2,10 +2,10 @@
 package work
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -31,11 +31,21 @@ const (
 	Failed  = "failed"
 )
 
-// State is how far the conversion of a file is. Its texts are fit for anyone who may see the file.
+// State is how far the conversion of a file is.
 type State struct {
-	Status, Reason string
-	Bodies         []convert.Body // only when ready or empty
+	Status string
+	Reason string // one of a few fixed sentences, or "": fit for anyone who may see the file
+	// Detail is for the file's owner only, never for others who may see the file. It can have text
+	// that a design made up, and the names of other files.
+	Detail string
+	Bodies []convert.Body // only when ready or empty
 }
+
+// ExportError says why the converter made no 3MF. As in State, Detail is for the owner only.
+type ExportError struct{ Reason, Detail string }
+
+// Error leaves out Detail.
+func (e *ExportError) Error() string { return e.Reason }
 
 var (
 	// ErrNotReady means that there is no such result, or not yet: State tells more.
@@ -44,15 +54,26 @@ var (
 	ErrChanged = errors.New("the design has just changed")
 	// ErrUnavailable means that the converter did not answer twice.
 	ErrUnavailable = errors.New("the converter is not available")
+	// ErrBusy means that too many exports of the same owner's files wait already.
+	ErrBusy = errors.New("too many exports are waiting")
 )
 
-// Reasons that don't come from the converter.
+// maxExports is how many exports of one owner's files may wait.
+const maxExports = 3
+
+// All reasons there are. What the converter says goes into a detail.
 const (
-	badMesh = "The converter returned a mesh that can't be used"
-	broke   = "The converter stopped twice while it worked on this design"
-	moved   = "The design changed, or could not be read, while it was converted. This is tried again."
-	unsaved = "The result could not be saved. This is tried again."
-	tooMuch = "The design, or the files it links to, are too large"
+	badMesh   = "The converter returned a result that can't be used."
+	broke     = "The converter stopped twice while it worked on this design."
+	moved     = "The design changed, or could not be read, while it was converted. This is tried again."
+	unsaved   = "The result could not be saved. This is tried again."
+	tooMuch   = "The design, or the files it links to, are too large."
+	tooSlow   = "The conversion took too long."
+	tooHeavy  = "The conversion needed too much memory."
+	stopped   = "FreeCAD stopped while it worked on this design."
+	unopened  = "FreeCAD could not open or convert this design."
+	noExport  = "FreeCAD could not make this 3MF."
+	linksGone = "Linked files are missing."
 )
 
 // Queue converts designs. Its methods ask nobody's permission: give them only a file that the
@@ -103,7 +124,8 @@ type part struct {
 // item is a preview, wanted by one design or by several with the same content.
 type item struct {
 	account, key   string
-	status, reason string
+	status         string
+	reason, detail string
 	held           bool // it waits for the next recheck
 	drops          int  // connections that ended while it was converted
 	dropped        int  // what Queue.replies was at the last of them
@@ -362,7 +384,7 @@ func (q *Queue) itemOf(account, key string) *item {
 	}
 	it = &item{account: account, key: key, status: Waiting}
 	if o, err := q.load(it); err == nil {
-		it.status, it.reason = o.Status, o.Reason
+		it.status, it.reason, it.detail = o.Status, o.Reason, o.Detail
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -429,7 +451,7 @@ func (q *Queue) claim(j job) {
 		q.exports = slices.DeleteFunc(q.exports, func(e *export) bool { return e == j.export })
 		return
 	}
-	j.item.status, j.item.reason = Running, ""
+	j.item.status, j.item.reason, j.item.detail = Running, "", ""
 	q.note(j.file.Account)
 }
 
@@ -620,9 +642,13 @@ func (q *Queue) answered(j job, sent []*sentFile, r convert.Reply) bool {
 func (e *export) finish(r convert.Reply) {
 	switch {
 	case r.Reason != "":
-		e.done <- result{err: errors.New(reasonFrom(r.Detail))}
-	case !strings.HasPrefix(string(r.Data[:min(4, len(r.Data))]), "PK\x03\x04"):
-		e.done <- result{err: errors.New("the converter's answer is not a 3MF")}
+		reason := reasonFor(r)
+		if reason == unopened {
+			reason = noExport
+		}
+		e.done <- result{err: &ExportError{reason, r.Detail}}
+	case !bytes.HasPrefix(r.Data, []byte("PK\x03\x04")):
+		e.done <- result{err: &ExportError{badMesh, ""}}
 	default:
 		e.done <- result{data: r.Data}
 	}
@@ -636,14 +662,14 @@ func (q *Queue) hold(j job, err error) {
 		j.export.done <- result{err: ErrChanged}
 		return
 	}
-	q.settle(j.item, Waiting, moved, true)
+	q.settle(j.item, outcome{Status: Waiting, Reason: moved}, true)
 }
 
 // settle gives an item its new status.
-func (q *Queue) settle(it *item, status, reason string, held bool) {
+func (q *Queue) settle(it *item, o outcome, held bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	it.status, it.reason, it.held, it.drops = status, reason, held, 0
+	it.status, it.reason, it.detail, it.held, it.drops = o.Status, o.Reason, o.Detail, held, 0
 	q.note(it.account)
 }
 
@@ -717,7 +743,7 @@ func (q *Queue) State(file store.File) State {
 		return State{Status: Waiting}
 	}
 	it := d.item
-	s := State{Status: it.status, Reason: it.reason}
+	s := State{Status: it.status, Reason: it.reason, Detail: it.detail}
 	q.mu.Unlock()
 
 	if s.Status == Ready || s.Status == Empty {
@@ -728,15 +754,9 @@ func (q *Queue) State(file store.File) State {
 		}
 		s.Bodies = o.Bodies
 	}
-	if n := len(d.missing); n > 0 && s.Status != Waiting && s.Status != Running {
-		note := "1 linked file is missing."
-		if n > 1 {
-			note = fmt.Sprintf("%d linked files are missing.", n)
-		}
-		if s.Reason != "" {
-			note = strings.TrimRight(s.Reason, ".") + ". " + note
-		}
-		s.Reason = note
+	if len(d.missing) > 0 && s.Status != Waiting && s.Status != Running {
+		s.Reason = strings.TrimSpace(s.Reason + " " + linksGone)
+		s.Detail = strings.TrimSpace(s.Detail + "\n" + missingLinks(d.missing))
 	}
 	return s
 }
@@ -767,22 +787,33 @@ func (q *Queue) Retry(file store.File) {
 		return
 	}
 	q.drop(it)
-	it.status, it.reason, it.held, it.drops, it.doubted = Waiting, "", false, 0, false
+	it.status, it.reason, it.detail, it.held, it.drops, it.doubted = Waiting, "", "", false, 0, false
 	q.note(it.account)
 	q.wake()
 }
 
 // Export makes a 3MF of some bodies of a file, named as in State. The result can be hundreds of
-// megabytes, and is not kept. The text of every error but ctx's is fit for the person who asks.
+// megabytes, and is not kept. An error is ctx's, one of those above, or an *ExportError. Account is
+// the owner's here too, so ErrBusy counts the exports of everyone who asks for that owner's files.
 func (q *Queue) Export(ctx context.Context, file store.File, bodies []string) ([]byte, error) {
 	if len(bodies) == 0 {
-		return nil, errors.New("no bodies were chosen")
+		return nil, &ExportError{noExport, "No bodies were chosen."}
 	}
 	q.mu.Lock()
 	d := q.find(file)
 	if d == nil || d.item.key == "" {
 		q.mu.Unlock()
 		return nil, ErrNotReady
+	}
+	n := 0
+	for _, e := range q.exports {
+		if e.design.file.Account == file.Account {
+			n++
+		}
+	}
+	if n >= maxExports {
+		q.mu.Unlock()
+		return nil, ErrBusy
 	}
 	e := &export{design: *d, bodies: slices.Clone(bodies), done: make(chan result, 1)}
 	q.exports = append(q.exports, e)

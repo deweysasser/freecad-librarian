@@ -28,7 +28,7 @@ import (
 
 // converterVersion is part of every key. Change it when the converter, or the drawing of
 // thumbnails, makes something else of the same design: then everything is converted again.
-const converterVersion = "1"
+const converterVersion = "2"
 
 // A result is up to three files in the account's folder, named by the key.
 const (
@@ -47,7 +47,8 @@ const (
 // outcome is what is kept of a conversion besides the mesh and the picture.
 type outcome struct {
 	Main           string // SHA-256 of the design itself
-	Status, Reason string
+	Status         string
+	Reason, Detail string // as in State
 	Bodies         []convert.Body
 }
 
@@ -116,7 +117,7 @@ func (q *Queue) keep(j job, r convert.Reply) {
 	case "empty":
 		o.Status = Empty
 	default:
-		o = outcome{Status: Failed, Reason: reasonFrom(r.Detail)}
+		o = outcome{Status: Failed, Reason: reasonFor(r), Detail: r.Detail}
 	}
 	q.save(j, o, compressed, drawn)
 }
@@ -151,10 +152,10 @@ func (q *Queue) save(j job, o outcome, compressed, drawn []byte) {
 	}
 	if err != nil {
 		q.log.Err(pathless(err)).Str("account", j.file.Account).Msg("Can't write to the cache")
-		q.settle(j.item, Waiting, unsaved, true)
+		q.settle(j.item, outcome{Status: Waiting, Reason: unsaved}, true)
 		return
 	}
-	q.settle(j.item, o.Status, o.Reason, false)
+	q.settle(j.item, o, false)
 }
 
 // write puts a file in the cache in one step.
@@ -263,16 +264,33 @@ func (q *Queue) clean() {
 	q.log.Info().Int("files", removed).Msg("Cleaned the cache")
 }
 
-// reasonFrom makes a converter's detail fit for people. The paths in it are the container's, with
-// the user's own behind them; as a copy of the design has the same result, they must not show.
-func reasonFrom(detail string) string {
-	if before, _, found := strings.Cut(detail, "/tmp/"); found {
-		detail = strings.TrimRight(before, " :'\"(")
+// reasonFor sorts a failure by the texts that converter/worker.py and the client have for it. A
+// design can make up any text, and so choose the reason, but not its words.
+func reasonFor(r convert.Reply) string {
+	switch {
+	case r.Reason == "timeout":
+		return tooSlow
+	case r.Detail == "FreeCAD needed too much memory":
+		return tooHeavy
+	case strings.HasPrefix(r.Detail, "FreeCAD stopped"):
+		return stopped
+	case strings.Contains(r.Detail, "too large") || strings.Contains(r.Detail, "over 500 MB"):
+		return tooMuch
 	}
-	if detail == "" {
-		return "The converter gave no reason"
+	return unopened
+}
+
+// missingLinks names some of the links that lead nowhere.
+func missingLinks(links []string) string {
+	const most = 10
+	text := "Missing:"
+	for _, l := range links[:min(most, len(links))] {
+		text += "\n" + short(l)
 	}
-	return detail
+	if n := len(links) - most; n > 0 {
+		text += fmt.Sprintf("\nand %d more", n)
+	}
+	return text
 }
 
 // believable is the part of a converter's list of bodies that can be used.

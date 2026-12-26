@@ -341,6 +341,13 @@ func (f *fixture) idle() {
 	})
 }
 
+// sortedTail sorts all lines but the first two.
+func sortedTail(s string) string {
+	lines := strings.Split(s, "\n")
+	slices.Sort(lines[min(2, len(lines)):])
+	return strings.Join(lines, "\n")
+}
+
 func read(t *testing.T, r io.ReadCloser, err error) []byte {
 	t.Helper()
 	require.NoError(t, err)
@@ -472,12 +479,14 @@ func TestMissingLinkTurnsUp(t *testing.T) {
 	}
 	f.start()
 	s := f.becomes(f.ann, "Jar.FCStd", Failed)
-	assert.Equal(t, "a link is broken. 2 linked files are missing.", s.Reason)
+	assert.Equal(t, unopened+" "+linksGone, s.Reason)
+	assert.Equal(t, "a link is broken\nMissing:\n/home/zoe/Secret.FCStd\nparts/Lid.FCStd", sortedTail(s.Detail))
 
 	f.write(f.ann, "parts/Lid.FCStd", saved("lid"))
 	f.index(f.ann)
 	s = f.becomes(f.ann, "Jar.FCStd", Ready)
-	assert.Equal(t, "1 linked file is missing.", s.Reason)
+	assert.Equal(t, linksGone, s.Reason)
+	assert.Equal(t, "Missing:\n/home/zoe/Secret.FCStd", s.Detail)
 }
 
 // What the index does not list is not part of the library, and nothing would tell of its changes.
@@ -502,7 +511,8 @@ func TestFailureStaysUntilAsked(t *testing.T) {
 	f.index(f.ann)
 	stop := f.start()
 	s := f.becomes(f.ann, "Jar.FCStd", Failed)
-	assert.Equal(t, "OSError: cannot read", s.Reason, "no paths: a copy of the file elsewhere has the same result")
+	assert.Equal(t, unopened, s.Reason, "nothing that the design or the converter says")
+	assert.Equal(t, "OSError: cannot read '/tmp/job-3/in/Private folder/Jar.FCStd'", s.Detail)
 	f.replan(f.ann)
 	f.idle()
 	stop()
@@ -528,8 +538,11 @@ func TestReasons(t *testing.T) {
 		answer answer
 		want   State
 	}{
-		"timeout":  {answer{Reason: "timeout", Detail: "FreeCAD took more than 120 seconds"}, State{Status: Failed, Reason: "FreeCAD took more than 120 seconds"}},
-		"silent":   {answer{Reason: "failed"}, State{Status: Failed, Reason: "The converter gave no reason"}},
+		"timeout":  {answer{Reason: "timeout", Detail: "FreeCAD took more than 120 seconds"}, State{Status: Failed, Reason: tooSlow, Detail: "FreeCAD took more than 120 seconds"}},
+		"silent":   {answer{Reason: "failed"}, State{Status: Failed, Reason: unopened}},
+		"memory":   {answer{Reason: "failed", Detail: "FreeCAD needed too much memory"}, State{Status: Failed, Reason: tooHeavy, Detail: "FreeCAD needed too much memory"}},
+		"crash":    {answer{Reason: "failed", Detail: "FreeCAD stopped: Aborted"}, State{Status: Failed, Reason: stopped, Detail: "FreeCAD stopped: Aborted"}},
+		"large":    {answer{Reason: "failed", Detail: "the result is too large"}, State{Status: Failed, Reason: tooMuch, Detail: "the result is too large"}},
 		"empty":    {answer{Reason: "empty", Detail: "ignored"}, State{Status: Empty}},
 		"no mesh":  {answer{}, State{Status: Failed, Reason: badMesh}},
 		"bad mesh": {answer{data: append(triangle(), 0)}, State{Status: Failed, Reason: badMesh}},
@@ -850,9 +863,10 @@ func TestExportErrors(t *testing.T) {
 		assert.Empty(t, b)
 		return err
 	}
-	assert.ErrorContains(t, export(), "not a 3MF")
+	assert.Equal(t, &ExportError{Reason: badMesh}, export())
 	reply = answer{Reason: "failed", Detail: "ValueError: there is no body named 'Body'"}
-	assert.EqualError(t, export(), "ValueError: there is no body named 'Body'")
+	assert.Equal(t, &ExportError{noExport, "ValueError: there is no body named 'Body'"}, export())
+	assert.EqualError(t, export(), noExport)
 	reply = answer{drop: true}
 	n := len(f.c.got())
 	assert.ErrorIs(t, export(), ErrUnavailable)
@@ -860,7 +874,7 @@ func TestExportErrors(t *testing.T) {
 	assert.Equal(t, Ready, f.state(f.ann, "Jar.FCStd").Status)
 
 	_, err := f.Export(t.Context(), jar, nil)
-	assert.ErrorContains(t, err, "no bodies")
+	assert.ErrorContains(t, err, noExport)
 	other := jar
 	other.SHA256 = "x"
 	_, err = f.Export(t.Context(), other, []string{"Body"})
@@ -869,6 +883,33 @@ func TestExportErrors(t *testing.T) {
 	f.write(f.ann, "Jar.FCStd", saved("2"))
 	reply = answer{}
 	assert.ErrorIs(t, export(), ErrChanged)
+}
+
+func TestTooManyExports(t *testing.T) {
+	f := newFixture(t)
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.index(f.ann)
+	jar := f.file(f.ann, "Jar.FCStd")
+	ctx, cancel := context.WithCancel(t.Context()) // the queue is not running
+	var askers sync.WaitGroup
+	for range maxExports {
+		askers.Go(func() { _, _ = f.Export(ctx, jar, []string{"Body"}) })
+	}
+	f.eventually("full", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == maxExports })
+	_, err := f.Export(ctx, jar, []string{"Body"})
+	assert.ErrorIs(t, err, ErrBusy)
+	cancel()
+	askers.Wait()
+}
+
+func TestMissingLinks(t *testing.T) {
+	links := make([]string, 12)
+	for i := range links {
+		links[i] = fmt.Sprintf("L%d\n.FCStd", i)
+	}
+	got := missingLinks(links)
+	assert.Contains(t, got, "\nL9.FCStd\nand 2 more")
+	assert.NotContains(t, got, "L10")
 }
 
 func TestExportCanBeGivenUp(t *testing.T) {
@@ -920,7 +961,7 @@ func TestTooLargeToSend(t *testing.T) {
 	f.idle()
 	s := f.state(f.ann, "Jar.FCStd")
 	assert.Equal(t, Failed, s.Status)
-	assert.Contains(t, s.Reason, "over 500 MB")
+	assert.Equal(t, tooMuch, s.Reason)
 	assert.Empty(t, f.c.got())
 }
 
@@ -932,8 +973,8 @@ func TestNotReallyADesign(t *testing.T) {
 	f.index(f.ann)
 	f.start()
 	f.idle()
-	assert.Equal(t, State{Status: Failed, Reason: "not a design"}, f.state(f.ann, "Jar.FCStd"))
-	assert.Equal(t, State{Status: Failed, Reason: "not a design"}, f.state(f.ann, "None.FCStd"))
+	assert.Equal(t, State{Status: Failed, Reason: unopened, Detail: "not a design"}, f.state(f.ann, "Jar.FCStd"))
+	assert.Equal(t, State{Status: Failed, Reason: unopened, Detail: "not a design"}, f.state(f.ann, "None.FCStd"))
 }
 
 func TestLostCacheIsMadeAgain(t *testing.T) {
