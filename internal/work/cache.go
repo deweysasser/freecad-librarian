@@ -95,13 +95,18 @@ func readOutcome(name string) (o outcome, err error) {
 		return o, err
 	}
 	if err := json.Unmarshal(b, &o); err != nil {
-		return o, err
+		return o, errInvalid // err may quote the file
 	}
 	if !slices.Contains([]string{Ready, Empty, Failed}, o.Status) {
-		return o, errors.New("not a kept result")
+		return o, errInvalid
 	}
 	return o, nil
 }
+
+var errInvalid = errors.New("not a result of a conversion")
+
+// isLost tells whether a result is surely gone, and not only out of reach for now.
+func isLost(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errInvalid) }
 
 // keep turns a reply into a result.
 func (q *Queue) keep(j job, r convert.Reply) {
@@ -151,34 +156,69 @@ func (q *Queue) save(j job, o outcome, compressed, drawn []byte) {
 		err = q.write(j.item, outcomeExt, b)
 	}
 	if err != nil {
-		q.log.Err(pathless(err)).Str("account", j.file.Account).Msg("Can't write to the cache")
-		q.settle(j.item, outcome{Status: Waiting, Reason: unsaved}, true)
+		q.mu.Lock()
+		if q.unsaved == 0 {
+			q.log.Err(pathless(err)).Str("account", j.file.Account).Msg("Can't write to the cache, so nothing is converted until that works")
+		}
+		q.unsaved, q.unsavedOf = max(q.unsaved, len(compressed), len(drawn), len(b), 1), j.file.Account
+		q.mu.Unlock()
+		q.settle(j.item, outcome{Status: Waiting, Reason: unsaved}, false)
 		return
 	}
 	q.settle(j.item, o, false)
 }
 
+// testCache lets conversions go on once a file can be written like the one that could not be. It is
+// as large, because a full disk may still take a small one.
+func (q *Queue) testCache() {
+	q.mu.Lock()
+	size, account := q.unsaved, q.unsavedOf
+	q.mu.Unlock()
+	if size == 0 {
+		return
+	}
+	name, err := writeTemp(filepath.Join(q.dir, account), make([]byte, size))
+	if err != nil {
+		return
+	}
+	_ = os.Remove(name)
+	q.log.Info().Msg("The cache can be written again")
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.unsaved = 0
+	q.wake()
+}
+
 // write puts a file in the cache in one step.
 func (q *Queue) write(it *item, ext string, content []byte) error {
 	name := q.name(it, ext)
-	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(name), tmpPrefix)
+	tmp, err := writeTemp(filepath.Dir(name), content)
 	if err != nil {
 		return err
+	}
+	if err := os.Rename(tmp, name); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func writeTemp(dir string, content []byte) (name string, err error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, tmpPrefix)
+	if err != nil {
+		return "", err
 	}
 	_, err = f.Write(content)
 	if err == nil {
 		err = f.Sync()
 	}
-	if err = errors.Join(err, f.Close()); err == nil {
-		err = os.Rename(f.Name(), name)
-	}
-	if err != nil {
+	if err = errors.Join(err, f.Close()); err != nil {
 		_ = os.Remove(f.Name())
 	}
-	return err
+	return f.Name(), err
 }
 
 func (q *Queue) result(file store.File, ext string) (io.ReadSeekCloser, error) {
@@ -191,15 +231,20 @@ func (q *Queue) result(file store.File, ext string) (io.ReadSeekCloser, error) {
 	}
 	f, err := os.Open(q.name(d.item, ext))
 	if err != nil {
-		q.lost(d.item, err)
-		return nil, ErrNotReady
+		if q.lost(d.item, err) {
+			return nil, ErrNotReady
+		}
+		return nil, fmt.Errorf("reading the cache: %w", pathless(err))
 	}
 	return f, nil
 }
 
-// lost converts a design again whose result is no longer in the cache.
-func (q *Queue) lost(it *item, err error) {
+// lost converts a design again if err means that its result is no longer in the cache.
+func (q *Queue) lost(it *item, err error) bool {
 	q.log.Warn().Err(pathless(err)).Str("account", it.account).Msg("A result can't be read from the cache")
+	if !isLost(err) {
+		return false
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if it.status == Ready || it.status == Empty {
@@ -207,6 +252,7 @@ func (q *Queue) lost(it *item, err error) {
 		q.note(it.account)
 		q.wake()
 	}
+	return true
 }
 
 // drop removes the outcome of an item.

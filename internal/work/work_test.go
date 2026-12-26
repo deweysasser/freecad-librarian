@@ -19,9 +19,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -625,36 +627,333 @@ func TestDesignThatBreaksTheConverter(t *testing.T) {
 	assert.Len(t, f.c.got(), 5, "it stays failed")
 }
 
-// While the converter itself is broken, no design may be blamed for good.
-func TestBrokenConverterBlamesNoDesign(t *testing.T) {
+// While the converter itself is broken, no design may be blamed for good, and nothing else needs to
+// happen for them to be tried again.
+func TestConverterRecovers(t *testing.T) {
 	f := newFixture(t)
+	f.recheck = 100 * time.Millisecond
 	f.c.down = errors.New("no socket")
 	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.write(f.ann, "Hook.FCStd", saved("2"))
 	f.index(f.ann)
 	f.start()
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, Waiting, f.state(f.ann, "Jar.FCStd").Status)
 
-	broken := true
-	var mu sync.Mutex
-	f.c.answer = func(request) answer {
-		mu.Lock()
-		defer mu.Unlock()
-		return answer{drop: broken, data: triangle()}
-	}
+	var broken atomic.Bool
+	broken.Store(true)
+	f.c.answer = func(request) answer { return answer{drop: broken.Load(), data: triangle()} }
 	f.c.mu.Lock()
 	f.c.down = nil
 	f.c.mu.Unlock()
-	f.becomes(f.ann, "Jar.FCStd", Failed)
-	assert.Len(t, f.c.got(), 2)
+	doubted := State{Status: Waiting, Reason: notWorking}
+	f.eventually("both doubted", func() bool {
+		return reflect.DeepEqual(f.state(f.ann, "Jar.FCStd"), doubted) && reflect.DeepEqual(f.state(f.ann, "Hook.FCStd"), doubted)
+	})
+	n := len(f.c.got())
+	time.Sleep(450 * time.Millisecond)
+	probes := f.c.got()[n:]
+	assert.InDelta(t, 4, len(probes), 2, "one at each recheck")
+	assert.Contains(t, probes, "Jar.FCStd")
+	assert.Contains(t, probes, "Hook.FCStd")
 
-	mu.Lock()
-	broken = false
-	mu.Unlock()
-	f.write(f.ann, "Hook.FCStd", saved("2"))
-	f.index(f.ann)
+	broken.Store(false)
 	f.becomes(f.ann, "Hook.FCStd", Ready)
 	f.becomes(f.ann, "Jar.FCStd", Ready)
+}
+
+func TestRetryOfDoubted(t *testing.T) {
+	f := newFixture(t)
+	var broken atomic.Bool
+	broken.Store(true)
+	f.c.answer = func(request) answer { return answer{drop: broken.Load(), data: triangle()} }
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.index(f.ann)
+	f.start()
+	f.eventually("doubted", func() bool { return f.state(f.ann, "Jar.FCStd").Reason == notWorking })
+	broken.Store(false)
+	f.Retry(f.file(f.ann, "Jar.FCStd"))
+	f.becomes(f.ann, "Jar.FCStd", Ready)
+}
+
+// One account's trouble must not make others wait, nor someone who waits for an export.
+func TestPauseIsForOneAccount(t *testing.T) {
+	f := newFixture(t)
+	f.shortest, f.longest = time.Hour, time.Hour
+	f.c.answer = func(r request) answer {
+		if r.Op == "3mf" {
+			return answer{data: []byte("PK\x03\x04")}
+		}
+		return answer{drop: r.Main == "Bad.FCStd", data: triangle()}
+	}
+	f.write(f.ann, "Bad.FCStd", saved("1"))
+	f.index(f.ann)
+	f.start()
+	f.eventually("dropped", func() bool { return len(f.c.got()) == 1 && f.state(f.ann, "Bad.FCStd").Status == Waiting })
+	_, err := f.Export(t.Context(), f.file(f.ann, "Bad.FCStd"), []string{"Body"})
+	require.NoError(t, err)
+
+	f = newFixture(t)
+	f.shortest, f.longest = time.Hour, time.Hour
+	f.c.answer = func(r request) answer { return answer{drop: r.Main == "Bad.FCStd", data: triangle()} }
+	f.write(f.ann, "Bad.FCStd", saved("1"))
+	f.index(f.ann)
+	f.start()
+	f.eventually("dropped", func() bool { return len(f.c.got()) == 1 && f.state(f.ann, "Bad.FCStd").Status == Waiting })
+	f.write(f.bob, "Hook.FCStd", saved("1"))
+	f.index(f.bob)
+	f.becomes(f.bob, "Hook.FCStd", Ready)
+}
+
+func TestExportsLeaveOnePlace(t *testing.T) {
+	f := newFixture(t)
+	f.workers = 2
+	stopAsking, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var exporting, most atomic.Int32
+	started := make(chan struct{}, 1000)
+	f.c.answer = func(r request) answer {
+		if r.Op != "3mf" {
+			return answer{Reason: "empty"}
+		}
+		if n := exporting.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		defer exporting.Add(-1)
+		started <- struct{}{}
+		time.Sleep(20 * time.Millisecond)
+		return answer{data: []byte("PK\x03\x04")}
+	}
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.index(f.ann)
+	f.start()
+	f.idle()
+	jar := f.file(f.ann, "Jar.FCStd")
+	var askers sync.WaitGroup
+	for range 4 {
+		askers.Go(func() {
+			for stopAsking.Err() == nil {
+				if _, err := f.Export(stopAsking, jar, []string{"Body"}); errors.Is(err, ErrBusy) {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		})
+	}
+	<-started
+	f.eventually("alone, they may have both", func() bool { return most.Load() == 2 })
+	for i := range 5 {
+		f.write(f.bob, fmt.Sprintf("Hook%c.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+	}
+	f.index(f.bob)
+	deadline := time.Now().Add(5 * time.Second)
+	for i := range 5 {
+		for f.state(f.bob, fmt.Sprintf("Hook%c.FCStd", 'a'+i)).Status != Empty {
+			require.True(t, time.Now().Before(deadline), "previews of another account starve")
+			time.Sleep(time.Millisecond)
+		}
+	}
+	cancel()
+	askers.Wait()
+}
+
+func TestFileFrom1970(t *testing.T) {
+	f := newFixture(t)
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	require.NoError(t, os.Chtimes(filepath.Join(f.root, "ann/Jar.FCStd"), time.Unix(0, 0), time.Unix(0, 0)))
+	f.index(f.ann)
+	f.start()
+	f.becomes(f.ann, "Jar.FCStd", Ready)
+}
+
+func TestCacheThatCannotBeWritten(t *testing.T) {
+	f := newFixture(t)
+	f.probe = 30 * time.Millisecond
+	var log bytes.Buffer
+	f.log = zerolog.New(zerolog.SyncWriter(&log))
+	f.c.answer = func(r request) answer {
+		if r.Op == "3mf" {
+			return answer{data: []byte("PK\x03\x04")}
+		}
+		return answer{data: triangle()}
+	}
+	for i := range 4 {
+		f.write(f.ann, fmt.Sprintf("Jar%c.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+	}
+	f.index(f.ann)
+	dir := filepath.Join(f.dir, f.ann.ID)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.Chmod(dir, 0o500))
+	defer os.Chmod(dir, 0o700)
+	f.recheck = 40 * time.Millisecond
+	assert.Empty(t, f.Problem())
+	stop := f.start()
+	f.eventually("problem", func() bool { return f.Problem() != "" })
+	time.Sleep(200 * time.Millisecond)
+	assert.Len(t, f.c.got(), 1, "nothing is converted only to be thrown away")
+	assert.Equal(t, State{Status: Waiting, Reason: unsaved}, f.state(f.ann, "Jard.FCStd"))
+	_, err := f.Export(t.Context(), f.file(f.ann, "Jara.FCStd"), []string{"Body"})
+	assert.NoError(t, err)
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	f.idle()
+	assert.Equal(t, Ready, f.state(f.ann, "Jard.FCStd").Status)
+	assert.Empty(t, f.Problem())
+	stop()
+	assert.Equal(t, 1, strings.Count(log.String(), "Can't write"), log.String())
+}
+
+// Each wake makes a worker look at everything, so results that are there already must not cause any.
+func TestReadyDesignsWakeNobody(t *testing.T) {
+	f := newFixture(t)
+	f.c.answer = func(request) answer { return answer{Reason: "empty"} }
+	for i := range 20 {
+		f.write(f.ann, fmt.Sprintf("Jar%c.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+	}
+	f.index(f.ann)
+	stop := f.start()
+	f.idle()
+	stop()
+	f.restart()
+	before := f.news
+	f.replan(f.ann)
+	f.replan(f.ann)
+	assert.Equal(t, before, f.news)
+}
+
+func TestUnreadableCacheIsNotLost(t *testing.T) {
+	f := newFixture(t)
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.index(f.ann)
+	stop := f.start()
+	f.idle()
+	dir := filepath.Join(f.dir, f.ann.ID)
+	require.NoError(t, os.Chmod(dir, 0))
+	defer os.Chmod(dir, 0o700)
+	jar := f.file(f.ann, "Jar.FCStd")
+	_, err := f.Mesh(jar)
+	assert.ErrorIs(t, err, fs.ErrPermission)
+	assert.NotContains(t, err.Error(), f.dir)
+	assert.Equal(t, State{Status: Ready}, f.State(jar))
+	stop()
+
+	f.restart()
+	assert.ErrorIs(t, f.plan(t.Context(), f.ann.ID), fs.ErrPermission)
+	f.start()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, Waiting, f.State(jar).Status)
+	require.NoError(t, os.Chmod(dir, 0o700))
+	f.replan(f.ann)
+	assert.Equal(t, Ready, f.State(jar).Status)
+	assert.Len(t, f.c.got(), 1)
+
+	require.NoError(t, os.WriteFile(f.name(f.designs[f.ann.ID][jar.ID].item, outcomeExt), []byte("{"), 0o600))
+	assert.Equal(t, Waiting, f.State(jar).Status, "invalid content is lost")
+	f.becomes(f.ann, "Jar.FCStd", Ready)
+	assert.Len(t, f.c.got(), 2)
+}
+
+func TestExportEndsWithTheQueue(t *testing.T) {
+	f := newFixture(t)
+	arrived := make(chan struct{}, 10)
+	f.c.answer = func(request) answer { arrived <- struct{}{}; <-t.Context().Done(); return answer{drop: true} }
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.index(f.ann)
+	stop := f.start()
+	<-arrived
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.Export(context.Background(), f.file(f.ann, "Jar.FCStd"), []string{"Body"})
+		done <- err
+	}()
+	f.eventually("export waits", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == 1 })
+	stop()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, ErrUnavailable)
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting")
+	}
+}
+
+func TestDroppedExportWithoutAsker(t *testing.T) {
+	f := newFixture(t)
+	arrived, proceed := make(chan struct{}, 10), make(chan struct{})
+	f.c.answer = func(r request) answer {
+		if r.Op == "3mf" {
+			arrived <- struct{}{}
+			<-proceed
+			return answer{drop: true}
+		}
+		return answer{Reason: "empty"}
+	}
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.index(f.ann)
+	f.start()
+	f.idle()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.Export(ctx, f.file(f.ann, "Jar.FCStd"), []string{"Body"})
+		done <- err
+	}()
+	<-arrived
+	cancel()
+	assert.ErrorIs(t, <-done, context.Canceled)
+	close(proceed)
+	time.Sleep(100 * time.Millisecond)
+	f.idle()
+	assert.Len(t, f.c.got(), 2)
+}
+
+func TestAccountIsDisabledWhileItWaits(t *testing.T) {
+	f := newFixture(t)
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.write(f.ann, "Hook.FCStd", saved("2"))
+	f.index(f.ann)
+	require.NoError(t, f.st.SetDisabled(t.Context(), f.ann.ID, true))
+	j, ok := f.take(t.Context())
+	require.True(t, ok)
+	f.batch(t.Context(), j)
+	assert.Empty(t, f.c.got())
+	assert.Empty(t, f.designs)
+}
+
+func TestOneThumbnailAtATime(t *testing.T) {
+	f := newFixture(t)
+	f.workers = 2
+	for i := range 3 {
+		f.write(f.ann, fmt.Sprintf("Jar%c.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+	}
+	f.index(f.ann)
+	f.drawing.Lock() // as if another were being drawn
+	f.start()
+	f.eventually("both at work", func() bool { return len(f.c.got()) == 2 })
+	time.Sleep(200 * time.Millisecond)
+	assert.Len(t, f.c.got(), 2)
+	cached, _ := filepath.Glob(filepath.Join(f.dir, "*", "*"))
+	assert.Empty(t, cached)
+	f.drawing.Unlock()
+	f.idle()
+	assert.Len(t, f.c.got(), 3)
+}
+
+func TestRecheck(t *testing.T) {
+	f := newFixture(t)
+	f.recheck = 100 * time.Millisecond
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.index(f.ann)
+	jar := filepath.Join(f.root, "ann/Jar.FCStd")
+	require.NoError(t, os.Chmod(jar, 0))
+	unused := filepath.Join(f.dir, f.ann.ID, "unused.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(unused), 0o700))
+	require.NoError(t, os.WriteFile(unused, nil, 0o600))
+	old := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(unused, old, old))
+	f.start()
+	f.eventually("held", func() bool { return f.state(f.ann, "Jar.FCStd").Reason == moved })
+	require.NoError(t, os.Chmod(jar, 0o644))
+	f.becomes(f.ann, "Jar.FCStd", Ready) // though the index says nothing new
+	f.eventually("cleaned", func() bool { _, err := os.Stat(unused); return errors.Is(err, fs.ErrNotExist) })
 }
 
 // A result must belong to the content that its key names.

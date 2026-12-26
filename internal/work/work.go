@@ -52,7 +52,7 @@ var (
 	ErrNotReady = errors.New("the design is not converted")
 	// ErrChanged means that a file is no longer as the index has it.
 	ErrChanged = errors.New("the design has just changed")
-	// ErrUnavailable means that the converter did not answer twice.
+	// ErrUnavailable means that the converter did not answer twice, or that the queue has ended.
 	ErrUnavailable = errors.New("the converter is not available")
 	// ErrBusy means that too many exports of the same owner's files wait already.
 	ErrBusy = errors.New("too many exports are waiting")
@@ -63,17 +63,19 @@ const maxExports = 3
 
 // All reasons there are. What the converter says goes into a detail.
 const (
-	badMesh   = "The converter returned a result that can't be used."
-	broke     = "The converter stopped twice while it worked on this design."
-	moved     = "The design changed, or could not be read, while it was converted. This is tried again."
-	unsaved   = "The result could not be saved. This is tried again."
-	tooMuch   = "The design, or the files it links to, are too large."
-	tooSlow   = "The conversion took too long."
-	tooHeavy  = "The conversion needed too much memory."
-	stopped   = "FreeCAD stopped while it worked on this design."
-	unopened  = "FreeCAD could not open or convert this design."
-	noExport  = "FreeCAD could not make this 3MF."
-	linksGone = "Linked files are missing."
+	badMesh = "The converter returned a result that can't be used."
+	broke   = "The converter stopped twice while it worked on this design."
+	moved   = "The design changed, or could not be read, while it was converted. This is tried again."
+	// The next is no fault of the design's, as far as is known.
+	notWorking = "The converter is not working. This is tried again."
+	unsaved    = "The result could not be saved. This is tried again."
+	tooMuch    = "The design, or the files it links to, are too large."
+	tooSlow    = "The conversion took too long."
+	tooHeavy   = "The conversion needed too much memory."
+	stopped    = "FreeCAD stopped while it worked on this design."
+	unopened   = "FreeCAD could not open or convert this design."
+	noExport   = "FreeCAD could not make this 3MF."
+	linksGone  = "Linked files are missing."
 )
 
 // Queue converts designs. Its methods ask nobody's permission: give them only a file that the
@@ -89,23 +91,33 @@ type Queue struct {
 	workers           int           // batches at once
 	turn              time.Duration // how long a batch may go on while another account waits
 	recheck           time.Duration // between looks at everything, in case something was missed or held
-	shortest, longest time.Duration // pauses while the converter does not work
+	probe             time.Duration // between tests of a cache that can't be written
+	shortest, longest time.Duration // pauses of an account after a connection without a reply
 
-	look    chan string // accounts to plan again
-	drawing sync.Mutex  // a hostile mesh may take 1 GB to draw, so only one at a time
+	look    chan string   // accounts to plan again
+	ended   chan struct{} // closed when Run ends
+	drawing sync.Mutex    // a hostile mesh may take 1 GB to draw, so only one at a time
 
-	mu       sync.Mutex
-	designs  map[string]map[string]*design // by account and file ID; a design does not change
-	items    map[string]*item              // by account and key
-	exports  []*export                     // that wait
-	planning map[string]bool               // accounts being planned; true if it must happen once more
-	served   map[string]int                // when each account last had its turn
-	turns    int
-	replies  int // from converters, ever
-	pause    time.Duration
-	until    time.Time     // the end of the pause
-	news     chan struct{} // closed when there may be something to do
-	watchers map[*watcher]bool
+	mu        sync.Mutex
+	designs   map[string]map[string]*design // by account and file ID; a design does not change
+	items     map[string]*item              // by account and key
+	exports   []*export                     // that wait
+	running   map[string]int                // exports at work, by account
+	planning  map[string]bool               // accounts being planned; true if it must happen once more
+	served    map[string]int                // when each account last had its turn
+	turns     int
+	replies   int // from converters, ever
+	pauses    map[string]pause
+	unsaved   int           // the size of a result that could not be saved, while no other can be either, or 0
+	unsavedOf string        // whose it was
+	news      chan struct{} // closed when there may be something to do
+	watchers  map[*watcher]bool
+}
+
+// pause keeps the previews of an account waiting.
+type pause struct {
+	length time.Duration
+	until  time.Time
 }
 
 // design is a file with what its result depends on.
@@ -127,15 +139,16 @@ type item struct {
 	status         string
 	reason, detail string
 	held           bool // it waits for the next recheck
-	drops          int  // connections that ended while it was converted
+	drops          int  // connections that ended while it was converted, since one last worked
 	dropped        int  // what Queue.replies was at the last of them
-	doubted        bool // it failed, but perhaps because no converter works
+	doubted        bool // it broke connections, but perhaps because no converter works
 }
 
 type export struct {
 	design design
 	bodies []string
 	tries  int
+	gone   bool // nobody waits for it any more
 	done   chan result
 }
 
@@ -157,20 +170,22 @@ func New(client *convert.Client, lib *library.Library, st *store.Store, dir stri
 	return &Queue{
 		client: client, lib: lib, st: st, dir: dir, log: log.Logger,
 		workers: 2, // see Client.Batch
-		turn:    time.Minute, recheck: 10 * time.Minute, shortest: time.Second, longest: time.Minute,
-		look:    make(chan string, 100),
+		turn:    time.Minute, recheck: 10 * time.Minute, probe: time.Minute, shortest: time.Second, longest: time.Minute,
+		look: make(chan string, 100), ended: make(chan struct{}),
 		designs: map[string]map[string]*design{}, items: map[string]*item{}, planning: map[string]bool{},
+		running: map[string]int{}, pauses: map[string]pause{},
 		served: map[string]int{}, news: make(chan struct{}), watchers: map[*watcher]bool{},
 	}
 }
 
 // Run converts whatever the index has until ctx ends, and then returns nil. Call it once.
 func (q *Queue) Run(ctx context.Context) error {
+	var running sync.WaitGroup
+	defer running.Wait()
+	defer close(q.ended)
 	if err := os.MkdirAll(q.dir, 0o700); err != nil {
 		return err
 	}
-	var running sync.WaitGroup
-	defer running.Wait()
 	for range q.workers {
 		running.Go(func() {
 			for {
@@ -184,6 +199,8 @@ func (q *Queue) Run(ctx context.Context) error {
 	}
 	tick := time.NewTicker(q.recheck)
 	defer tick.Stop()
+	probe := time.NewTicker(q.probe)
+	defer probe.Stop()
 	var cleaned time.Time
 	q.replanAll(ctx, &running)
 	for {
@@ -197,6 +214,8 @@ func (q *Queue) Run(ctx context.Context) error {
 			q.replan(ctx, &running, account)
 		case account := <-q.look:
 			q.replan(ctx, &running, account)
+		case <-probe.C:
+			q.testCache()
 		case <-tick.C:
 			q.release()
 			q.replanAll(ctx, &running)
@@ -208,14 +227,33 @@ func (q *Queue) Run(ctx context.Context) error {
 	}
 }
 
-// release lets everything that was held be tried again.
+// release lets everything that was held be tried again, and one of the designs that broke the
+// converter, or met a broken one: if it works again, answered releases the rest.
 func (q *Queue) release() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	var first *item
 	for _, it := range q.items {
 		it.held = false
+		if it.doubted && (first == nil || it.drops < first.drops) { // so that each has its turn
+			first = it
+		}
+	}
+	if first != nil {
+		first.doubted = false
 	}
 	q.wake()
+}
+
+// Problem says why nothing is converted at all, or "". It is about the server, not about any
+// account.
+func (q *Queue) Problem() string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.unsaved > 0 {
+		return "The results of conversions can't be saved, so no design is converted for now."
+	}
+	return ""
 }
 
 func (q *Queue) replanAll(ctx context.Context, running *sync.WaitGroup) {
@@ -297,7 +335,6 @@ func (q *Queue) plan(ctx context.Context, account string) error {
 	q.designs[account] = designs
 	q.forget(account)
 	q.note(account)
-	q.wake()
 	q.mu.Unlock()
 	if len(unknown) == 0 {
 		return nil
@@ -308,6 +345,7 @@ func (q *Queue) plan(ctx context.Context, account string) error {
 		return err
 	}
 	defer folder.Close()
+	var unread error
 	for _, d := range unknown { // in the order of Versions, so the most wanted first
 		known, err := examine(ctx, folder, d.file, entries)
 		if err != nil {
@@ -317,15 +355,20 @@ func (q *Queue) plan(ctx context.Context, account string) error {
 			continue
 		}
 		if known.item == nil {
-			known.item = q.itemOf(account, cacheKey(account, "preview", *known))
+			if known.item, err = q.itemOf(account, cacheKey(account, "preview", *known)); err != nil {
+				unread = err // the others may be fine
+				continue
+			}
 		}
 		q.mu.Lock()
 		designs[d.file.ID] = known
 		q.note(account)
-		q.wake()
+		if known.item.status == Waiting { // a wake makes the workers look at everything
+			q.wake()
+		}
 		q.mu.Unlock()
 	}
-	return nil
+	return unread
 }
 
 // holds tells whether what is known of a design is still true for f and the index it is from.
@@ -365,7 +408,7 @@ func examine(ctx context.Context, folder *os.Root, f store.File, entries map[str
 			d.missing = append(d.missing, p)
 			continue
 		}
-		if info, err := fcstd.Lstat(folder, p); err != nil || info.Size() != e.Size || !info.ModTime().Equal(e.ModTime) {
+		if info, err := fcstd.Lstat(folder, p); err != nil || info.Size() != e.Size || !sameTime(info.ModTime(), e.ModTime) {
 			return nil, nil
 		}
 		d.parts = append(d.parts, part{p, e.SHA256, e.Size})
@@ -373,23 +416,31 @@ func examine(ctx context.Context, folder *os.Root, f store.File, entries map[str
 	return d, nil
 }
 
+// sameTime compares a file's time with the store's, which has no time for the start of 1970.
+func sameTime(file, indexed time.Time) bool {
+	return file.Equal(indexed) || indexed.IsZero() && file.UnixNano() == 0
+}
+
 // itemOf finds the preview for a key, in memory or in the cache, or makes one that waits.
-func (q *Queue) itemOf(account, key string) *item {
+func (q *Queue) itemOf(account, key string) (*item, error) {
 	id := account + "/" + key
 	q.mu.Lock()
 	it := q.items[id]
 	q.mu.Unlock()
 	if it != nil {
-		return it
+		return it, nil
 	}
 	it = &item{account: account, key: key, status: Waiting}
-	if o, err := q.load(it); err == nil {
+	switch o, err := q.load(it); {
+	case err == nil:
 		it.status, it.reason, it.detail = o.Status, o.Reason, o.Detail
+	case !isLost(err):
+		return nil, err // the result may well be there, so the next recheck looks again
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.items[id] = it // only plan adds items, and one account is planned once at a time
-	return it
+	return it, nil
 }
 
 // forget drops the items of an account that no design wants. The caller has the lock.
@@ -411,20 +462,15 @@ func (q *Queue) wake() {
 	q.news = make(chan struct{})
 }
 
-// waiting gives the most wanted job of each account. The caller has the lock.
+// waiting gives the most wanted job of each account that may start one. The caller has the lock.
 func (q *Queue) waiting() map[string]job {
 	best := map[string]job{}
-	for _, e := range q.exports {
-		if account := e.design.file.Account; best[account].design == nil {
-			best[account] = job{design: &e.design, export: e}
-		}
-	}
 	for account, designs := range q.designs {
-		if best[account].design != nil {
+		if q.unsaved > 0 || time.Until(q.pauses[account].until) > 0 {
 			continue
 		}
 		for _, d := range designs {
-			if d.item == nil || d.item.status != Waiting || d.item.held {
+			if d.item == nil || d.item.status != Waiting || d.item.held || d.item.doubted {
 				continue
 			}
 			j := job{design: d, class: 2}
@@ -434,6 +480,23 @@ func (q *Queue) waiting() map[string]job {
 			if b := best[account]; b.design == nil || j.before(b) {
 				best[account] = j
 			}
+		}
+	}
+	exports := map[string]job{}
+	others := map[string]bool{} // accounts with anything waiting
+	for account := range best {
+		others[account] = true
+	}
+	for _, e := range q.exports {
+		if account := e.design.file.Account; exports[account].design == nil {
+			exports[account] = job{design: &e.design, export: e}
+			others[account] = true
+		}
+	}
+	for account, j := range exports {
+		// One account's exports must not take every place while another account waits.
+		if q.running[account] == 0 || len(others) == 1 {
+			best[account] = j
 		}
 	}
 	return best
@@ -449,6 +512,7 @@ func (j job) before(b job) bool {
 func (q *Queue) claim(j job) {
 	if j.export != nil {
 		q.exports = slices.DeleteFunc(q.exports, func(e *export) bool { return e == j.export })
+		q.running[j.file.Account]++
 		return
 	}
 	j.item.status, j.item.reason, j.item.detail = Running, "", ""
@@ -461,13 +525,10 @@ func (q *Queue) take(ctx context.Context) (first job, ok bool) {
 	for ctx.Err() == nil {
 		q.mu.Lock()
 		news := q.news
-		pause := time.Until(q.until)
-		if pause <= 0 {
-			for account, j := range q.waiting() {
-				if !ok || cmp.Or(cmp.Compare(j.class, first.class), cmp.Compare(q.served[account], q.served[first.file.Account]),
-					cmp.Compare(account, first.file.Account)) < 0 {
-					first, ok = j, true
-				}
+		for account, j := range q.waiting() {
+			if !ok || cmp.Or(cmp.Compare(j.class, first.class), cmp.Compare(q.served[account], q.served[first.file.Account]),
+				cmp.Compare(account, first.file.Account)) < 0 {
+				first, ok = j, true
 			}
 		}
 		if ok {
@@ -477,11 +538,14 @@ func (q *Queue) take(ctx context.Context) (first job, ok bool) {
 			q.mu.Unlock()
 			return first, true
 		}
-		q.mu.Unlock()
-		var over <-chan time.Time
-		if pause > 0 {
-			over, news = time.After(pause), nil
+		var over <-chan time.Time // the first end of a pause
+		shortest := time.Duration(0)
+		for _, p := range q.pauses {
+			if left := time.Until(p.until); left > 0 && (over == nil || left < shortest) {
+				over, shortest = time.After(left), left
+			}
 		}
+		q.mu.Unlock()
 		select {
 		case <-ctx.Done():
 		case <-news:
@@ -525,11 +589,13 @@ func (q *Queue) batch(ctx context.Context, first job) {
 			}
 			if err != nil {
 				current = nil
+				q.over(j)
 				q.hold(j, err)
 				continue
 			}
 			current, sent = &j, files
 			more := yield(req)
+			q.over(j)
 			closeAll(files)
 			if !more {
 				return
@@ -544,7 +610,22 @@ func (q *Queue) batch(ctx context.Context, first job) {
 		}
 	})
 	if err != nil {
-		q.disconnected(ctx, current, n > 0, !worked, err)
+		q.disconnected(ctx, first.file.Account, current, n > 0, !worked, err)
+	}
+}
+
+// over notes that a job has left its place.
+func (q *Queue) over(j job) {
+	if j.export == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.running[j.file.Account]--; q.running[j.file.Account] == 0 {
+		delete(q.running, j.file.Account)
+	}
+	if len(q.exports) > 0 {
+		q.wake()
 	}
 }
 
@@ -567,6 +648,8 @@ func (f *sentFile) Read(p []byte) (int, error) {
 	return n, err
 }
 
+var errDisabled = errors.New("the account is disabled")
+
 func closeAll(files []*sentFile) {
 	for _, f := range files {
 		_ = f.Close()
@@ -584,6 +667,9 @@ func (q *Queue) open(ctx context.Context, j job) (req convert.Request, files []*
 	a, err := q.st.Account(ctx, j.file.Account)
 	if err != nil {
 		return req, nil, err
+	}
+	if a.Disabled {
+		return req, nil, errDisabled
 	}
 	folder, err := q.lib.Folder(a)
 	if err != nil {
@@ -612,12 +698,17 @@ func (q *Queue) answered(j job, sent []*sentFile, r convert.Reply) bool {
 	if given {
 		q.mu.Lock()
 		q.replies++
-		q.pause = 0
+		paused := len(q.pauses) > 0
+		clear(q.pauses)
 		for _, it := range q.items {
 			if it.doubted { // converters do work, so it deserves another try
-				it.status, it.reason, it.doubted, it.drops = Waiting, "", false, 1
+				it.reason, it.doubted, it.drops = "", false, 1
 				q.note(it.account)
+				paused = true
 			}
+		}
+		if paused {
+			q.wake()
 		}
 		q.mu.Unlock()
 	}
@@ -656,6 +747,18 @@ func (e *export) finish(r convert.Reply) {
 
 // hold puts a job aside whose files are not as the index has them. The index follows, usually.
 func (q *Queue) hold(j job, err error) {
+	if errors.Is(err, errDisabled) {
+		q.mu.Lock()
+		delete(q.designs, j.file.Account) // as plan does
+		if j.export == nil {
+			j.item.status = Waiting
+		}
+		q.mu.Unlock()
+		if j.export != nil {
+			j.export.done <- result{err: ErrNotReady}
+		}
+		return
+	}
 	q.log.Warn().AnErr("cause", pathless(err)).Str("account", j.file.Account).Str("file", j.file.ID).
 		Msg("A design changed, or can't be read, so it is not converted now")
 	if j.export != nil {
@@ -676,8 +779,12 @@ func (q *Queue) settle(it *item, o outcome, held bool) {
 // disconnected deals with a connection that failed, or ended without a reply for j. If the files
 // of j were being sent, the design may be the cause, so it gets one more try. It is given up for
 // good only if a converter has answered something between the two: otherwise the converter itself
-// may be broken, and no design must be blamed for that. The others of the batch just wait again.
-func (q *Queue) disconnected(ctx context.Context, j *job, sending, idle bool, err error) {
+// may be broken, and no design must be blamed for that; see release. The others of the batch just
+// wait again. After a connection without any reply, the account's previews pause.
+func (q *Queue) disconnected(ctx context.Context, account string, j *job, sending, idle bool, err error) {
+	if j != nil && !sending {
+		q.over(*j)
+	}
 	stopping := ctx.Err() != nil
 	giveUp := false
 	q.mu.Lock()
@@ -690,8 +797,8 @@ func (q *Queue) disconnected(ctx context.Context, j *job, sending, idle bool, er
 	if !stopping {
 		q.log.Warn().Err(err).Msg("A connection to the converter failed")
 		if idle {
-			q.pause = min(max(2*q.pause, q.shortest), q.longest)
-			q.until = time.Now().Add(q.pause)
+			length := min(max(2*q.pauses[account].length, q.shortest), q.longest)
+			q.pauses[account] = pause{length, time.Now().Add(length)}
 		}
 	}
 	defer q.wake()
@@ -699,7 +806,9 @@ func (q *Queue) disconnected(ctx context.Context, j *job, sending, idle bool, er
 		return
 	}
 	if e := j.export; e != nil {
-		if e.tries++; e.tries < 2 || stopping {
+		if e.tries++; e.gone || stopping {
+			return
+		} else if e.tries < 2 {
 			q.exports = append([]*export{e}, q.exports...)
 		} else {
 			e.done <- result{err: ErrUnavailable}
@@ -718,7 +827,7 @@ func (q *Queue) disconnected(ctx context.Context, j *job, sending, idle bool, er
 			giveUp = true
 			it.status = Running // until it is saved
 		default:
-			it.status, it.reason, it.doubted = Failed, broke, true
+			it.reason, it.doubted = notWorking, true
 		}
 	}
 	q.note(it.account)
@@ -748,8 +857,7 @@ func (q *Queue) State(file store.File) State {
 
 	if s.Status == Ready || s.Status == Empty {
 		o, err := q.load(it)
-		if err != nil {
-			q.lost(it, err)
+		if err != nil && q.lost(it, err) {
 			return State{Status: Waiting}
 		}
 		s.Bodies = o.Bodies
@@ -761,10 +869,11 @@ func (q *Queue) State(file store.File) State {
 	return s
 }
 
-// Mesh opens the preview of a file, compressed with gzip, or gives ErrNotReady.
+// Mesh opens the preview of a file, compressed with gzip, or gives ErrNotReady. Another error means
+// that the cache can't be read just now.
 func (q *Queue) Mesh(file store.File) (io.ReadSeekCloser, error) { return q.result(file, meshExt) }
 
-// Thumbnail opens the picture of a file, a PNG, or gives ErrNotReady.
+// Thumbnail opens the picture of a file, a PNG, with the errors of Mesh.
 func (q *Queue) Thumbnail(file store.File) (io.ReadSeekCloser, error) {
 	return q.result(file, pictureExt)
 }
@@ -774,7 +883,7 @@ func (q *Queue) Retry(file store.File) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	d := q.find(file)
-	if d == nil || d.item.status != Failed && !d.item.held {
+	if d == nil || d.item.status != Failed && !d.item.held && !d.item.doubted {
 		return
 	}
 	it := d.item
@@ -788,6 +897,7 @@ func (q *Queue) Retry(file store.File) {
 	}
 	q.drop(it)
 	it.status, it.reason, it.detail, it.held, it.drops, it.doubted = Waiting, "", "", false, 0, false
+	delete(q.pauses, it.account)
 	q.note(it.account)
 	q.wake()
 }
@@ -819,15 +929,20 @@ func (q *Queue) Export(ctx context.Context, file store.File, bodies []string) ([
 	q.exports = append(q.exports, e)
 	q.wake()
 	q.mu.Unlock()
+	var err error
 	select {
 	case r := <-e.done:
 		return r.data, r.err
 	case <-ctx.Done():
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		q.exports = slices.DeleteFunc(q.exports, func(other *export) bool { return other == e })
-		return nil, ctx.Err()
+		err = ctx.Err()
+	case <-q.ended:
+		err = ErrUnavailable
 	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	e.gone = true
+	q.exports = slices.DeleteFunc(q.exports, func(other *export) bool { return other == e })
+	return nil, err
 }
 
 // watcher is one reader of Watch.
