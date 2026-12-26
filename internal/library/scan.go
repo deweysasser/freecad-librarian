@@ -342,8 +342,8 @@ func (f *follower) compare(s *sighting, now time.Time) {
 	}
 	for p, is := range s.files {
 		was, there := f.seen[p]
-		if !there || !was.same(is) {
-			f.since[p] = now
+		if !there || was.size != is.size || was.modified != is.modified {
+			f.since[p] = now // read tells the rest: another inode alone only means to read it again
 		} else if k, ok := f.known[p]; ok && was.inode == 0 {
 			k.stat = is // from now on another file in its place is noticed
 			f.known[p] = k

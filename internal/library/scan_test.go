@@ -434,6 +434,20 @@ func TestReplacedWithSameSizeAndTime(t *testing.T) {
 	}
 }
 
+// Some file systems give a file another inode number now and then. It must not hold up the index.
+func TestOnlyInodeOrChangeTimeDiffers(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar v1.FCStd", "1")
+	l.settle()
+	l.read = nil
+	time.Sleep(20 * time.Millisecond) // the clock of change times has coarse steps
+	require.NoError(t, os.Chmod(filepath.Join(l.dir, "Jar v1.FCStd"), 0o600))
+	l.after(time.Second)
+	assert.Equal(t, []string{"Jar v1.FCStd"}, l.read, "read again at once")
+	l.after(time.Second)
+	assert.Len(t, l.read, 1, "and only once")
+}
+
 func TestFileFrom1970(t *testing.T) {
 	l := newLib(t)
 	l.write("Jar v1.FCStd", "1")
