@@ -33,15 +33,16 @@ type Matcher struct {
 
 // NewMatcher prepares to match against versions.
 func NewMatcher(versions []Item) *Matcher {
-	m := &Matcher{stems: map[string][]candidate{}, names: map[string]bool{}, shared: designs{least: map[string]int{}}}
+	m := &Matcher{stems: map[string][]candidate{}, names: map[string]bool{}, shared: designs{map[uint64][]*design{}, map[string]int{}}}
+	seen := map[string]bool{}
 	for _, item := range versions {
 		name, v := Split(item.Stem)
 		c := candidate{item: item, stem: Key(item.Stem), name: Key(name), versioned: v.Label != ""}
 		m.stems[c.stem] = append(m.stems[c.stem], c)
 		m.names[c.name] = true
 		// The stem too, since Split can leave part of a version in a name.
-		m.shared.add(c.name, fold(c.name, false))
-		m.shared.add(c.name, fold(c.stem, false))
+		m.shared.add(c.name, fold(c.name, false), seen)
+		m.shared.add(c.name, fold(c.stem, false), seen)
 	}
 	return m
 }
@@ -52,9 +53,8 @@ func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
 }
 
 // Match finds what an export or note belongs to among the library's versions. The
-// placement is a best guess, since names alone cannot always tell; OwnerOnly, decided apart
-// apart, is what keeps a wrong guess from showing a private file, as designs are
-// shared one by one.
+// placement is a best guess, since names alone cannot always tell; OwnerOnly, decided apart,
+// is what keeps a wrong guess from showing a private file, as designs are shared one by one.
 //
 // The export belongs to the version with the longest stem it starts with, followed by nothing
 // or a "-": "Salt Jar v5-Lid" is from "Salt Jar v5". Failing that, it is Loose on the design its

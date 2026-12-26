@@ -1,6 +1,8 @@
 package names
 
 import (
+	"fmt"
+	"hash/maphash"
 	"regexp"
 	"slices"
 	"strings"
@@ -12,50 +14,48 @@ import (
 // Sharing is a separate question from placement, and uses none of its rules. It is loose on
 // purpose: it may hide an export that could have been shared, and must not do the reverse.
 
-// designs holds the words of every design's name and version stems as a trie, so that an
-// export is compared with all of them at once, and only as far as some reading still fits.
+// Names are untrusted, so what one may cost is fixed: a design keeps maxWords words of each
+// distinct reading of its name, and an export is compared with at most maxCompared of them.
+// Whatever a limit leaves out counts as a doubt.
+const (
+	maxWords    = 16
+	maxCompared = 2000
+)
+
+// designs holds the words of every design's name and version stems.
 type designs struct {
-	root  node
-	least map[string]int // the fewest words a design certainly has, by the Key of its name
+	starting map[uint64][]*design // by each word that a reading can begin with, or 0 for any word
+	least    map[string]int       // the fewest words a design certainly has, by the Key of its name
 }
 
-type node struct {
-	next     map[string][]*node // children by each reading of their word
-	optional []*node            // children whose word may be left out
-	child    map[word]*node
-	names    []string // Keys of up to two designs whose words end here: enough to find another
+type design struct {
+	name  string // Key
+	words []word
+	cut   bool // there were more words
 }
 
-// add records that the design called name has these words.
-func (d *designs) add(name string, words []word) {
+// add records that the design called name has these words, unless seen says it already did:
+// the versions of a design mostly read alike.
+func (d *designs) add(name string, words []word, seen map[string]bool) {
+	kept, cut := cutWords(words)
+	id := fmt.Sprint(kept, cut, name)
+	if seen[id] {
+		return
+	}
+	seen[id] = true
 	certain := 0
-	at := &d.root
-	for _, w := range words {
+	for _, w := range kept {
 		if !w.optional {
 			certain++
 		}
-		to := at.child[w]
-		if to == nil {
-			to = &node{}
-			if at.child == nil {
-				at.child, at.next = map[word]*node{}, map[string][]*node{}
-			}
-			at.child[w] = to
-			at.next[w.text] = append(at.next[w.text], to)
-			if w.alt != "" && w.alt != w.text {
-				at.next[w.alt] = append(at.next[w.alt], to)
-			}
-			if w.optional {
-				at.optional = append(at.optional, to)
-			}
-		}
-		at = to
-	}
-	if len(at.names) < 2 && !slices.Contains(at.names, name) {
-		at.names = append(at.names, name)
 	}
 	if least, ok := d.least[name]; !ok || certain < least {
 		d.least[name] = certain
+	}
+	added := &design{name, slices.Clone(kept), cut} // a clone, to let go of the rest
+	first, _ := firstWords(kept, cut)
+	for _, text := range first {
+		d.starting[text] = append(d.starting[text], added)
 	}
 }
 
@@ -63,60 +63,118 @@ func (d *designs) add(name string, words []word) {
 // well belong to another design: one with a reading that some reading of the export begins
 // with, of at least as many words as chosen certainly has.
 func (d *designs) ownerOnly(export, chosen string) bool {
+	words, cut := cutWords(fold(export, true))
+	first, anything := firstWords(words, cut)
+	if anything {
+		return true
+	}
+	compared := 0
+	for _, text := range append(first, 0) {
+		compared += len(d.starting[text])
+	}
+	if compared > maxCompared {
+		return true
+	}
 	need := max(1, d.least[chosen])
-	found := false
-	// reached maps each node a reading has led to onto the most words it took to get there,
-	// counted only up to need.
-	reached, next := map[*node]int{}, map[*node]int{}
-	var reach func(n *node, count int)
-	reach = func(n *node, count int) {
-		if found {
-			return
-		}
-		count = min(count, need) // more makes no difference, and would be walked again
-		if had, ok := next[n]; ok && had >= count {
-			return
-		}
-		next[n] = count
-		if count >= need && slices.ContainsFunc(n.names, func(name string) bool { return name != chosen }) {
-			found = true
-			return
-		}
-		for _, o := range n.optional {
-			reach(o, count)
+	for _, text := range append(first, 0) {
+		for _, other := range d.starting[text] {
+			if other.name != chosen && other.begins(words, cut, need) {
+				return true
+			}
 		}
 	}
-	reach(&d.root, 0)
-	for _, w := range fold(export, true) {
-		reached, next = next, reached
-		clear(next)
-		for n, count := range reached {
+	return false
+}
+
+// begins reports whether an export's words begin with the design's, need or more of them,
+// in any reading of both. When either was cut, it is enough that what is left agrees.
+func (d *design) begins(export []word, cut bool, need int) bool {
+	// most[i] is for the design's first i words: 0 if they cannot be the export's words so
+	// far, else one more than the most words that were in both.
+	most := [maxWords + 1]int{1}
+	for i, w := range d.words {
+		if w.optional {
+			most[i+1] = most[i]
+		}
+	}
+	end := &most[len(d.words)]
+	if d.cut && *end > 0 {
+		return true
+	}
+	for _, e := range export {
+		before := most[0] // most[i] as it was without e
+		if !e.optional {
+			most[0] = 0
+		}
+		alive := most[0]
+		for i, w := range d.words {
+			now := 0
+			if e.optional {
+				now = most[i+1]
+			}
+			if before > 0 && e.same(w) {
+				now = max(now, before+1)
+			}
 			if w.optional {
-				reach(n, count)
+				now = max(now, most[i])
 			}
-			for _, to := range n.next[w.text] {
-				reach(to, count+1)
-			}
-			if w.alt != "" && w.alt != w.text {
-				for _, to := range n.next[w.alt] {
-					reach(to, count+1)
-				}
-			}
+			before, most[i+1] = most[i+1], now
+			alive |= now
 		}
-		if found || len(next) == 0 {
-			break
+		if *end > need || d.cut && *end > 0 {
+			return true
+		}
+		if alive == 0 {
+			return false
 		}
 	}
-	return found
+	return cut
+}
+
+// cutWords is the words to keep of a name, and whether there were more.
+func cutWords(words []word) ([]word, bool) {
+	return words[:min(len(words), maxWords)], len(words) > maxWords
+}
+
+// firstWords is every word that a reading of a name can begin with. If that could also be a
+// word that was cut, anything is true, and the list ends with 0.
+func firstWords(words []word, cut bool) (first []uint64, anything bool) {
+	add := func(text uint64) {
+		if !slices.Contains(first, text) {
+			first = append(first, text)
+		}
+	}
+	for _, w := range words {
+		add(w.text)
+		add(w.alt)
+		if !w.optional {
+			return first, false
+		}
+	}
+	if cut {
+		add(0)
+	}
+	return first, cut
 }
 
 // word is one run of letters or of digits in a name.
 // Every reading of a name is compared: each word may be read as text or alt, and an optional
-// one may be there or not.
+// one may be there or not. Only hashes are kept, which are small and quick to compare. Their
+// seed is random, so nobody can choose two words with the same one.
 type word struct {
-	text     string
-	alt      string // a second reading: "bigv" before a number may be "big" and a version
+	text     uint64
+	alt      uint64 // a second reading, or text again: "bigv" before a number may be "big" and a version
 	optional bool   // may be part of a version, so may be passed over
+}
+
+var seed = maphash.MakeSeed()
+
+func newWord(text, alt string, optional bool) word {
+	return word{maphash.String(seed, text), maphash.String(seed, alt), optional}
+}
+
+func (w word) same(o word) bool {
+	return w.text == o.text || w.text == o.alt || w.alt == o.text || w.alt == o.alt
 }
 
 var run = regexp.MustCompile(`\p{L}+|\p{Nd}+`)
@@ -147,24 +205,24 @@ func fold(name string, loose bool) []word {
 		case t == "v" && number(i+1):
 			i++
 			if gap(i) != "" { // "Type V (1)" may be words, not a version
-				out = append(out, word{text: t, optional: true}, word{text: text(i), optional: true})
+				out = append(out, newWord(t, t, true), newWord(text(i), text(i), true))
 			}
 		case strings.HasSuffix(t, "v") && number(i+1) && gap(i+1) == "":
 			i++
-			out = append(out, word{text: t, alt: strings.TrimSuffix(t, "v")}, word{text: text(i), optional: true})
+			out = append(out, newWord(t, strings.TrimSuffix(t, "v"), false), newWord(text(i), text(i), true))
 		default:
-			out = append(out, word{text: t})
+			out = append(out, newWord(t, t, false))
 			continue
 		}
 		// The rest of 0_4_1, which may also be a number that is part of the name.
 		for number(i+1) && (loose || gap(i+1) == "_" || gap(i+1) == ".") {
 			i++
-			out = append(out, word{text: text(i), optional: true})
+			out = append(out, newWord(text(i), text(i), true))
 		}
 		// The b of v4b, which is not the "v" of another version.
 		if i+1 < len(at) && gap(i+1) == "" && len(text(i+1)) == 1 && (text(i+1) != "v" || !number(i+2)) {
 			i++
-			out = append(out, word{text: text(i), optional: true})
+			out = append(out, newWord(text(i), text(i), true))
 		}
 	}
 	return out
