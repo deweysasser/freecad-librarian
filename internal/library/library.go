@@ -40,6 +40,10 @@ var usual = pace{
 // Library follows the folders of all accounts, each on its own, so that trouble with one does
 // not hold up another.
 type Library struct {
+	// ReplacedDir is for the files that uploads replace. Set it before Run and Upload; nothing else may
+	// write there.
+	ReplacedDir string
+
 	root    string
 	st      *store.Store
 	log     zerolog.Logger
@@ -48,10 +52,13 @@ type Library struct {
 	notes   chan string // from followers, for deliver
 	warned  sync.Once   // that not everything can be watched
 
+	replacers sync.Map // by account ID, a *sync.Mutex for replacing its files
+
 	// For tests.
-	deaf      bool              // to events
-	reading   func(path string) // called while a file is open to be read
-	replacing func()            // called before each store.Replace
+	deaf      bool                // to events
+	reading   func(path string)   // called while a file is open to be read
+	replacing func()              // called before each store.Replace
+	swapping  func(moment string) // called "before" an upload is swapped in, and before that is undone
 
 	mu        sync.Mutex
 	followers map[string]*follower // by account ID
@@ -76,6 +83,15 @@ func (l *Library) Run(ctx context.Context) error {
 	var running sync.WaitGroup
 	defer running.Wait()
 	running.Go(func() { l.deliver(ctx) })
+	running.Go(func() {
+		for ctx.Err() == nil {
+			l.cleanReplaced(time.Now())
+			select {
+			case <-ctx.Done():
+			case <-time.After(24 * time.Hour):
+			}
+		}
+	})
 	tick := time.NewTicker(l.pace.accounts)
 	defer tick.Stop()
 	for {
@@ -193,6 +209,18 @@ func (l *Library) Problem(account string) string {
 		return f.problem
 	}
 	return ""
+}
+
+// Scanned says when the index of each account was last known to be in step with its folder, by the
+// account's ID. The time is zero if it never was since the start.
+func (l *Library) Scanned() map[string]time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	times := map[string]time.Time{}
+	for id, f := range l.followers {
+		times[id] = f.scanned
+	}
+	return times
 }
 
 // AcceptEmpty lets the index of an account become empty, once, if it is held at this moment

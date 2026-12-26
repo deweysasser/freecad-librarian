@@ -627,6 +627,19 @@ func TestTooManyFiles(t *testing.T) {
 	assert.Equal(t, problemMany, l.problem())
 }
 
+func TestScanned(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar v1.FCStd", "1")
+	l.after(time.Second)
+	assert.Zero(t, l.Scanned()[l.ann.ID], "the file has not settled")
+	l.after(5 * time.Second)
+	done := l.now
+	assert.Equal(t, done, l.Scanned()[l.ann.ID])
+	require.NoError(t, os.Rename(l.dir, l.dir+"x"))
+	l.after(time.Hour)
+	assert.Equal(t, done, l.Scanned()[l.ann.ID], "the folder is missing")
+}
+
 func TestScanStopsWithItsContext(t *testing.T) {
 	l := newLib(t)
 	l.write("Jar v1.FCStd", "1")

@@ -88,8 +88,9 @@ type follower struct {
 	done  chan struct{}
 	woken chan struct{}
 
-	problem     string // guarded by l.mu
-	acceptEmpty bool   // guarded by l.mu
+	problem     string    // guarded by l.mu
+	acceptEmpty bool      // guarded by l.mu
+	scanned     time.Time // guarded by l.mu; when a scan was last completed
 }
 
 func newFollower(l *Library, a store.Account) *follower {
@@ -182,6 +183,9 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 		problems = append(problems, fmt.Sprintf("%d of your files are larger than %d MB and are not listed.", s.large, fcstd.MaxFile>>20))
 	}
 	f.setProblem(ctx, strings.Join(problems, " "), nil)
+	f.l.mu.Lock()
+	f.scanned = now
+	f.l.mu.Unlock()
 	if len(f.since) > 0 {
 		f.unsettled = now
 		return min(next, f.wait(now))
