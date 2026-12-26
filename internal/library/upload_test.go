@@ -95,6 +95,7 @@ func TestReplace(t *testing.T) {
 	l := newUploads(t)
 	l.write("a/Jar v1.FCStd", "old")
 	require.NoError(t, os.Chmod(filepath.Join(l.dir, "a/Jar v1.FCStd"), 0o640))
+	l.swapping = func(string) { t.Error("the file is moved before its content is checked") }
 	for _, wrong := range []string{sha("other"), "x"} {
 		_, err := l.upload("a/Jar v1.FCStd", "new", Condition{IfMatch: wrong})
 		assert.ErrorIs(t, err, ErrChanged)
@@ -106,6 +107,7 @@ func TestReplace(t *testing.T) {
 	assert.Equal(t, "old", l.content("a/Jar v1.FCStd"))
 	assert.Empty(t, l.replaced())
 
+	l.swapping = nil
 	_, err = l.upload("a/Jar v1.FCStd", "new", Condition{IfMatch: sha("old")})
 	require.NoError(t, err)
 	assert.Equal(t, "new", l.content("a/Jar v1.FCStd"))
@@ -153,6 +155,12 @@ func TestWriteDuringTheSwap(t *testing.T) {
 		l.write("other", content)
 		l.rename("other", "Jar v1.FCStd")
 	}
+	add := func(l *lib, more string) { // into the same file, not over it
+		f, err := os.OpenFile(filepath.Join(l.dir, "Jar v1.FCStd"), os.O_WRONLY|os.O_APPEND, 0)
+		require.NoError(t, err)
+		_, _ = f.WriteString(more)
+		require.NoError(t, f.Close())
+	}
 	start := func(during func(l *lib, moment string)) *lib {
 		l := newUploads(t)
 		l.write("Jar v1.FCStd", "old")
@@ -171,14 +179,21 @@ func TestWriteDuringTheSwap(t *testing.T) {
 	assert.Empty(t, l.replaced(), "nothing was replaced")
 
 	l = start(func(l *lib, moment string) {
-		if moment == "before" { // into the same file, not over it
-			f, err := os.OpenFile(filepath.Join(l.dir, "Jar v1.FCStd"), os.O_WRONLY|os.O_APPEND, 0)
-			require.NoError(t, err)
-			_, _ = f.WriteString("er")
-			require.NoError(t, f.Close())
+		if moment == "before" {
+			add(l, "er")
 		}
 	})
 	assert.Equal(t, "older", l.content("Jar v1.FCStd"))
+
+	l = start(func(l *lib, moment string) {
+		if moment == "before" {
+			save(l, "theirs")
+		} else {
+			add(l, " and theirs")
+		}
+	})
+	assert.Equal(t, "mine and theirs", l.content("Jar v1.FCStd"))
+	assert.Equal(t, []string{"Jar v1.FCStd=theirs"}, l.replaced())
 
 	// Again, before the swap is undone. The last one stays, and the other is kept.
 	l = start(func(l *lib, moment string) { save(l, moment) })
