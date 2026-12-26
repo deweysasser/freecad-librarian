@@ -235,6 +235,7 @@ func TestNoteTextOutlivesARestart(t *testing.T) {
 	jar := filepath.Join(l.dir, "Jar.md")
 	require.NoError(t, os.Chmod(jar, 0))
 	l.restart()
+	l.write("New.FCStd", "1") // or there is nothing to replace
 	for i := range 70 {
 		l.write("Hook.md", strings.Repeat("x", i))
 		l.after(time.Second)

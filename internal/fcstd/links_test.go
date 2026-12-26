@@ -283,6 +283,23 @@ func TestClosureLimitsZipDirectory(t *testing.T) {
 	}
 }
 
+// The limit on the list of members does not count what is read of the document.
+func TestClosureOfDocumentLargerThanDirectoryLimit(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, "Main.FCStd"))
+	require.NoError(t, err)
+	z := zip.NewWriter(f)
+	w, err := z.CreateHeader(&zip.FileHeader{Name: "Document.xml", Method: zip.Store})
+	require.NoError(t, err)
+	_, err = io.WriteString(w, `<Document>`+strings.Repeat(`<a>some text</a>`, 3*maxDirectory/16)+`<XLink file="A.FCStd"/></Document>`)
+	require.NoError(t, err)
+	require.NoError(t, z.Close())
+	require.NoError(t, f.Close())
+	_, missing, err := closure(t, dir, "Main.FCStd")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"A.FCStd"}, missing)
+}
+
 func TestClosureLimitsFileSize(t *testing.T) {
 	dir := t.TempDir()
 	design(t, dir, "Main.FCStd", "Huge.FCStd")
