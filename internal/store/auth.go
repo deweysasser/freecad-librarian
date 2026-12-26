@@ -1,0 +1,214 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
+)
+
+//go:embed auth.sql
+var authSchema string
+
+// idle is how long tokens work after their owner's last sign-in.
+const idle = 90 * 24 * time.Hour
+
+// ErrDirTaken means that another account has the folder.
+var ErrDirTaken = errors.New("another account has this folder")
+
+// CheckDir refuses a folder for an account unless it is one plain name.
+func CheckDir(dir string) error {
+	odd := func(r rune) bool { return r == '/' || r == '\\' || !unicode.IsPrint(r) }
+	if !filepath.IsLocal(dir) || strings.HasPrefix(dir, ".") || !utf8.ValidString(dir) || strings.ContainsFunc(dir, odd) {
+		return errors.New("an account's folder must be a plain name directly in the library, not starting with a dot")
+	}
+	return nil
+}
+
+// DirKey is the same for two folders that some file system may take for one.
+func DirKey(dir string) string {
+	return norm.NFKC.String(cases.Fold().String(norm.NFKC.String(dir)))
+}
+
+// dirFree refuses a folder that an account other than the one with this ID has.
+func dirFree(ctx context.Context, tx *sql.Tx, dir, id string) error {
+	if err := CheckDir(dir); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT dir FROM accounts WHERE id <> ?`, id)
+	dirs, err := collect(rows, err, scanString)
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if DirKey(d) == DirKey(dir) {
+			return ErrDirTaken
+		}
+	}
+	return nil
+}
+
+const accountColumns = `a.id, a.issuer, a.subject, a.name, a.dir, a.read_only, a.disabled, a.last_sign_in`
+
+// scanAccount reads accountColumns, and then more.
+func scanAccount(row *sql.Row, more ...any) (a Account, err error) {
+	var signIn int64
+	err = row.Scan(append([]any{&a.ID, &a.Issuer, &a.Subject, &a.Name, &a.Dir, &a.ReadOnly, &a.Disabled, &signIn}, more...)...)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	a.LastSignIn = fromNanos(signIn)
+	return a, nil
+}
+
+// AccountBySubject finds the account of a person, disabled or not.
+func (s *Store) AccountBySubject(ctx context.Context, issuer, subject string) (Account, error) {
+	return scanAccount(s.db.QueryRowContext(ctx,
+		`SELECT `+accountColumns+` FROM accounts a WHERE a.issuer = ? AND a.subject = ?`, issuer, subject))
+}
+
+// LinkAccount gives a person's account this folder. Without an account yet, it only checks that
+// no one else has the folder.
+func (s *Store) LinkAccount(ctx context.Context, issuer, subject, dir string, readOnly bool) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		var id string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM accounts WHERE issuer = ? AND subject = ?`, issuer, subject).Scan(&id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err := dirFree(ctx, tx, dir, id); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE accounts SET dir = ?, read_only = ? WHERE id = ?`, dir, readOnly, id)
+		return err
+	})
+}
+
+// SignedIn records that a person has signed in just now, and what they are called. It gives
+// ErrNotFound for a disabled account.
+func (s *Store) SignedIn(ctx context.Context, account, name string) error {
+	return one(s.db.ExecContext(ctx, `UPDATE accounts SET name = ?, last_sign_in = ? WHERE id = ? AND disabled = 0`,
+		name, nanos(s.Now()), account))
+}
+
+// one gives ErrNotFound if a statement changed nothing.
+func one(r sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, err := r.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	return ErrNotFound
+}
+
+// SetDisabled disables an account, which ends all its sessions and tokens for good, or enables
+// it again.
+func (s *Store) SetDisabled(ctx context.Context, account string, disabled bool) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := one(tx.ExecContext(ctx, `UPDATE accounts SET disabled = ? WHERE id = ?`, disabled, account)); err != nil || !disabled {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE account = ?`, account); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE account = ?`, account)
+		return err
+	})
+}
+
+// AddSession starts a session, unless the account is disabled. key is the SHA-256 of its secret.
+func (s *Store) AddSession(ctx context.Context, account string, key [32]byte, ends time.Time) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE ends <= ?`, nanos(s.Now())); err != nil {
+			return err
+		}
+		return one(tx.ExecContext(ctx, `INSERT INTO sessions (key, account, ends)
+			SELECT ?, id, ? FROM accounts WHERE id = ? AND disabled = 0`, key[:], nanos(ends), account))
+	})
+}
+
+// SessionAccount is whose session this is, if it has not ended.
+func (s *Store) SessionAccount(ctx context.Context, key [32]byte) (Account, error) {
+	return scanAccount(s.db.QueryRowContext(ctx, `SELECT `+accountColumns+`
+		FROM sessions s JOIN accounts a ON a.id = s.account
+		WHERE s.key = ? AND s.ends > ? AND a.disabled = 0`, key[:], nanos(s.Now())))
+}
+
+// EndSession ends a session, if there is one.
+func (s *Store) EndSession(ctx context.Context, key [32]byte) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE key = ?`, key[:])
+	return err
+}
+
+// Token is what may be shown of a token.
+type Token struct {
+	ID, Name               string
+	Write                  bool
+	Created, Expires, Used time.Time // Expires and Used may be zero
+}
+
+// AddToken adds a token, unless the account is disabled, and gives it an ID. key is the SHA-256
+// of its secret.
+func (s *Store) AddToken(ctx context.Context, account string, key [32]byte, t Token) (Token, error) {
+	t.ID, t.Created, t.Used = rand.Text(), fromNanos(nanos(s.Now())), time.Time{}
+	err := one(s.db.ExecContext(ctx, `INSERT INTO tokens (id, account, key, name, write, created, expires, used)
+		SELECT ?, id, ?, ?, ?, ?, ?, 0 FROM accounts WHERE id = ? AND disabled = 0`,
+		t.ID, key[:], t.Name, t.Write, nanos(t.Created), nanos(t.Expires), account))
+	if err != nil {
+		return Token{}, err
+	}
+	return t, nil
+}
+
+// Tokens lists an account's tokens, the newest first, also those that no longer work.
+func (s *Store) Tokens(ctx context.Context, account string) ([]Token, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, write, created, expires, used FROM tokens
+		WHERE account = ? ORDER BY created DESC, id`, account)
+	return collect(rows, err, func(rows *sql.Rows) (t Token, err error) {
+		var created, expires, used int64
+		err = rows.Scan(&t.ID, &t.Name, &t.Write, &created, &expires, &used)
+		t.Created, t.Expires, t.Used = fromNanos(created), fromNanos(expires), fromNanos(used)
+		return t, err
+	})
+}
+
+// DeleteToken deletes a token of this account.
+func (s *Store) DeleteToken(ctx context.Context, account, id string) error {
+	return one(s.db.ExecContext(ctx, `DELETE FROM tokens WHERE account = ? AND id = ?`, account, id))
+}
+
+// TokenAccount is whose token this is and what it may do, if it works: it has not expired, and
+// its owner has signed in lately.
+func (s *Store) TokenAccount(ctx context.Context, key [32]byte) (Account, Token, error) {
+	var t Token
+	var used int64
+	now := s.Now()
+	a, err := scanAccount(s.db.QueryRowContext(ctx, `SELECT `+accountColumns+`, t.id, t.name, t.write, t.used
+		FROM tokens t JOIN accounts a ON a.id = t.account
+		WHERE t.key = ? AND (t.expires = 0 OR t.expires > ?) AND a.last_sign_in > ? AND a.disabled = 0`,
+		key[:], nanos(now), nanos(now.Add(-idle))), &t.ID, &t.Name, &t.Write, &used)
+	if err != nil {
+		return Account{}, Token{}, err
+	}
+	t.Used = fromNanos(used)
+	return a, t, nil
+}
+
+// TokenUsed records that a token was used just now.
+func (s *Store) TokenUsed(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tokens SET used = ? WHERE id = ?`, nanos(s.Now()), id)
+	return err
+}
