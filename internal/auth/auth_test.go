@@ -45,8 +45,8 @@ type provider struct {
 	info   map[string]any // userinfo
 	change func(claims map[string]any)
 	asked  url.Values
-	broken map[string]http.HandlerFunc // instead of what is at a path
-	hits   atomic.Int32                // on the settings
+	broken atomic.Pointer[map[string]http.HandlerFunc] // instead of what is at a path
+	hits   atomic.Int32                                // on the settings
 }
 
 func newKey(t *testing.T) *rsa.PrivateKey {
@@ -104,8 +104,8 @@ func newProvider(t *testing.T) *provider {
 		if r.URL.Path == settingsPath {
 			p.hits.Add(1)
 		}
-		if h := p.broken[r.URL.Path]; h != nil {
-			h(w, r)
+		if b := p.broken.Load(); b != nil && (*b)[r.URL.Path] != nil {
+			(*b)[r.URL.Path](w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -816,7 +816,7 @@ func TestProviderFails(t *testing.T) {
 		}, "too large"},
 		"cut off": {func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, "connection"},
 	} {
-		s.p.broken = map[string]http.HandlerFunc{settingsPath: x.h}
+		s.p.broken.Store(&map[string]http.HandlerFunc{settingsPath: x.h})
 		s.log.Reset()
 		s.p.hits.Store(0)
 		for range 10 {
@@ -830,7 +830,7 @@ func TestProviderFails(t *testing.T) {
 		assert.NotContains(t, s.log.String(), "LEAK")
 		s.now = s.now.Add(6 * time.Second)
 	}
-	s.p.broken = nil
+	s.p.broken.Store(nil)
 	_, status, _ := s.signIn("ann", "ann")
 	assert.Equal(t, 200, status, "it is back")
 }
@@ -838,11 +838,11 @@ func TestProviderFails(t *testing.T) {
 func TestSlowProvider(t *testing.T) {
 	s := newSite(t)
 	begun, release := make(chan struct{}), make(chan struct{})
-	s.p.broken = map[string]http.HandlerFunc{settingsPath: func(w http.ResponseWriter, _ *http.Request) {
+	s.p.broken.Store(&map[string]http.HandlerFunc{settingsPath: func(w http.ResponseWriter, _ *http.Request) {
 		close(begun)
 		<-release
 		w.WriteHeader(500)
-	}}
+	}})
 	results := make(chan error, 5)
 	for range cap(results) {
 		go func() {
@@ -887,7 +887,7 @@ func TestWhatFailsAtTheEnd(t *testing.T) {
 		{"/userinfo", say(503, "LEAK"), 503},
 		{"/userinfo", say(401, "LEAK"), 500},
 	} {
-		s.p.broken = map[string]http.HandlerFunc{x.path: x.h}
+		s.p.broken.Store(&map[string]http.HandlerFunc{x.path: x.h})
 		s.p.next = map[string]any{"sub": "ann", "preferred_username": "ann"}
 		s.log.Reset()
 		status, body := s.get(s.browser(), "/login")
@@ -899,7 +899,7 @@ func TestWhatFailsAtTheEnd(t *testing.T) {
 		}
 		assert.Contains(t, s.log.String(), level)
 	}
-	s.p.broken = nil
+	s.p.broken.Store(nil)
 	require.NoError(t, os.Remove(s.library))
 	_, status, _ := s.signIn("ann", "ann")
 	assert.Equal(t, 500, status, "no library")
