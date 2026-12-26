@@ -2,6 +2,7 @@ package fcstd
 
 import (
 	"archive/zip"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -23,11 +24,13 @@ func design(t *testing.T, dir, name string, links ...string) {
 	z := zip.NewWriter(f)
 	w, err := z.Create("Document.xml")
 	require.NoError(t, err)
-	xml := `<?xml version='1.0' encoding='utf-8'?><Document><Part file="PartShape.brp"/><XLink file="" name="Body"/>`
+	var xml strings.Builder
+	xml.WriteString(`<?xml version='1.0' encoding='utf-8'?><Document><Part file="PartShape.brp"/><XLink file="" name="Body"/>`)
 	for _, l := range links {
-		xml += `<XLink file="` + strings.ReplaceAll(l, "&", "&amp;") + `" stamp="x" name="Body"/>`
+		xml.WriteString(`<XLink file="` + strings.ReplaceAll(l, "&", "&amp;") + `" stamp="x" name="Body"/>`)
 	}
-	_, err = w.Write([]byte(xml + `</Document>`))
+	xml.WriteString(`</Document>`)
+	_, err = io.WriteString(w, xml.String())
 	require.NoError(t, err)
 	require.NoError(t, z.Close())
 }

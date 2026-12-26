@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -177,4 +178,54 @@ func TestOpen(t *testing.T) {
 			t.Fatalf("opening %q hangs", name)
 		}
 	}
+}
+
+// The decoder keeps one token in memory, and attributes there take many times their size.
+func TestClosureLimitsOneToken(t *testing.T) {
+	for name, parts := range map[string][3]string{
+		"attributes": {`<Document`, strings.Repeat(` a=""`, 10_000), `/>`},
+		"text":       {`<Document>`, strings.Repeat("x", 50_000), `</Document>`},
+		"comment":    {`<!--`, strings.Repeat("x", 50_000), `--><Document/>`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			f, err := os.Create(filepath.Join(dir, "Main.FCStd"))
+			require.NoError(t, err)
+			z := zip.NewWriter(f)
+			w, err := z.Create("Document.xml")
+			require.NoError(t, err)
+			_, err = io.WriteString(w, parts[0])
+			require.NoError(t, err)
+			for range 400 { // 4 million attributes, or 20 MB
+				_, err = io.WriteString(w, parts[1])
+				require.NoError(t, err)
+			}
+			_, err = io.WriteString(w, parts[2])
+			require.NoError(t, err)
+			require.NoError(t, z.Close())
+			require.NoError(t, f.Close())
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, _, err = closure(t, dir, "Main.FCStd")
+			runtime.ReadMemStats(&after)
+			assert.ErrorIs(t, err, ErrTooMuch)
+			used := (after.TotalAlloc - before.TotalAlloc) >> 20
+			t.Logf("allocated %d MB", used)
+			assert.Less(t, used, uint64(100))
+		})
+	}
+}
+
+// The limit is for each token, so a long document of short ones is fine.
+func TestClosureOfManyTokens(t *testing.T) {
+	dir := t.TempDir()
+	links := []string{"A.FCStd"}
+	for range 3 * maxToken / 40 {
+		links = append(links, "A.FCStd")
+	}
+	design(t, dir, "Main.FCStd", links...)
+	_, missing, err := closure(t, dir, "Main.FCStd")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"A.FCStd"}, missing)
 }

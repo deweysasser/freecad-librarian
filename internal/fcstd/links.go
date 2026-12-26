@@ -60,11 +60,11 @@ func Open(root *os.Root, name string) (*os.File, error) {
 	return f, nil
 }
 
-// budget reads from r until the context ends or either limit is passed.
+// budget reads from r until the context ends or a limit is passed.
 type budget struct {
-	ctx             context.Context
-	r               io.Reader
-	document, total *int64 // bytes left
+	ctx                    context.Context
+	r                      io.Reader
+	token, document, total *int64 // bytes left
 }
 
 func (b budget) Read(p []byte) (int, error) {
@@ -72,9 +72,10 @@ func (b budget) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	n, err := b.r.Read(p)
+	*b.token -= int64(n)
 	*b.document -= int64(n)
 	*b.total -= int64(n)
-	if *b.document < 0 || *b.total < 0 {
+	if *b.token < 0 || *b.document < 0 || *b.total < 0 {
 		return 0, ErrTooMuch
 	}
 	return n, err
@@ -110,10 +111,14 @@ func links(ctx context.Context, root *os.Root, name string, document int64, tota
 	}
 	var out []string
 	known := map[string]bool{}
-	for d := xml.NewDecoder(budget{ctx, doc, &document, total}); ; {
+	var left int64
+	for d := xml.NewDecoder(budget{ctx, doc, &left, &document, total}); ; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// The decoder holds a whole token in memory, and one of many attributes takes far more
+		// than its size. What the decoder read ahead counted for the token before.
+		left = maxToken
 		token, err := d.RawToken()
 		if errors.Is(err, io.EOF) {
 			return out, nil

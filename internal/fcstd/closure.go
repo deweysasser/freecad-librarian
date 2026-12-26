@@ -12,6 +12,7 @@ import (
 const (
 	maxDocument = 200 << 20 // what one Document.xml may expand to
 	maxClosure  = 400 << 20 // what all those of one closure may
+	maxToken    = 1 << 20   // one tag or text in it; the largest in 344 real files has 2,248 bytes
 	maxLinks    = 1000      // files that one document links to; also files and missing links in a closure
 )
 
