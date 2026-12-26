@@ -137,6 +137,34 @@ func (g *gate) refusedUs(what string) error {
 	return fmt.Errorf("%s (status %d)", what, g.status)
 }
 
+// noToken is the error for a code that brought no token. Only invalid_grant is about the code.
+func (g *gate) noToken(err error) error {
+	var no *oauth2.RetrieveError
+	if errors.As(err, &no) && no.ErrorCode == "invalid_grant" {
+		return rejected("the code was not accepted")
+	}
+	g.mu.Lock()
+	status := g.status
+	g.mu.Unlock()
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		return g.refusedUs("the identity provider does not accept this server; check --oidc-client-id and OIDC_CLIENT_SECRET")
+	case http.StatusOK:
+		return away{"its answer to the code is not usable"}
+	}
+	return away{fmt.Sprintf("status %d for the code", status)}
+}
+
+// why is what went wrong, or the last status.
+func (g *gate) why() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failed != "" {
+		return g.failed
+	}
+	return fmt.Sprintf("status %d", g.status)
+}
+
 type reply struct {
 	io.ReadCloser
 	g    *gate
@@ -244,20 +272,20 @@ func (a *Auth) finish(ctx context.Context, l login, code string) (person, error)
 	ctx = g.context(ctx)
 	token, err := cfg.Exchange(ctx, code, oauth2.VerifierOption(l.Verifier))
 	if err != nil {
-		var no *oauth2.RetrieveError
-		if errors.As(err, &no) && no.Response.StatusCode == http.StatusBadRequest && no.ErrorCode != "invalid_client" {
-			return person{}, rejected("the code was not accepted")
-		}
-		return person{}, g.or(g.refusedUs("the identity provider does not accept this server; check --oidc-client-id and OIDC_CLIENT_SECRET"))
+		return person{}, g.or(g.noToken(err))
 	}
 	raw, ok := token.Extra("id_token").(string)
 	if !ok {
-		return person{}, rejected("no ID token")
+		return person{}, away{"its answer to the code has no ID token"}
 	}
 	// The keys are fetched each time, through the gate.
 	id, err := p.VerifierContext(ctx, &oidc.Config{ClientID: a.cfg.ClientID, Now: a.st.Now}).Verify(ctx, raw)
 	if err != nil {
-		return person{}, g.or(rejected("the ID token is not valid"))
+		// The library gives this only as text. TestWhatFailsAtTheEnd notices if it changes.
+		if strings.Contains(err.Error(), "failed to verify signature: fetching keys") {
+			return person{}, away{fmt.Sprintf("the signing keys can't be read (%s)", g.why())}
+		}
+		return person{}, rejected("the ID token is not valid")
 	}
 	if subtle.ConstantTimeCompare([]byte(id.Nonce), []byte(l.Nonce)) != 1 {
 		return person{}, rejected("the nonce is wrong")

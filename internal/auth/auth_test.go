@@ -872,20 +872,32 @@ func TestWhatFailsAtTheEnd(t *testing.T) {
 			_, _ = w.Write([]byte(body))
 		}
 	}
+	const settings, keys = "OIDC_CLIENT_SECRET", "the signing keys can't be read"
 	for _, x := range []struct {
 		path string
 		h    http.HandlerFunc
 		want int
+		log  string
 	}{
-		{"/token", say(400, `{"error":"invalid_grant","error_description":"LEAK"}`), 403},
-		{"/token", say(400, `{"error":"invalid_client","error_description":"LEAK"}`), 500},
-		{"/token", say(401, `{"error":"LEAK"}`), 500},
-		{"/token", say(502, "LEAK"), 503},
-		{"/token", say(200, `{"access_token":"LEAK","token_type":"Bearer"}`), 403},
-		{"/keys", say(500, "LEAK"), 503},
-		{"/keys", say(200, `{"keys":[],"x":"`+strings.Repeat("LEAK", 1<<19)+`"}`), 503},
-		{"/userinfo", say(503, "LEAK"), 503},
-		{"/userinfo", say(401, "LEAK"), 500},
+		{"/token", say(400, `{"error":"invalid_grant","error_description":"LEAK"}`), 403, "code"},
+		{"/token", say(400, `{"error":"invalid_client","error_description":"LEAK"}`), 500, settings},
+		{"/token", say(400, "LEAK: wrong secret"), 500, settings},
+		{"/token", say(400, `{"error":"LEAK"}`), 500, settings},
+		{"/token", say(401, `{"error":"LEAK"}`), 500, settings},
+		{"/token", say(403, "LEAK"), 500, settings},
+		{"/token", say(404, "LEAK"), 503, "status 404"},
+		{"/token", say(429, "LEAK"), 503, "status 429"},
+		{"/token", say(502, "LEAK"), 503, "status 502"},
+		{"/token", say(200, "LEAK"), 503, "not usable"},
+		{"/token", say(200, `{"access_token":"LEAK","token_type":"Bearer"}`), 503, "no ID token"},
+		{"/keys", say(500, "LEAK"), 503, keys},
+		{"/keys", say(404, "LEAK"), 503, keys},
+		{"/keys", say(403, "LEAK"), 503, keys},
+		{"/keys", say(429, "LEAK"), 503, keys},
+		{"/keys", say(200, "LEAK"), 503, keys},
+		{"/keys", say(200, `{"keys":[],"x":"`+strings.Repeat("LEAK", 1<<19)+`"}`), 503, keys},
+		{"/userinfo", say(503, "LEAK"), 503, "status 503"},
+		{"/userinfo", say(401, "LEAK"), 500, "details"},
 	} {
 		s.p.broken.Store(&map[string]http.HandlerFunc{x.path: x.h})
 		s.p.next = map[string]any{"sub": "ann", "preferred_username": "ann"}
@@ -893,6 +905,10 @@ func TestWhatFailsAtTheEnd(t *testing.T) {
 		status, body := s.get(s.browser(), "/login")
 		assert.Equal(t, x.want, status, "%s %s", x.path, s.log)
 		assert.NotContains(t, body+s.log.String(), "LEAK")
+		assert.Contains(t, s.log.String(), x.log)
+		if x.log != settings {
+			assert.NotContains(t, s.log.String(), settings)
+		}
 		level := `"level":"error"`
 		if x.want == 403 {
 			level = `"level":"warn"`
