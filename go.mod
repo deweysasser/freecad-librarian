@@ -1,4 +1,4 @@
-module github.com/deweysasser/golang-program
+module github.com/deweysasser/freecad-librarian
 
 go 1.26.0
 

@@ -1,10 +1,9 @@
-# golang-program
+# freecad-librarian
 
-A base for utility software written in golang
+A web library for FreeCAD designs. It watches a folder per user, groups `-vN`
+files into designs, and shows each one in 3D.
 
-## Overview
+Not built yet: see the [design](docs/superpowers/specs/2026-12-26-freecad-librarian-design.md).
 
-This is a template project.  You (or I) can use it when starting a simple golang program so we can
-just immediately start coding interesting things instead of remembering the boiler-plate.
-
-See [[README-TEMPLATE.md]] for more information about how to use this template project.
+Started from [golang-program](https://github.com/deweysasser/golang-program),
+kept as the `template` remote.

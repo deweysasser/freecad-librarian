@@ -1,0 +1,56 @@
+<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FreeCAD designs</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef0f1,#181b1e);--card:light-dark(#fff,#22272b);--ink:light-dark(#1c2226,#e6e9eb);--dim:light-dark(#5b666d,#9aa5ac);--line:light-dark(#d5dade,#343b41);--mark:light-dark(#a84300,#ff9d57)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+header{position:sticky;top:0;z-index:1;display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 20px;background:var(--bg);border-bottom:1px solid var(--line)}
+h1{font-size:17px;margin:0 8px 0 0}input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+input{flex:1;min-width:160px;max-width:420px}#n{color:var(--dim);font-variant-numeric:tabular-nums}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:14px;padding:18px 20px}
+.c{display:flex;flex-direction:column;justify-content:flex-start;align-items:stretch;text-align:left;padding:0;overflow:hidden;cursor:pointer;border-radius:8px}.c:hover{border-color:var(--mark)}:focus-visible{outline:2px solid var(--mark);outline-offset:2px}
+.p{display:grid;place-items:center;aspect-ratio:1;background:#c9d0d6;color:#4b555c;font-size:13px}.p img{width:100%;height:100%;object-fit:contain}
+.t{padding:9px 11px 11px}.t b{display:block;font-weight:600;overflow-wrap:anywhere}.t span,.d{color:var(--dim);font-size:13px}
+dialog{width:min(860px,94vw);max-height:90vh;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);padding:22px}dialog::backdrop{background:#0008}
+.three{position:relative;margin:12px 0 16px;border-radius:8px;background:#c9d0d6;color:#38434a;height:min(420px,52vh)}.three canvas{width:100%;height:100%;display:block;cursor:grab}.three canvas:active{cursor:grabbing}.three b{position:absolute;left:12px;top:9px;pointer-events:none}.v .k{position:relative;padding:0;margin:0;cursor:pointer;align-self:start}.v.on .k{outline:3px solid var(--mark)}.k i{position:absolute;right:6px;bottom:5px;font:600 11px system-ui;color:#fff;background:#0009;padding:1px 6px;border-radius:9px}
+.three span{position:absolute;left:12px;bottom:9px;font-size:12px;pointer-events:none}
+dialog h2{margin:0 0 2px;font-size:21px;overflow-wrap:anywhere}.x{float:right}.v{display:grid;grid-template-columns:130px 1fr;gap:16px;padding:16px 0;border-top:1px solid var(--line)}.v .p{border-radius:6px;overflow:hidden}
+.v>div{min-width:0}.f{overflow-wrap:anywhere}.v button{font-size:13px;padding:3px 9px;margin:2px 4px 2px 0}ul{margin:4px 0;padding-left:18px}pre{white-space:pre-wrap;font-size:13px;max-height:300px;overflow:auto;background:var(--bg);padding:10px;border-radius:6px}summary{cursor:pointer;margin-top:6px}.w{color:var(--mark);font-size:13px}
+@media(max-width:560px){main{grid-template-columns:repeat(2,1fr);padding:12px;gap:10px}.v{grid-template-columns:1fr}.v .p{max-width:180px}}
+</style>
+<header><h1>FreeCAD designs</h1><input id="q" type="search" placeholder="Search names, files and notes" aria-label="Search"><select id="s" aria-label="Sort"><option value="new">Recently saved</option><option value="az">Name</option></select><select id="d" aria-label="Folder"></select><span id="n"></span></header>
+<main id="m"></main><dialog id="g"></dialog>
+<script src="viewer.js"></script>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D=JSON.parse(document.getElementById('data').textContent),$=i=>document.getElementById(i);
+const el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k.filter(x=>x!=null&&x!==''));return e};
+const day=t=>new Date(t*1000).toLocaleDateString('sv');
+const pic=(s,a)=>el('div',{className:'p'},s?el('img',{src:s,alt:a,loading:'lazy'}):'No preview saved');
+const nx=d=>d.versions.reduce((n,v)=>n+v.exports.length,d.loose.length),pl=(n,w)=>n+' '+w+(n==1?'':'s');
+const sh=p=>(/\.fcstd$/i.test(p)?"freecad - --single-instance '":"xdg-open '")+p.replaceAll("'","'\\''")+"'";
+function copy(label,text){const b=el('button',{type:'button',title:text},label);b.onclick=async()=>{try{await navigator.clipboard.writeText(text);b.textContent='Copied'}catch{prompt('Copy this:',text)}setTimeout(()=>b.textContent=label,1200)};return b}
+for(const d of D.designs)d.hay=[d.name,d.folder,...d.loose.map(e=>e.file),...d.versions.flatMap(v=>[v.file,v.notes,...v.exports.map(e=>e.file)])].join('\n').toLowerCase();
+$('d').append(el('option',{value:'*'},'All folders'),...[...new Set(D.designs.map(d=>d.folder))].sort().map(f=>el('option',{value:f},f||'(top level)')));
+const exps=a=>el('ul',{},...a.map(e=>el('li',{className:'f'},e.file+' ',el('span',{className:'d'},day(e.mtime)+' '),copy('Copy open command',sh(e.path)))));
+let V;
+let turn=0;
+// One viewer per open design; picking a version swaps the model and keeps the angle.
+function three(d){const c=el('canvas',{title:'3D model of '+d.name}),s=el('span'),b=el('b'),w=el('div',{className:'three'},c,b,s);
+ w.load=async v=>{const me=++turn;s.textContent='Loading…';b.textContent=v.label||'Original';
+  for(const r of $('g').querySelectorAll('.v'))r.classList.toggle('on',r.ver===v);
+  try{const m=await loadMesh(v.mesh);if(me!==turn||!c.isConnected)return;const o=V;if(!V)V=new Viewer(c);const k=o&&[V.yaw,V.pitch];V.set(m);if(k){[V.yaw,V.pitch]=k;V.draw()}
+   s.textContent=m.size.map(x=>x.toFixed(1)).join(' × ')+' mm · drag to turn, scroll to zoom, right-drag to move, double-click to reset'}catch{if(me===turn)s.textContent='The 3D model could not be shown'}};
+ return w}
+$('g').addEventListener('close',()=>{turn++;V?.g.getExtension('WEBGL_lose_context')?.loseContext();V=null});
+function show(d){const g=$('g'),first=d.versions.find(v=>v.mesh),view=first&&three(d),x=el('button',{className:'x',type:'button'},'Close');x.onclick=()=>g.close();
+ g.replaceChildren(x,el('h2',{},d.name),el('div',{className:'d'},(d.folder?d.folder+' · ':'')+pl(d.versions.length,'version')),...(d.stale?[el('div',{className:'w'},'An older version was saved more recently than the highest-numbered one.')]:[]),
+ ...(view?[view]:[]),...d.versions.map(v=>Object.assign(el('div',{className:'v'},v.mesh?pick(v,()=>{view.load(v);view.scrollIntoView({block:'nearest',behavior:'smooth'})}):pic(v.thumb,''),el('div',{},el('b',{},v.label||'Original'),el('div',{className:'f'},v.file),el('div',{className:'d'},'Saved '+day(v.mtime)+' · '+(v.size/1e6).toFixed(1)+' MB'),copy('Copy open command',sh(v.path)),copy('Copy path',v.path),
+  v.exports.length?el('details',{open:v.exports.length<6},el('summary',{},pl(v.exports.length,'export')),exps(v.exports)):null,
+  v.git.length?el('details',{},el('summary',{},pl(v.git.length,'commit')),el('ul',{},...v.git.map(c=>el('li',{},c[0]+' '+c[1])))):el('div',{className:'d'},'Not in git'),
+  v.notes?el('details',{},el('summary',{},'Notes'),el('pre',{},v.notes)):null)),{ver:v})),...(d.loose.length?[el('div',{},el('b',{},'Exports with no matching FreeCAD version'),exps(d.loose))]:[]));g.showModal();g.scrollTop=0;if(first)view.load(first)}
+function pick(v,f){const b=el('button',{type:'button',className:'p k',title:'Show in 3D'},el('img',{src:v.thumb,alt:'Show '+(v.label||'original')+' in 3D'}),el('i',{},'3D'));b.onclick=f;return b}
+function draw(){const q=$('q').value.toLowerCase().split(/\s+/).filter(Boolean),f=$('d').value;let r=D.designs.filter(d=>(f=='*'||d.folder==f)&&q.every(w=>d.hay.includes(w)));
+ if($('s').value=='az')r=[...r].sort((a,b)=>a.name.localeCompare(b.name));$('n').textContent=pl(r.length,'design');
+ $('m').replaceChildren(...r.map(d=>{const v=d.versions[0],c=el('button',{className:'c',type:'button'},pic(d.thumb,''),el('div',{className:'t'},el('b',{},d.name),el('span',{},[v.label,day(d.mtime),nx(d)?pl(nx(d),'export'):'',d.thumbFrom?'preview from '+d.thumbFrom:''].filter(Boolean).join(' · '))));c.onclick=()=>show(d);return c}))}
+for(const i of['q','s','d'])$(i).oninput=draw;$('g').onclick=e=>{if(e.target==$('g'))$('g').close()};draw();
+</script></html>
