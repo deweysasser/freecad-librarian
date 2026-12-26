@@ -1,6 +1,6 @@
 # freecad-librarian: design
 
-Status: draft, awaiting approval. Decisions marked **[user]** were made by the
+Status: approved 2026-12-26. Decisions marked **[user]** were made by the
 user; everything else is the author's proposal and can be changed.
 
 ## Intent
