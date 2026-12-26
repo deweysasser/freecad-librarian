@@ -3,6 +3,7 @@ package convert
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -19,11 +20,11 @@ import (
 // echo answers every request with its body, until the client ends the batch.
 func echo(r *bufio.Reader, w io.Writer) {
 	for {
-		h, body, err := readFrame[requestHeader](r)
+		h, body, err := readFrame[requestHeader](r, maxBody)
 		if err != nil || h.Op == "end" {
 			return
 		}
-		if writeFrame(w, replyHeader{ID: h.ID}, file("", string(body))) != nil {
+		if writeFrame(w, encode(replyHeader{ID: h.ID}), file("", string(body))) != nil {
 			return
 		}
 	}
@@ -48,18 +49,73 @@ func TestTooLargeRequestFailsAlone(t *testing.T) {
 	assert.Equal(t, Reply{ID: "b", Data: []byte("zip")}, replies[1])
 }
 
-func TestFileShorterThanItsSize(t *testing.T) {
+func TestTooLargeHeaderFailsAlone(t *testing.T) {
+	big := preview("big")
+	big.Bodies = []string{strings.Repeat("x", maxHeader)}
+	replies, err := run(fake(t, echo), big, preview("b"))
+	require.NoError(t, err)
+	require.Len(t, replies, 2)
+	assert.Equal(t, "failed", replies[0].Reason)
+	assert.Contains(t, replies[0].Detail, "too large")
+	assert.Equal(t, Reply{ID: "b", Data: []byte("zip")}, replies[1])
+}
+
+// Something else may cut a file short while it is sent. The next file must not make up what it lacks.
+func TestShrinkingFileFailsAlone(t *testing.T) {
 	req := preview("a")
 	req.Files[0].Size = 10
-	_, err := run(fake(t, echo), req)
-	assert.ErrorContains(t, err, "EOF")
-
-	// The next file must not make up what the first one lacks.
-	req = preview("a")
-	req.Files[0].Size = 10
 	req.Files = append(req.Files, file("Lid.FCStd", "enough to cover it"))
-	_, err = run(fake(t, echo), req)
-	assert.ErrorContains(t, err, "Hook.FCStd")
+	replies, err := run(fake(t, echo), req, preview("b"))
+	require.NoError(t, err)
+	require.Len(t, replies, 2)
+	assert.Equal(t, Reply{ID: "a", Reason: "failed", Detail: `"Hook.FCStd" changed while it was read`}, replies[0])
+	assert.Equal(t, Reply{ID: "b", Data: []byte("zip")}, replies[1])
+}
+
+func TestBatchIsLimited(t *testing.T) {
+	reqs := make([]Request, MaxBatch+1)
+	for i := range reqs {
+		reqs[i] = preview(fmt.Sprint(i))
+	}
+	replies, err := run(fake(t, echo), reqs[:MaxBatch]...)
+	require.NoError(t, err)
+	assert.Len(t, replies, 20)
+	for i := range reqs {
+		reqs[i] = preview(fmt.Sprint(i))
+	}
+	_, err = run(fake(t, echo), reqs...)
+	assert.ErrorContains(t, err, "more than 20")
+}
+
+func TestSilentConverterIsHungUpOn(t *testing.T) {
+	gone := make(chan struct{})
+	c := fake(t, func(r *bufio.Reader, _ io.Writer) {
+		_, _ = io.Copy(io.Discard, r)
+		close(gone)
+	})
+	c.limit = 50 * time.Millisecond
+	_, err := run(c, preview("slow one")) // with a context that never ends
+	assert.ErrorContains(t, err, `"slow one"`)
+	assert.ErrorContains(t, err, "no reply within 50ms")
+	<-gone
+}
+
+// The limit is for each request, not for the batch.
+func TestLimitStartsAgain(t *testing.T) {
+	c := fake(t, func(r *bufio.Reader, w io.Writer) {
+		for {
+			h, _, err := readFrame[requestHeader](r, maxBody)
+			if err != nil || h.Op == "end" {
+				return
+			}
+			time.Sleep(60 * time.Millisecond)
+			_ = writeFrame(w, encode(replyHeader{ID: h.ID}))
+		}
+	})
+	c.limit = 150 * time.Millisecond
+	replies, err := run(c, preview("a"), preview("b"), preview("c"), preview("d"))
+	require.NoError(t, err)
+	assert.Len(t, replies, 4)
 }
 
 func TestCancelStopsABatch(t *testing.T) {

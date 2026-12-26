@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // A frame is a uint32 length, a JSON header, a uint64 length and a body. Lengths are big-endian.
 const (
-	maxHeader = 1 << 20
-	maxBody   = 500 << 20
+	maxHeader  = 1 << 20
+	maxBody    = 500 << 20
+	maxPreview = 100 << 20 // a preview's mesh
 )
 
 type fileHeader struct {
@@ -36,15 +40,16 @@ type replyHeader struct {
 	Bodies []Body `json:"bodies,omitempty"`
 }
 
-// writeFrame sends header and then files, as one body.
-func writeFrame(w io.Writer, header any, files ...File) error {
+func encodeHeader(header any) ([]byte, error) {
 	h, err := json.Marshal(header)
-	if err != nil {
-		return err
+	if err == nil && len(h) > maxHeader {
+		err = fmt.Errorf("header of %d bytes is too large", len(h))
 	}
-	if len(h) > maxHeader {
-		return fmt.Errorf("header of %d bytes is too large", len(h))
-	}
+	return h, err
+}
+
+// writeFrame sends an encoded header and then files, as one body.
+func writeFrame(w io.Writer, h []byte, files ...File) error {
 	var size int64
 	for _, f := range files {
 		size += f.Size
@@ -63,8 +68,8 @@ func writeFrame(w io.Writer, header any, files ...File) error {
 	return nil
 }
 
-// readFrame believes neither length: memory grows only as data arrives.
-func readFrame[H any](r io.Reader) (header H, body []byte, err error) {
+// readFrame believes neither length: memory grows only as data arrives, and to limit at most.
+func readFrame[H any](r io.Reader, limit uint64) (header H, body []byte, err error) {
 	var n uint32
 	if err := binary.Read(r, binary.BigEndian, &n); err != nil {
 		return header, nil, fmt.Errorf("reading header length: %w", err)
@@ -83,7 +88,7 @@ func readFrame[H any](r io.Reader) (header H, body []byte, err error) {
 	if err := binary.Read(r, binary.BigEndian, &size); err != nil {
 		return header, nil, fmt.Errorf("reading body length: %w", err)
 	}
-	if size > maxBody {
+	if size > limit {
 		return header, nil, fmt.Errorf("body of %d bytes is too large", size)
 	}
 	body, err = readN(r, int64(size))
@@ -99,4 +104,19 @@ func readN(r io.Reader, n int64) ([]byte, error) {
 		return nil, err
 	}
 	return b.Bytes(), nil
+}
+
+// printable makes text that a converter chose fit for a log: at most 200 bytes, and no control characters.
+func printable(s string) string {
+	var b strings.Builder
+	for _, c := range s {
+		if !unicode.IsPrint(c) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(c) > 200 {
+			break
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
 }

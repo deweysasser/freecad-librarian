@@ -2,7 +2,9 @@ package convert
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -92,11 +94,25 @@ func (c *command) Close() error {
 	return c.cmd.Wait()
 }
 
-// Client converts designs.
-type Client struct{ Dial Dialer }
+// MaxBatch is how many requests one batch may hold.
+const MaxBatch = 20
 
-// Batch uses one connection. All requests must belong to one user. It calls got once for each
-// request, in order, unless it returns an error.
+// exchangeLimit is the 120 seconds that the converter gives a job, and time to move the files.
+// The converter's own limit does not count here: a design may have taken it over.
+const exchangeLimit = 3 * time.Minute
+
+// Client converts designs.
+type Client struct {
+	Dial  Dialer
+	limit time.Duration // for tests; 0 means exchangeLimit
+}
+
+// Batch uses one connection for at most MaxBatch requests, which must all belong to one user. It
+// calls got once for each request, in order, and hangs up on a converter that is silent for too long.
+//
+// The caller must run at most two batches at once: the socket accepts a few more connections, but
+// the converters' memory is planned for two. After an error the requests without a reply have not
+// been judged, and the caller decides whether to send them again.
 func (c *Client) Batch(ctx context.Context, reqs iter.Seq[Request], got func(Reply)) error {
 	conn, err := c.Dial(ctx)
 	if err != nil {
@@ -105,27 +121,44 @@ func (c *Client) Batch(ctx context.Context, reqs iter.Seq[Request], got func(Rep
 	var once sync.Once
 	hangUp := func() { once.Do(func() { _ = conn.Close() }) }
 	defer hangUp()
-	defer context.AfterFunc(ctx, hangUp)()
 
 	r, w := bufio.NewReader(conn), bufio.NewWriter(conn)
+	limit := cmp.Or(c.limit, exchangeLimit)
+	n := 0
 	for req := range reqs {
-		h, size := req.header()
-		if size > maxBody {
-			got(Reply{ID: req.ID, Reason: "failed", Detail: "the design and the files it links to are over 500 MB"})
-			continue
+		if n++; n > MaxBatch {
+			return fmt.Errorf("a batch of more than %d requests", MaxBatch)
 		}
-		reply, err := exchange(r, w, h, req.Files)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		header, size := req.header()
+		h, err := encodeHeader(header)
+		if err == nil && size > maxBody {
+			err = errors.New("the design and the files it links to are over 500 MB")
 		}
 		if err != nil {
+			got(Reply{ID: req.ID, Reason: "failed", Detail: err.Error()})
+			continue
+		}
+		timer, cancel := context.WithTimeout(ctx, limit)
+		stop := context.AfterFunc(timer, hangUp)
+		reply, err := exchange(r, w, h, req)
+		stop()
+		late := timer.Err() != nil
+		cancel()
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err != nil && late:
+			return fmt.Errorf("converting %q: no reply within %v", req.ID, limit)
+		case err != nil:
 			return fmt.Errorf("converting %q: %w", req.ID, err)
 		}
 		got(reply)
 	}
 	// Every reply is in, so it doesn't matter if the converter has already gone.
-	_ = writeFrame(w, requestHeader{Op: "end"})
-	_ = w.Flush()
+	if h, err := encodeHeader(requestHeader{Op: "end"}); err == nil {
+		_ = writeFrame(w, h)
+		_ = w.Flush()
+	}
 	return nil
 }
 
@@ -139,24 +172,57 @@ func (req Request) header() (requestHeader, int64) {
 	return h, size
 }
 
+// wholeFile makes up what a file lacks, so that a file cut short while it is sent leaves the
+// stream in step. Its result is thrown away.
+type wholeFile struct {
+	r     io.Reader
+	short bool
+}
+
+func (f *wholeFile) Read(p []byte) (int, error) {
+	if !f.short {
+		n, err := f.r.Read(p)
+		if n > 0 || err == nil {
+			return n, nil
+		}
+		f.short = true
+	}
+	clear(p)
+	return len(p), nil
+}
+
 // exchange waits for the reply before anything else is sent: the converter takes any input during
 // a job, or the end of it, as a sign that nobody wants the result.
-func exchange(r io.Reader, w *bufio.Writer, h requestHeader, files []File) (Reply, error) {
+func exchange(r io.Reader, w *bufio.Writer, h []byte, req Request) (Reply, error) {
+	files, sources := slices.Clone(req.Files), make([]*wholeFile, len(req.Files))
+	for i, f := range files {
+		sources[i] = &wholeFile{r: f.Data}
+		files[i].Data = sources[i]
+	}
 	if err := writeFrame(w, h, files...); err != nil {
 		return Reply{}, err
 	}
 	if err := w.Flush(); err != nil {
 		return Reply{}, err
 	}
-	reply, data, err := readFrame[replyHeader](r)
+	limit := uint64(maxPreview)
+	if req.Op == "3mf" {
+		limit = maxBody
+	}
+	reply, data, err := readFrame[replyHeader](r, limit)
 	if err != nil {
 		return Reply{}, err
 	}
-	if reply.ID != h.ID {
-		return Reply{}, fmt.Errorf("the reply is for another request, %q", reply.ID)
+	if reply.ID != req.ID {
+		return Reply{}, fmt.Errorf("the reply is for another request, %q", printable(reply.ID))
 	}
 	if !slices.Contains(reasons, reply.Reason) {
-		return Reply{}, fmt.Errorf("unknown reason %q", reply.Reason)
+		return Reply{}, fmt.Errorf("unknown reason %q", printable(reply.Reason))
 	}
-	return Reply{ID: reply.ID, Reason: reply.Reason, Detail: reply.Detail, Bodies: reply.Bodies, Data: data}, nil
+	for i, f := range sources {
+		if f.short {
+			return Reply{ID: req.ID, Reason: "failed", Detail: fmt.Sprintf("%q changed while it was read", req.Files[i].Path)}, nil
+		}
+	}
+	return Reply{ID: reply.ID, Reason: reply.Reason, Detail: printable(reply.Detail), Bodies: reply.Bodies, Data: data}, nil
 }
