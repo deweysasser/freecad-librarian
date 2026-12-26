@@ -343,3 +343,33 @@ func TestVersions(t *testing.T) {
 	assert.True(t, vs[0].Current)
 	assert.False(t, vs[3].Current)
 }
+
+// A note that could not be read just now keeps the text it had.
+func TestTextUnknown(t *testing.T) {
+	l := newLib(t)
+	jar, note := entry("Jar.FCStd"), entry("Jar.md")
+	unknown := note
+	unknown.TextUnknown = true
+	note.Text = "tall"
+	tall := func() int { return len(l.found(l.ann, Query{Words: []string{"tall"}})) }
+
+	l.replace(l.ann, jar, note)
+	l.arranged.Clear() // as after a restart
+	assert.True(t, l.replace(l.ann, jar, unknown))
+	assert.Equal(t, 1, tall())
+	assert.False(t, l.replace(l.ann, jar, unknown))
+	assert.False(t, l.replace(l.ann, jar, note), "it has the text")
+	unknown.ModTime = noon.Add(time.Hour)
+	assert.True(t, l.replace(l.ann, jar, unknown))
+	assert.Equal(t, 1, tall())
+
+	// The old text is not that of new content.
+	unknown.SHA256, note.SHA256, note.ModTime = "new", "new", unknown.ModTime
+	assert.True(t, l.replace(l.ann, jar, unknown))
+	assert.Zero(t, tall())
+	assert.Len(t, l.found(l.ann, Query{Words: []string{"jar.md"}}), 1)
+	assert.False(t, l.replace(l.ann, jar, unknown))
+	assert.True(t, l.replace(l.ann, jar, note), "only the text is new")
+	assert.Equal(t, 1, tall())
+	assert.False(t, l.replace(l.ann, jar, note))
+}

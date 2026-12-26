@@ -35,6 +35,10 @@ type Entry struct {
 	SHA256  string
 	Kind    string
 	Text    string // of a note, only for search; the first 20,000 bytes are enough
+
+	// The note's text could not be read just now. The index keeps the text that it has for this
+	// path and content, if any, and takes the text when a later Replace has it.
+	TextUnknown bool
 }
 
 // place is where a file belongs.
@@ -98,6 +102,7 @@ type indexed struct {
 	id, path, kind, sha256 string
 	design                 string // its place; see sureOf
 	size, modified         int64
+	textUnknown            bool
 }
 
 // indexOf is an account's files by path.
@@ -109,11 +114,11 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 	if known == 0 {
 		return nil, ErrNotFound
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT f.id, f.path, f.kind, f.sha256, f.size, f.modified,
+	rows, err := tx.QueryContext(ctx, `SELECT f.id, f.path, f.kind, f.sha256, f.size, f.modified, f.text_unknown,
 			CASE WHEN f.folder = d.folder AND f.names_private = 0 THEN d.id ELSE '' END
 		FROM files f LEFT JOIN designs d ON d.id = f.design WHERE f.account = ?`, account)
 	files, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
-		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.size, &f.modified, &f.design)
+		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.size, &f.modified, &f.textUnknown, &f.design)
 		return f, err
 	})
 	had := map[string]indexed{}
@@ -142,7 +147,8 @@ func (w whereabouts) only(sha256, design string) bool {
 func same(had map[string]indexed, entries []Entry) bool {
 	return len(had) == len(entries) && !slices.ContainsFunc(entries, func(e Entry) bool {
 		f, ok := had[e.Path]
-		return !ok || f.kind != e.Kind || f.sha256 != e.SHA256 || f.size != e.Size || f.modified != nanos(e.ModTime)
+		return !ok || f.kind != e.Kind || f.sha256 != e.SHA256 || f.size != e.Size || f.modified != nanos(e.ModTime) ||
+			f.textUnknown && !e.TextUnknown
 	})
 }
 
@@ -317,11 +323,13 @@ func putFiles(ctx context.Context, tx *sql.Tx, account string, entries []Entry, 
 		}
 	}
 	put, err := tx.PrepareContext(ctx, `
-		INSERT INTO files (id, account, path, folder, kind, size, modified, sha256, search, design, made_from, rank, names_private)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, ''), nullif(?, ''), ?, ?)
+		INSERT INTO files (id, account, path, folder, kind, size, modified, sha256, search, design, made_from, rank, names_private, text_unknown)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, ''), nullif(?, ''), ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE
-		SET kind = excluded.kind, size = excluded.size, modified = excluded.modified, sha256 = excluded.sha256, search = excluded.search,
-			design = excluded.design, made_from = excluded.made_from, rank = excluded.rank, names_private = excluded.names_private`)
+		SET kind = excluded.kind, size = excluded.size, modified = excluded.modified, sha256 = excluded.sha256,
+			design = excluded.design, made_from = excluded.made_from, rank = excluded.rank, names_private = excluded.names_private,
+			search = CASE WHEN excluded.text_unknown AND files.sha256 = excluded.sha256 THEN files.search ELSE excluded.search END,
+			text_unknown = CASE WHEN excluded.text_unknown AND files.sha256 = excluded.sha256 THEN files.text_unknown ELSE excluded.text_unknown END`)
 	if err != nil {
 		return err
 	}
@@ -343,7 +351,7 @@ func putFiles(ctx context.Context, tx *sql.Tx, account string, entries []Entry, 
 				search += "\n" + names.Key(strings.ToValidUTF8(e.Text[:min(len(e.Text), maxText)], "\uFFFD"))
 			}
 			if _, err := put.ExecContext(ctx, ids[e.Path], account, e.Path, path.Dir(e.Path), e.Kind, e.Size, nanos(e.ModTime), e.SHA256,
-				search, design, ids[p.from], rank, p.namesPrivate); err != nil {
+				search, design, ids[p.from], rank, p.namesPrivate, e.Kind == KindNote && e.TextUnknown); err != nil {
 				return err
 			}
 		}

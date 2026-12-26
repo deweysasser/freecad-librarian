@@ -40,6 +40,7 @@ CREATE TABLE files (
 	modified    INTEGER NOT NULL,
 	sha256      TEXT NOT NULL,
 	search      TEXT NOT NULL,    -- the file's name and a note's text, as names.Key
+	text_unknown INTEGER NOT NULL, -- search lacks a note's text, which could not be read
 	design      TEXT,             -- NULL when it matches none
 	made_from   TEXT REFERENCES files (id) ON DELETE SET NULL, -- the version of an export or note
 	rank        INTEGER NOT NULL, -- of a design's versions, 0 for the highest; 0 for other files
