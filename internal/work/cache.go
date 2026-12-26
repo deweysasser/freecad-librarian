@@ -3,6 +3,7 @@ package work
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -170,14 +171,16 @@ func (q *Queue) save(j job, o outcome, compressed, drawn []byte) {
 
 // testCache lets conversions go on once a file can be written like the one that could not be. It is
 // as large, because a full disk may still take a small one.
-func (q *Queue) testCache() {
+func (q *Queue) testCache(ctx context.Context) {
+	defer func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		q.testing = false
+	}()
 	q.mu.Lock()
 	size, account := q.unsaved, q.unsavedOf
 	q.mu.Unlock()
-	if size == 0 {
-		return
-	}
-	name, err := writeTemp(filepath.Join(q.dir, account), make([]byte, size))
+	name, err := writeTemp(filepath.Join(q.dir, account), io.LimitReader(untilDone{ctx, q.filling}, int64(size)))
 	if err != nil {
 		return
 	}
@@ -189,10 +192,30 @@ func (q *Queue) testCache() {
 	q.wake()
 }
 
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// untilDone reads until its context ends.
+type untilDone struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (u untilDone) Read(p []byte) (int, error) {
+	if err := u.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return u.r.Read(p)
+}
+
 // write puts a file in the cache in one step.
 func (q *Queue) write(it *item, ext string, content []byte) error {
 	name := q.name(it, ext)
-	tmp, err := writeTemp(filepath.Dir(name), content)
+	tmp, err := writeTemp(filepath.Dir(name), bytes.NewReader(content))
 	if err != nil {
 		return err
 	}
@@ -203,7 +226,7 @@ func (q *Queue) write(it *item, ext string, content []byte) error {
 	return nil
 }
 
-func writeTemp(dir string, content []byte) (name string, err error) {
+func writeTemp(dir string, content io.Reader) (name string, err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
@@ -211,7 +234,7 @@ func writeTemp(dir string, content []byte) (name string, err error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = f.Write(content)
+	_, err = io.Copy(f, content)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -239,20 +262,22 @@ func (q *Queue) result(file store.File, ext string) (io.ReadSeekCloser, error) {
 	return f, nil
 }
 
-// lost converts a design again if err means that its result is no longer in the cache.
+// lost converts a design again if err means that its result is no longer in the cache. Another
+// error it logs once for each result, as many requests can meet it.
 func (q *Queue) lost(it *item, err error) bool {
-	q.log.Warn().Err(pathless(err)).Str("account", it.account).Msg("A result can't be read from the cache")
-	if !isLost(err) {
-		return false
-	}
+	gone := isLost(err)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if it.status == Ready || it.status == Empty {
+	if gone || !it.unread {
+		q.log.Warn().Err(pathless(err)).Str("account", it.account).Msg("A result can't be read from the cache")
+	}
+	it.unread = !gone
+	if gone && (it.status == Ready || it.status == Empty) {
 		it.status = Waiting
 		q.note(it.account)
 		q.wake()
 	}
-	return true
+	return gone
 }
 
 // drop removes the outcome of an item.

@@ -662,6 +662,71 @@ func TestConverterRecovers(t *testing.T) {
 	f.becomes(f.ann, "Jar.FCStd", Ready)
 }
 
+// One success between two outages is no proof against designs that met both.
+func TestSecondOutage(t *testing.T) {
+	f := newFixture(t)
+	var broken atomic.Bool
+	broken.Store(true)
+	works := make(chan struct{}, 1) // lets one design through
+	f.c.answer = func(r request) answer {
+		select {
+		case <-works:
+			return answer{Reason: "empty"}
+		default:
+			return answer{Reason: "empty", drop: broken.Load()}
+		}
+	}
+	for i := range 6 {
+		f.write(f.ann, fmt.Sprintf("Jar%c.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+	}
+	f.index(f.ann)
+	stop := f.start()
+	count := func(is func(*item) bool) (n int) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, it := range f.items {
+			if is(it) {
+				n++
+			}
+		}
+		return n
+	}
+	doubted := func(it *item) bool { return it.doubted }
+	f.eventually("first outage", func() bool { return count(doubted) == 6 })
+	works <- struct{}{}
+	f.release() // as a recheck does
+	failed := func(it *item) bool { return it.status == Failed }
+	empty := func(it *item) bool { return it.status == Empty }
+	f.eventually("second outage", func() bool { return count(empty) == 1 && count(doubted)+count(failed) == 5 })
+	assert.Zero(t, count(failed))
+
+	broken.Store(false)
+	f.release()
+	f.idle()
+	stop()
+	assert.Equal(t, 6, count(empty))
+}
+
+func TestDesignThatBreaksTheConverterAfterAnOutage(t *testing.T) {
+	f := newFixture(t)
+	var broken atomic.Bool
+	broken.Store(true)
+	f.c.answer = func(r request) answer {
+		return answer{Reason: "empty", drop: broken.Load() || r.Main == "Bad.FCStd"}
+	}
+	for i := range 4 {
+		f.write(f.ann, fmt.Sprintf("Jar%c.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+	}
+	f.write(f.ann, "Bad.FCStd", saved("bad"))
+	f.index(f.ann)
+	f.recheck = 50 * time.Millisecond
+	f.start()
+	f.eventually("doubted", func() bool { return f.state(f.ann, "Bad.FCStd").Reason == notWorking })
+	broken.Store(false)
+	f.becomes(f.ann, "Bad.FCStd", Failed)
+	assert.Equal(t, broke, f.state(f.ann, "Bad.FCStd").Reason)
+}
+
 func TestRetryOfDoubted(t *testing.T) {
 	f := newFixture(t)
 	var broken atomic.Bool
@@ -756,6 +821,58 @@ func TestExportsLeaveOnePlace(t *testing.T) {
 	askers.Wait()
 }
 
+func TestExportsOfTwoOwnersLeaveOnePlace(t *testing.T) {
+	f := newFixture(t)
+	f.workers = 2
+	eve := f.account("eve")
+	asking, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var exporting, most atomic.Int32
+	f.c.answer = func(r request) answer {
+		if r.Op != "3mf" {
+			time.Sleep(5 * time.Millisecond)
+			return answer{Reason: "empty"}
+		}
+		if n := exporting.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		defer exporting.Add(-1)
+		time.Sleep(20 * time.Millisecond)
+		return answer{data: []byte("PK\x03\x04")}
+	}
+	f.write(f.ann, "Jar.FCStd", saved("1"))
+	f.index(f.ann)
+	f.write(f.bob, "Jug.FCStd", saved("1"))
+	f.index(f.bob)
+	f.start()
+	f.idle()
+	jar, jug := f.file(f.ann, "Jar.FCStd"), f.file(f.bob, "Jug.FCStd")
+	var askers sync.WaitGroup
+	defer askers.Wait()
+	defer cancel()
+	for i := range 6 {
+		askers.Go(func() {
+			for asking.Err() == nil {
+				if _, err := f.Export(asking, []store.File{jar, jug}[i%2], []string{"Body"}); errors.Is(err, ErrBusy) {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		})
+	}
+	f.eventually("without previews, they may have both", func() bool { return most.Load() == 2 })
+	for i := range 5 {
+		f.write(eve, fmt.Sprintf("Hook%c.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+	}
+	f.index(eve)
+	deadline := time.Now().Add(3 * time.Second)
+	for i := range 5 {
+		for f.state(eve, fmt.Sprintf("Hook%c.FCStd", 'a'+i)).Status != Empty {
+			require.True(t, time.Now().Before(deadline), "previews starve")
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
 func TestFileFrom1970(t *testing.T) {
 	f := newFixture(t)
 	f.write(f.ann, "Jar.FCStd", saved("1"))
@@ -822,6 +939,8 @@ func TestReadyDesignsWakeNobody(t *testing.T) {
 
 func TestUnreadableCacheIsNotLost(t *testing.T) {
 	f := newFixture(t)
+	var log bytes.Buffer
+	f.log = zerolog.New(&log)
 	f.write(f.ann, "Jar.FCStd", saved("1"))
 	f.index(f.ann)
 	stop := f.start()
@@ -833,8 +952,11 @@ func TestUnreadableCacheIsNotLost(t *testing.T) {
 	_, err := f.Mesh(jar)
 	assert.ErrorIs(t, err, fs.ErrPermission)
 	assert.NotContains(t, err.Error(), f.dir)
-	assert.Equal(t, State{Status: Ready}, f.State(jar))
+	for range 3 {
+		assert.Equal(t, State{Status: Ready}, f.State(jar))
+	}
 	stop()
+	assert.Equal(t, 1, strings.Count(log.String(), "can't be read"))
 
 	f.restart()
 	assert.ErrorIs(t, f.plan(t.Context(), f.ann.ID), fs.ErrPermission)
@@ -916,6 +1038,62 @@ func TestAccountIsDisabledWhileItWaits(t *testing.T) {
 	f.batch(t.Context(), j)
 	assert.Empty(t, f.c.got())
 	assert.Empty(t, f.designs)
+	assert.Empty(t, f.items, "they would use up the tries after an outage")
+
+	require.NoError(t, f.st.SetDisabled(t.Context(), f.ann.ID, false))
+	f.replan(f.ann)
+	assert.Len(t, f.items, 2)
+	require.NoError(t, f.st.SetDisabled(t.Context(), f.ann.ID, true))
+	f.replan(f.ann)
+	assert.Empty(t, f.items)
+}
+
+// slow is a disk that takes nothing until the test lets it.
+type slow struct{ reading, proceed chan struct{} }
+
+func (s slow) Read(p []byte) (int, error) {
+	s.reading <- struct{}{}
+	<-s.proceed
+	return len(p), nil
+}
+
+func TestCacheTestHoldsUpNothing(t *testing.T) {
+	f := newFixture(t)
+	s := slow{make(chan struct{}, 100), make(chan struct{})}
+	f.filling = s
+	f.probe = 10 * time.Millisecond
+	f.unsaved, f.unsavedOf = 100_000, f.ann.ID
+	stop := f.start()
+	<-s.reading
+	f.write(f.bob, "Jar.FCStd", saved("1"))
+	f.index(f.bob)
+	f.mu.Lock()
+	for id := range f.designs[f.bob.ID] {
+		f.designs[f.bob.ID][id] = &design{file: f.designs[f.bob.ID][id].file}
+	}
+	f.mu.Unlock()
+	f.look <- f.bob.ID // only Run's loop plans it again
+	f.eventually("planned", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, d := range f.designs[f.bob.ID] {
+			return d.item != nil
+		}
+		return false
+	})
+	assert.Empty(t, s.reading, "one at a time")
+	done := make(chan struct{})
+	go func() { stop(); close(done) }()
+	time.Sleep(50 * time.Millisecond)
+	s.proceed <- struct{}{} // what was being written; ctx ends the rest
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still writing")
+	}
+	assert.NotEmpty(t, f.Problem())
+	left, _ := filepath.Glob(filepath.Join(f.dir, "*", "*"))
+	assert.Empty(t, left)
 }
 
 func TestOneThumbnailAtATime(t *testing.T) {

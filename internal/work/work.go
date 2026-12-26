@@ -94,6 +94,7 @@ type Queue struct {
 	probe             time.Duration // between tests of a cache that can't be written
 	shortest, longest time.Duration // pauses of an account after a connection without a reply
 
+	filling io.Reader     // what the test of the cache writes
 	look    chan string   // accounts to plan again
 	ended   chan struct{} // closed when Run ends
 	drawing sync.Mutex    // a hostile mesh may take 1 GB to draw, so only one at a time
@@ -102,7 +103,7 @@ type Queue struct {
 	designs   map[string]map[string]*design // by account and file ID; a design does not change
 	items     map[string]*item              // by account and key
 	exports   []*export                     // that wait
-	running   map[string]int                // exports at work, by account
+	running   int                           // exports at work
 	planning  map[string]bool               // accounts being planned; true if it must happen once more
 	served    map[string]int                // when each account last had its turn
 	turns     int
@@ -110,6 +111,7 @@ type Queue struct {
 	pauses    map[string]pause
 	unsaved   int           // the size of a result that could not be saved, while no other can be either, or 0
 	unsavedOf string        // whose it was
+	testing   bool          // the cache, now
 	news      chan struct{} // closed when there may be something to do
 	watchers  map[*watcher]bool
 }
@@ -141,6 +143,7 @@ type item struct {
 	held           bool // it waits for the next recheck
 	drops          int  // connections that ended while it was converted, since one last worked
 	dropped        int  // what Queue.replies was at the last of them
+	unread         bool // its result is there but can't be read, which the log has
 	doubted        bool // it broke connections, but perhaps because no converter works
 }
 
@@ -171,9 +174,9 @@ func New(client *convert.Client, lib *library.Library, st *store.Store, dir stri
 		client: client, lib: lib, st: st, dir: dir, log: log.Logger,
 		workers: 2, // see Client.Batch
 		turn:    time.Minute, recheck: 10 * time.Minute, probe: time.Minute, shortest: time.Second, longest: time.Minute,
-		look: make(chan string, 100), ended: make(chan struct{}),
+		filling: zeros{}, look: make(chan string, 100), ended: make(chan struct{}),
 		designs: map[string]map[string]*design{}, items: map[string]*item{}, planning: map[string]bool{},
-		running: map[string]int{}, pauses: map[string]pause{},
+		pauses: map[string]pause{},
 		served: map[string]int{}, news: make(chan struct{}), watchers: map[*watcher]bool{},
 	}
 }
@@ -215,7 +218,13 @@ func (q *Queue) Run(ctx context.Context) error {
 		case account := <-q.look:
 			q.replan(ctx, &running, account)
 		case <-probe.C:
-			q.testCache()
+			q.mu.Lock()
+			test := q.unsaved > 0 && !q.testing
+			q.testing = q.testing || test
+			q.mu.Unlock()
+			if test {
+				running.Go(func() { q.testCache(ctx) }) // a slow disk must not hold up the rest here
+			}
 		case <-tick.C:
 			q.release()
 			q.replanAll(ctx, &running)
@@ -301,7 +310,7 @@ func (q *Queue) plan(ctx context.Context, account string) error {
 	if a.Disabled {
 		q.mu.Lock()
 		defer q.mu.Unlock()
-		delete(q.designs, account)
+		q.leave(account)
 		return nil
 	}
 	versions, err := q.st.Versions(ctx)
@@ -443,6 +452,12 @@ func (q *Queue) itemOf(account, key string) (*item, error) {
 	return it, nil
 }
 
+// leave drops all that is known of an account. The caller has the lock.
+func (q *Queue) leave(account string) {
+	delete(q.designs, account)
+	q.forget(account)
+}
+
 // forget drops the items of an account that no design wants. The caller has the lock.
 func (q *Queue) forget(account string) {
 	wanted := map[*item]bool{}
@@ -482,21 +497,13 @@ func (q *Queue) waiting() map[string]job {
 			}
 		}
 	}
-	exports := map[string]job{}
-	others := map[string]bool{} // accounts with anything waiting
-	for account := range best {
-		others[account] = true
+	// However many ask for exports, one place is left for previews while any wait.
+	if q.running > 0 && len(best) > 0 {
+		return best
 	}
 	for _, e := range q.exports {
-		if account := e.design.file.Account; exports[account].design == nil {
-			exports[account] = job{design: &e.design, export: e}
-			others[account] = true
-		}
-	}
-	for account, j := range exports {
-		// One account's exports must not take every place while another account waits.
-		if q.running[account] == 0 || len(others) == 1 {
-			best[account] = j
+		if account := e.design.file.Account; best[account].export == nil {
+			best[account] = job{design: &e.design, export: e}
 		}
 	}
 	return best
@@ -512,7 +519,7 @@ func (j job) before(b job) bool {
 func (q *Queue) claim(j job) {
 	if j.export != nil {
 		q.exports = slices.DeleteFunc(q.exports, func(e *export) bool { return e == j.export })
-		q.running[j.file.Account]++
+		q.running++
 		return
 	}
 	j.item.status, j.item.reason, j.item.detail = Running, "", ""
@@ -621,9 +628,7 @@ func (q *Queue) over(j job) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.running[j.file.Account]--; q.running[j.file.Account] == 0 {
-		delete(q.running, j.file.Account)
-	}
+	q.running--
 	if len(q.exports) > 0 {
 		q.wake()
 	}
@@ -701,8 +706,8 @@ func (q *Queue) answered(j job, sent []*sentFile, r convert.Reply) bool {
 		paused := len(q.pauses) > 0
 		clear(q.pauses)
 		for _, it := range q.items {
-			if it.doubted { // converters do work, so it deserves another try
-				it.reason, it.doubted, it.drops = "", false, 1
+			if it.doubted { // a converter works, so what happened before proves nothing
+				it.reason, it.doubted, it.drops = "", false, 0
 				q.note(it.account)
 				paused = true
 			}
@@ -749,7 +754,7 @@ func (e *export) finish(r convert.Reply) {
 func (q *Queue) hold(j job, err error) {
 	if errors.Is(err, errDisabled) {
 		q.mu.Lock()
-		delete(q.designs, j.file.Account) // as plan does
+		q.leave(j.file.Account)
 		if j.export == nil {
 			j.item.status = Waiting
 		}
