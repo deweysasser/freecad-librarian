@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +70,8 @@ func (m *model) place(p string) string {
 // TestSharingAtRandom checks two promises over random changes to a library. Content that was
 // only ever in private designs is not served to others, unless public was added to the design
 // it is on after it got there. And what is new on a public design is served at once.
+//
+// SHARING_SEED=1000 SHARING_TIME=10m starts at another seed and runs for longer.
 func TestSharingAtRandom(t *testing.T) {
 	paths := []string{}
 	for _, folder := range []string{"open/", "shut/"} {
@@ -80,8 +84,20 @@ func TestSharingAtRandom(t *testing.T) {
 
 	served, hidden := 0, 0
 	// Pure Go SQLite is slow under -race, so time is the limit. A seed always does the same.
-	start := time.Now()
-	for seed := uint64(0); seed < 50 && (time.Since(start) < 4*time.Second || served == 0 || hidden == 0); seed++ {
+	seed, limit := uint64(0), 4*time.Second
+	if v := os.Getenv("SHARING_SEED"); v != "" {
+		var err error
+		seed, err = strconv.ParseUint(v, 10, 64)
+		require.NoError(t, err)
+	}
+	if v := os.Getenv("SHARING_TIME"); v != "" {
+		var err error
+		limit, err = time.ParseDuration(v)
+		require.NoError(t, err)
+	}
+	t.Logf("from seed %d", seed)
+	start, first := time.Now(), seed
+	for ; time.Since(start) < limit || (served == 0 || hidden == 0) && seed < first+50; seed++ {
 		r := rand.New(rand.NewPCG(seed, 4))
 		l := newLib(t)
 		m := &model{map[string]string{}, map[string]set{}, map[string]set{}, map[string]set{}}
@@ -268,7 +284,7 @@ func TestSharingAtRandom(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("shared files seen %d times, and hidden ones of public designs %d times", served, hidden)
+	t.Logf("%d seeds: shared files seen %d times, and hidden ones of public designs %d times", seed-first, served, hidden)
 	assert.Positive(t, served)
 	assert.Positive(t, hidden)
 }
