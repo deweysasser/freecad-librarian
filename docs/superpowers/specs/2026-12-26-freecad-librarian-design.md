@@ -67,15 +67,16 @@ FreeCAD does the heavy work, so Rust's speed would not show.
    |  scanner, thumbnails    |          +-------------------+
    |  /data: SQLite, cache   |
    +----+--------------------+
-        | /work: one job at a time, by files
+        | Unix socket: one connection, one user's files
    +----v--------------------+
-   | converter (FreeCAD)     |  no network, no library, no /data
+   | converter (FreeCAD)     |  a new container per connection, started and
+   | converter, converter... |  killed by systemd; no network, no mounts
    +-------------------------+
 ```
 
 Two images from one repo. The **server** is the static Go binary on distroless,
 as the template builds it. The **converter** has FreeCAD and a small Python
-worker. They share only the `/work` directory.
+worker. They share no directory: jobs and results travel over the socket.
 
 ## The library
 
@@ -98,7 +99,8 @@ design. The rules move to Go with the prototype's behaviour as test cases.
 
 **Disappearing files.** A version that vanishes leaves the page. If all of a
 design's files vanish, its tags are kept, hidden, for 90 days, and return if the
-design does. If a new design contains a file with the same SHA-256 as a vanished
+design does, **except `public`**, which its owner must add again. Otherwise an
+unrelated file reusing an old name would be shared. If a new design contains a file with the same SHA-256 as a vanished
 one, the owner is offered the old tags. They are not moved automatically.
 
 **Conflicts.** `.sync-conflict-` copies are not versions. They are shown on the
@@ -110,25 +112,34 @@ The converter opens a design in headless FreeCAD and never saves it. It returns
 a mesh of what was visible when the file was saved, with the prototype's rules
 and compressed format, and the list of bodies. The server validates the mesh
 strictly, draws the thumbnail itself with a small software renderer (same
-camera, light and edge lines as the viewer), and caches both by content.
+camera, light and edge lines as the viewer), and caches both.
 
 **Links.** 36 of the 333 real files link to others, one of them outside
 `3D-Design`. The server reads the links from the file, and gives the converter
 those files too, following links only inside the same user's directory. When a
 linked file changes, everything that depends on it is converted again.
 
-**Isolation.** FreeCAD files are treated as able to run code. The converter:
-- has no network, a read-only root, no capabilities, and CPU and memory limits;
-- sees only the files of the job it is running;
-- gets jobs for one user per container lifetime. It exits when the next job is
-  another user's, and the service manager restarts it, so nothing survives from
-  one user to the next;
-- runs each job in its own process, killed after 120 seconds.
+**Isolation.** FreeCAD files are treated as able to run code, so nothing inside
+the converter is trusted to contain it. The server connects to a Unix socket;
+systemd accepts it and starts a **new container for that connection**
+(`Accept=yes`, as `notmuchui` does for its archives), with the connection as its
+input and output. On one connection the server sends one user's files only.
+- systemd enforces the time limit and removes the container afterwards. Hostile
+  code can't outlive it, or meet another user's files.
+- The server needs no right to start containers.
+- Each container has no network, no mounts, a read-only root with a small
+  temporary directory, no capabilities, and CPU, memory and process limits.
+- A batch is up to 20 files, each in its own process with 120 seconds.
+A hostile file can still spoil other results in its own batch: its owner's.
+For development and tests, the server can run a command instead of the socket.
 
-A failure is recorded against the content hash, shown on the design with its
-reason, and retried only when the file changes or the owner asks.
+A result is cached under its owner and the hashes of the file **and every file it
+links to**. One user is never served another's result, and a missing link that
+turns up causes a retry. A failure is recorded the same way, shown on the design
+with its reason, and otherwise retried only when the owner asks.
 
-**FreeCAD version.** 26.3, from conda-forge, pinned. Some real files need it.
+**FreeCAD version.** 26.3, pinned, from conda-forge, which has Linux builds of it.
+22 of the real files were saved by 26.3; the rest by 1.0 and 1.1.
 **Nobody has run this in a container yet, so it is the first thing to build.**
 
 ## Users and permissions
@@ -149,9 +160,19 @@ account to an existing directory, and mark a directory read-only to the app
 | Push to Bambuddy | yes, own key | yes, own key | no |
 | Tag, upload, replace | yes | no | no |
 
-`public` covers every version, export and note of a design, including later
-ones; the page says so when the tag is added. A link target that is not itself
-`public` still appears inside a public assembly's mesh, but is not downloadable.
+`public` covers every version of a design, including later ones, and the exports
+and notes **in the design's own folder**. Exports matched from other folders stay
+visible to the owner only: matching is by name, so sharing them could publish a
+file from a private folder. Others can make a 3MF of the design instead.
+
+A public assembly shows the parts it links to, in 3D and in its 3MF, even if
+those designs are not `public`. Their FreeCAD files are not downloadable. Adding
+`public` lists these parts and explains all of this first.
+
+**Losing access.** Sessions last 7 days, and signing in checks the group again.
+Tokens stop working when their owner has not signed in for 90 days. An operator
+command disables an account at once, with its sessions and tokens.
+
 There is no administrator who can see everything; the operator has the disk.
 
 ## Tags
@@ -188,9 +209,11 @@ open command" goes away: the files are no longer on the reader's machine.
 
 The converter meshes the ticked bodies more finely than the preview (0.05 mm)
 and writes one 3MF with a named object per body, in the position they have in
-the design. Tested by hand on two real files. "All bodies" includes hidden ones
-and test pieces **[user]**, hence the tick boxes. A file with no PartDesign body
-offers its top-level solids instead. Name: `<file name>.3mf`.
+the design. Tested by hand on two real files. The list holds:
+- every PartDesign body, ticked, including hidden ones and test pieces **[user]**;
+- linked parts, and solids from other workbenches that nothing else is built
+  from, ticked if they were visible when the file was saved.
+Name: `<file name>.3mf`.
 
 Each user saves their own Bambuddy API key, so files arrive as theirs, and may
 choose a Bambuddy folder. The operator configures the one Bambuddy address, so
@@ -219,7 +242,10 @@ Authenticate with `Authorization: Bearer fcl_...`, or the browser's session.
 refused with 409, unless `If-Match` names the content being replaced; if that is
 no longer the content on disk, 412. `?as=next-version` saves under the next free
 `-vN` in that design's own style and returns the name. Uploads are written to a
-temporary file and renamed into place. Accepted: `.FCStd`, `.3mf`, `.stl`,
+temporary file and swapped into place in one step. **A replaced file is kept in
+`/data/replaced` for 30 days**, and its owner can download it. If the file
+swapped out is not the one named, because something else wrote it in that
+instant, the swap is undone and the upload refused. Accepted: `.FCStd`, `.3mf`, `.stl`,
 `.step`, `.stp`, `.md`; 200 MB; never through a symlink or outside the directory.
 
 **Tokens** are made on the web page only, shown once, stored hashed, and named,
@@ -230,8 +256,8 @@ Changing the `public` tag needs a read-and-write token.
 ## Data and operation
 
 - `/data`: SQLite (accounts, tags, token hashes, Bambuddy keys encrypted with a
-  key from the environment), and the cache. **Only the database needs a backup**;
-  the cache is rebuilt from the files.
+  key from the environment), replaced files, and the cache. **The database and the
+  replaced files need a backup**; the cache is rebuilt from the library.
 - Health endpoint, structured logs, and Prometheus metrics: designs, queue
   length, conversion failures, last completed scan.
 - Settings by flags and environment, as in the template; mappings in a file.
@@ -255,8 +281,11 @@ Manyfold is removed afterwards, as its own change.
 
 ## Order of work
 
-1. FreeCAD 26.3 in the locked-down converter, over the real files, compared with
-   the prototype's 326 meshes. Stop and reconsider if this fails.
+1. FreeCAD 26.3 in the locked-down converter, over the real files. It passes if at
+   least 320 of the prototype's 326 successes convert, and their outer dimensions
+   match to 0.1 mm or 0.1 %, whichever is larger. The prototype's meshes are on
+   a workstation, in `~/snap/freecad/common/gallery-test/mesh`. Record their dimensions,
+   without file names, as test data first. If it fails, stop and reconsider.
 2. Scanner, versions, thumbnails and pages for one user.
 3. Sign-in, directories per user, tags, `public`.
 4. API, tokens, uploads.
@@ -269,7 +298,9 @@ Manyfold is removed afterwards, as its own change.
 - Permissions: every route, as owner, other user with and without `public`, and
   signed out. A route missing from the table fails the test.
 - Uploads: simultaneous writes, stale `If-Match`, path tricks, a full disk.
-- Converter: a file that hangs, one that crashes, one that tries the network.
+- Converter: a file that hangs, one that crashes, one that tries the network, one
+  that leaves a process behind, and a worker that lies about its results.
+- `public` with same-named designs and exports in other folders.
 - Files changing mid-scan; Syncthing conflicts; a renamed design.
 - Before release, the real 333 files on a copy.
 
