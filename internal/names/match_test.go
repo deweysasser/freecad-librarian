@@ -30,8 +30,7 @@ func TestMatchExport(t *testing.T) {
 		{stem: "Jar v5.GCODE", id: "Jar v5"},
 		{stem: "Jar v3", loose: "jar"},
 		{stem: "Jar v3-Lid", loose: "jar"},
-		// As in the prototype, a whole stem and a "-" beat a longer design whose version is gone.
-		{stem: "Jar-Big v7", id: "Jar"},
+		{stem: "Jar-Big v7", loose: "jar-big"},
 		{stem: "Jar v5", note: true, id: "Jar v5"},
 		{stem: "Jar v5-Lid", note: true},
 		{stem: "Jar v3", note: true},
@@ -76,4 +75,35 @@ func TestMatchExportLoose(t *testing.T) {
 	m, ok := MatchExport(Item{Stem: "Rack-Tall v7-Lid"}, versions, false)
 	assert.True(t, ok)
 	assert.Equal(t, Match{Loose: "rack-tall"}, m, "the longest design name wins")
+}
+
+// A design may be public while its neighbour is private, so a stem match gives way to a
+// longer design that the export is named for.
+func TestMatchExportBetterHome(t *testing.T) {
+	for _, c := range []struct {
+		versions  []string
+		stem      string
+		id, loose string
+	}{
+		{versions: []string{"Jar", "Jar-Big v1"}, stem: "Jar-Big v7", loose: "jar-big"},
+		{versions: []string{"Jar", "Jar-Big v1"}, stem: "Jar-Big v7-Lid", loose: "jar-big"},
+		{versions: []string{"Jar", "Jar-Big v1"}, stem: "Jar-Big", loose: "jar-big"},
+		{versions: []string{"Jar", "Jar-Big v1"}, stem: "Jar-Big-Lid", loose: "jar-big"},
+		{versions: []string{"Jar v5", "Jar-Big v1"}, stem: "Jar v5-Big", loose: "jar-big"},
+		{versions: []string{"Jar", "Jar-Big", "Jar-Big-Tall v1"}, stem: "Jar-Big-Tall v7", loose: "jar-big-tall"},
+		// The version itself exists, or no longer design does.
+		{versions: []string{"Jar", "Jar-Big v7"}, stem: "Jar-Big v7-Lid", id: "Jar-Big v7"},
+		{versions: []string{"Jar", "Jar-Big v1"}, stem: "Jar-Bigger v7", id: "Jar"},
+		{versions: []string{"Jar v5", "Jar-Big v1"}, stem: "Jar v5-Lid", id: "Jar v5"},
+		{versions: []string{"Jar"}, stem: "Jar-Big v7", id: "Jar"},
+	} {
+		m, ok := MatchExport(Item{Folder: "a", Stem: c.stem}, items(c.versions...), false)
+		assert.True(t, ok, "%q among %q", c.stem, c.versions)
+		assert.Equal(t, c.loose, m.Loose, "loose for %q among %q", c.stem, c.versions)
+		id := ""
+		if m.DesignStem != nil {
+			id = m.DesignStem.ID
+		}
+		assert.Equal(t, c.id, id, "version for %q among %q", c.stem, c.versions)
+	}
 }
