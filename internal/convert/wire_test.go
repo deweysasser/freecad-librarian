@@ -145,6 +145,7 @@ func TestConverterTextIsShort(t *testing.T) {
 		}), preview("a"))
 		require.Error(t, err)
 		assert.Less(t, len(err.Error()), 300)
+		assert.NotContains(t, err.Error(), "é", "a log is no place for what a design says")
 		assert.NotContains(t, err.Error(), "x1b")
 	}
 	h := `{"id":"a","reason":"failed","detail":"` + long + `"}`

@@ -229,11 +229,12 @@ func exchange(r io.Reader, w *bufio.Writer, h []byte, req Request) (Reply, error
 	if err != nil {
 		return Reply{}, err
 	}
+	// These errors go to a log, so they leave out what the converter wrote.
 	if reply.ID != req.ID {
-		return Reply{}, fmt.Errorf("the reply is for another request, %q", printable(reply.ID))
+		return Reply{}, errors.New("the reply is for another request")
 	}
 	if !slices.Contains(reasons, reply.Reason) {
-		return Reply{}, fmt.Errorf("unknown reason %q", printable(reply.Reason))
+		return Reply{}, errors.New("the reply has an unknown reason")
 	}
 	for i, f := range sources {
 		if f.problem != "" {
