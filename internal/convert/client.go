@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"iter"
 	"net"
 	"os"
@@ -59,7 +60,9 @@ func Socket(path string) Dialer {
 	}
 }
 
-// Command runs a converter itself, for development and tests.
+// Command runs a converter itself, for development and tests. A "podman run" must have the options
+// --log-driver=none -a stdin -a stdout: otherwise podman copies every reply to the journal, which
+// is hundreds of megabytes for a library, and what a design prints as well.
 func Command(argv ...string) Dialer {
 	return func(context.Context) (io.ReadWriteCloser, error) {
 		cmd := exec.Command(argv[0], argv[1:]...)
@@ -100,6 +103,9 @@ const MaxBatch = 20
 // exchangeLimit is the 120 seconds that the converter gives a job, and time to move the files.
 // The converter's own limit does not count here: a design may have taken it over.
 const exchangeLimit = 3 * time.Minute
+
+// endLimit is how long a converter may take to hear that a batch has ended.
+const endLimit = 10 * time.Second
 
 // Client converts designs.
 type Client struct {
@@ -154,7 +160,10 @@ func (c *Client) Batch(ctx context.Context, reqs iter.Seq[Request], got func(Rep
 		}
 		got(reply)
 	}
-	// Every reply is in, so it doesn't matter if the converter has already gone.
+	// Every reply is in, so it doesn't matter if the converter has already gone, or takes no more.
+	timer, cancel := context.WithTimeout(ctx, min(limit, endLimit))
+	defer cancel()
+	defer context.AfterFunc(timer, hangUp)()
 	if h, err := encodeHeader(requestHeader{Op: "end"}); err == nil {
 		_ = writeFrame(w, h)
 		_ = w.Flush()
@@ -175,17 +184,24 @@ func (req Request) header() (requestHeader, int64) {
 // wholeFile makes up what a file lacks, so that a file cut short while it is sent leaves the
 // stream in step. Its result is thrown away.
 type wholeFile struct {
-	r     io.Reader
-	short bool
+	r       io.Reader
+	problem string // why it is cut short, or ""
 }
 
 func (f *wholeFile) Read(p []byte) (int, error) {
-	if !f.short {
+	if f.problem == "" {
 		n, err := f.r.Read(p)
 		if n > 0 || err == nil {
 			return n, nil
 		}
-		f.short = true
+		f.problem = "changed while it was read"
+		if !errors.Is(err, io.EOF) {
+			var at *fs.PathError
+			if errors.As(err, &at) {
+				err = at.Err // the path may be the server's own
+			}
+			f.problem = "could not be read: " + err.Error()
+		}
 	}
 	clear(p)
 	return len(p), nil
@@ -220,8 +236,8 @@ func exchange(r io.Reader, w *bufio.Writer, h []byte, req Request) (Reply, error
 		return Reply{}, fmt.Errorf("unknown reason %q", printable(reply.Reason))
 	}
 	for i, f := range sources {
-		if f.short {
-			return Reply{ID: req.ID, Reason: "failed", Detail: fmt.Sprintf("%q changed while it was read", req.Files[i].Path)}, nil
+		if f.problem != "" {
+			return Reply{ID: req.ID, Reason: "failed", Detail: fmt.Sprintf("%q %s", req.Files[i].Path, f.problem)}, nil
 		}
 	}
 	return Reply{ID: reply.ID, Reason: reply.Reason, Detail: printable(reply.Detail), Bodies: reply.Bodies, Data: data}, nil

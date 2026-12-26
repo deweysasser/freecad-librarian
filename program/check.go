@@ -31,7 +31,7 @@ type CheckConverter struct {
 	Library  string `required:"" type:"existingdir" help:"Folder of designs; it is only read"`
 	Baseline string `required:"" type:"existingfile" help:"JSON object: SHA-256 of a design to its [x, y, z] in mm"`
 	Socket   string `xor:"converter" required:"" help:"Unix socket that starts a converter for each connection"`
-	Exec     string `xor:"converter" required:"" help:"Command that runs a converter, split at spaces"`
+	Exec     string `xor:"converter" required:"" help:"Command that runs a converter, split at spaces. A podman run needs --log-driver=none -a stdin -a stdout, or every result is copied to the journal"`
 	Jobs     int    `default:"2" help:"Conversions at once"`
 }
 

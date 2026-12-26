@@ -5,12 +5,15 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -156,4 +159,42 @@ func TestCommand(t *testing.T) {
 	assert.Error(t, err)
 	_, err = run(&Client{Dial: Command("/nonexistent")}, preview("a"))
 	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A converter that has answered everything may still refuse to take the last message.
+func TestEndIsNotWaitedForLong(t *testing.T) {
+	answerOnly := func(r *bufio.Reader, w io.Writer) {
+		h, _, _ := readFrame[requestHeader](r, maxBody)
+		_ = writeFrame(w, encode(replyHeader{ID: h.ID}))
+		<-t.Context().Done()
+	}
+	for name, limit := range map[string]time.Duration{"limit": 200 * time.Millisecond, "context": time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			c := fake(t, answerOnly)
+			c.limit = limit
+			ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+			defer cancel()
+			replies := 0
+			done := make(chan error, 1)
+			go func() { done <- c.Batch(ctx, slices.Values([]Request{preview("a")}), func(Reply) { replies++ }) }()
+			select {
+			case err := <-done:
+				require.NoError(t, err, "every reply was in")
+				assert.Equal(t, 1, replies)
+			case <-time.After(5 * time.Second):
+				t.Fatal("still waiting")
+			}
+		})
+	}
+}
+
+func TestUnreadableFileSaysWhy(t *testing.T) {
+	req := preview("a")
+	req.Files[0].Data = io.MultiReader(strings.NewReader("z"),
+		iotest.ErrReader(&fs.PathError{Op: "read", Path: "/srv/library/ann/Hook.FCStd", Err: syscall.EIO}))
+	replies, err := run(fake(t, echo), req, preview("b"))
+	require.NoError(t, err)
+	require.Len(t, replies, 2)
+	assert.Equal(t, Reply{ID: "a", Reason: "failed", Detail: `"Hook.FCStd" could not be read: input/output error`}, replies[0])
+	assert.Equal(t, Reply{ID: "b", Data: []byte("zip")}, replies[1])
 }

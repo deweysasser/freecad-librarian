@@ -62,7 +62,7 @@ func writeFrame(w io.Writer, h []byte, files ...File) error {
 	}
 	for _, f := range files {
 		if _, err := io.CopyN(w, f.Data, f.Size); err != nil {
-			return fmt.Errorf("sending %q: %w", f.Path, err)
+			return fmt.Errorf("sending a file: %w", err) // its path does not belong in a log
 		}
 	}
 	return nil
