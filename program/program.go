@@ -19,6 +19,7 @@ type Options struct {
 	Version versionFlag `help:"Show program version"`
 
 	CheckConverter CheckConverter `cmd:"" help:"Convert a whole library and compare it with a baseline"`
+	Account        Account        `cmd:"" help:"Manage who may use the library"`
 
 	Debug        bool   `group:"Info" help:"Show debugging information"`
 	OutputFormat string `group:"Info" enum:"auto,jsonl,terminal" default:"auto" help:"How to show program output (auto|terminal|jsonl)"`

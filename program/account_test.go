@@ -1,0 +1,140 @@
+package program
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/alecthomas/kong"
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/zenizh/go-capturer"
+
+	"github.com/deweysasser/freecad-librarian/internal/auth"
+	"github.com/deweysasser/freecad-librarian/internal/store"
+)
+
+func run(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var o Options
+	k, err := o.Parse(append([]string{"--quiet"}, args...))
+	if err != nil {
+		return "", err
+	}
+	k.BindTo(t.Context(), (*context.Context)(nil))
+	out := capturer.CaptureStdout(func() { err = k.Run(&o) })
+	return out, err
+}
+
+func TestAccountCommands(t *testing.T) {
+	data, lib := t.TempDir(), t.TempDir()
+	_, err := run(t, "account", "list", "--data", data)
+	require.Error(t, err, "a wrong --data")
+	left, err := os.ReadDir(data)
+	require.NoError(t, err)
+	assert.Empty(t, left, "no new database there")
+
+	// It stays open, as in a server.
+	st, err := store.Open(filepath.Join(data, databaseName))
+	require.NoError(t, err)
+	defer st.Close()
+	a, err := st.CreateAccount(t.Context(), store.Account{Issuer: "https://id.example", Subject: "sub-1", Name: "Ann B", Dir: "ann", LastSignIn: time.Now()})
+	require.NoError(t, err)
+
+	out, err := run(t, "account", "list", "--data", data)
+	require.NoError(t, err)
+	assert.Regexp(t, `ann +Ann B +.*https://id\.example +sub-1`, out)
+	assert.NotContains(t, out, "disabled")
+
+	key := [32]byte{1}
+	require.NoError(t, st.AddSession(t.Context(), a.ID, key, time.Now().Add(time.Hour)))
+	_, err = run(t, "account", "disable", "ann", "--data", data)
+	require.NoError(t, err)
+	_, err = st.SessionAccount(t.Context(), key)
+	assert.Equal(t, store.ErrNotFound, err)
+	out, err = run(t, "account", "list", "--data", data)
+	require.NoError(t, err)
+	assert.Contains(t, out, "disabled")
+	_, err = run(t, "account", "enable", "ann", "--data", data)
+	require.NoError(t, err)
+	a, err = st.Account(t.Context(), a.ID)
+	require.NoError(t, err)
+	assert.False(t, a.Disabled)
+	_, err = run(t, "account", "disable", "Ann B", "--data", data)
+	assert.Error(t, err, "names are not unique, folders are")
+
+	accept := func() error {
+		_, err := run(t, "account", "accept-empty", "ann", "--data", data, "--library", lib)
+		return err
+	}
+	has := func() int {
+		entries, err := st.Entries(t.Context(), a.ID)
+		require.NoError(t, err)
+		return len(entries)
+	}
+	_, err = st.Replace(t.Context(), a.ID, []store.Entry{{Path: "Jar.FCStd", SHA256: "x", Kind: store.KindDesign}})
+	require.NoError(t, err)
+	assert.Error(t, accept(), "the folder is missing")
+	assert.Equal(t, 1, has())
+	design := filepath.Join(lib, "ann", "Hook.FCStd")
+	require.NoError(t, os.Mkdir(filepath.Dir(design), 0o700))
+	require.NoError(t, os.WriteFile(design, nil, 0o600))
+	assert.Error(t, accept(), "there is a design")
+	assert.Equal(t, 1, has())
+	require.NoError(t, os.Remove(design))
+	assert.NoError(t, accept())
+	assert.Zero(t, has())
+
+	assert.Contains(t, AcceptEmpty{}.Help(), "public")
+}
+
+func TestAuthSettings(t *testing.T) {
+	links := filepath.Join(t.TempDir(), "accounts.yaml")
+	require.NoError(t, os.WriteFile(links, []byte("- {issuer: https://id.example, subject: s, dir: ann, readonly: true}\n"), 0o600))
+	t.Setenv("OIDC_CLIENT_SECRET", "s3cret")
+	s := AuthSettings{OIDCIssuer: "https://id.example", OIDCClientID: "c", OIDCGroup: "makers", OIDCGroupsClaim: "roles", PublicURL: "https://x.example", Accounts: links}
+	got, err := s.Config("127.0.0.1:1", "/library")
+	require.NoError(t, err)
+	assert.Equal(t, auth.Config{Issuer: "https://id.example", ClientID: "c", ClientSecret: "s3cret", Group: "makers", GroupsClaim: "roles",
+		PublicURL: "https://x.example", Links: []auth.Link{{Issuer: "https://id.example", Subject: "s", Dir: "ann", ReadOnly: true}},
+		Listen: "127.0.0.1:1", Library: "/library"}, got)
+
+	require.NoError(t, os.WriteFile(links, []byte("- {issuer: i, subject: s, folder: ann}\n"), 0o600))
+	_, err = s.Config("", "")
+	assert.ErrorContains(t, err, "--accounts")
+	s.Accounts = links + "x"
+	_, err = s.Config("", "")
+	assert.Error(t, err)
+}
+
+// What the flags give reaches the checks: --dev-user with a secret in the environment, too.
+func TestDevUserFlag(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "x.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	start := func(listen string, args ...string) error {
+		var o struct {
+			AuthSettings
+		}
+		k, err := kong.New(&o)
+		require.NoError(t, err)
+		_, err = k.Parse(args)
+		require.NoError(t, err)
+		c, err := o.Config(listen, t.TempDir())
+		require.NoError(t, err)
+		_, err = auth.New(t.Context(), c, st, zerolog.Nop())
+		return err
+	}
+	t.Setenv("OIDC_CLIENT_SECRET", "")
+	assert.NoError(t, start("127.0.0.1:0", "--dev-user", "ann"))
+	assert.Error(t, start(":0", "--dev-user", "ann"))
+	assert.Error(t, start("127.0.0.1:0", "--dev-user", "ann", "--oidc-group", "x"))
+	assert.Error(t, start("127.0.0.1:0", "--dev-user", "ann", "--oidc-groups-claim", "x"))
+	assert.Error(t, start("127.0.0.1:0"), "no way to sign in")
+	t.Setenv("OIDC_CLIENT_SECRET", "x")
+	assert.Error(t, start("127.0.0.1:0", "--dev-user", "ann"))
+	assert.NoError(t, start("127.0.0.1:0", "--oidc-issuer", "https://id.example", "--oidc-client-id", "c", "--public-url", "https://x.example"))
+}

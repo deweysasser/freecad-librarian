@@ -206,3 +206,21 @@ func (l *Library) AcceptEmpty(account string) {
 		f.wake()
 	}
 }
+
+// Empty tells whether an account's folder is there and has nothing that belongs in the index, not
+// even a file or folder that can't be listed. It needs no Run.
+func (l *Library) Empty(ctx context.Context, a store.Account) (bool, error) {
+	folder, err := l.Folder(a)
+	if err != nil {
+		return false, err
+	}
+	defer folder.Close()
+	s, err := newFollower(l, a).look(ctx, folder)
+	if errors.Is(err, errTooMany) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(s.files) == 0 && len(s.unread) == 0 && s.large == 0, nil
+}
