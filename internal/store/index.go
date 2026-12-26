@@ -44,6 +44,7 @@ type Entry struct {
 // place is where a file belongs.
 type place struct {
 	design       *group // nil if nowhere
+	rank         int    // of a version; 0 is the highest
 	from         string // path of the version an export or note belongs to
 	namesPrivate bool   // the name fits another design as well
 }
@@ -177,13 +178,15 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 			}
 		}
 		g.versions = append(g.versions, e)
-		places[e.Path] = place{design: g}
 		versions = append(versions, names.Item{ID: e.Path, Folder: k.folder, Stem: stem(e.Path)})
 	}
 	for _, g := range groups {
 		slices.SortStableFunc(g.versions, func(a, b Entry) int {
 			return newestFirst(stem(a.Path), stem(b.Path), a.ModTime, b.ModTime)
 		})
+		for i, v := range g.versions {
+			places[v.Path] = place{design: g, rank: i}
+		}
 	}
 
 	matcher := names.NewMatcher(versions)
@@ -339,19 +342,16 @@ func putFiles(ctx context.Context, tx *sql.Tx, account string, entries []Entry, 
 			if (e.Kind == KindDesign) != versions {
 				continue
 			}
-			p, design, rank := places[e.Path], "", 0
+			p, design := places[e.Path], ""
 			if p.design != nil {
 				design = p.design.id
-			}
-			if versions {
-				rank = slices.IndexFunc(p.design.versions, func(v Entry) bool { return v.Path == e.Path })
 			}
 			search := names.Key(path.Base(e.Path))
 			if e.Kind == KindNote {
 				search += "\n" + names.Key(strings.ToValidUTF8(e.Text[:min(len(e.Text), maxText)], "\uFFFD"))
 			}
 			if _, err := put.ExecContext(ctx, ids[e.Path], account, e.Path, path.Dir(e.Path), e.Kind, e.Size, nanos(e.ModTime), e.SHA256,
-				search, design, ids[p.from], rank, p.namesPrivate, e.Kind == KindNote && e.TextUnknown); err != nil {
+				search, design, ids[p.from], p.rank, p.namesPrivate, e.Kind == KindNote && e.TextUnknown); err != nil {
 				return err
 			}
 		}

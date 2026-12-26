@@ -143,10 +143,9 @@ type File struct {
 	Shareable *bool `json:",omitempty"` // others would see it if the owner added Public now
 }
 
-// fileColumns are for a file f of design d.
-var fileColumns = fileColumnsWith(`f.id = `+newestVersion, madeFrom)
-
-func fileColumnsWith(current, from string) string {
+// fileColumns are for a file f of design d, with the SQL for whether it is the newest version
+// and which one it was made from. What a viewer is told of those must depend on what they see.
+func fileColumns(current, from string) string {
 	return `f.id, f.account, f.design, f.path, f.kind, f.size, f.modified, f.sha256, ` + current + `, ` + from
 }
 
@@ -171,7 +170,7 @@ func scanFile(rows *sql.Rows) (f File, err error) {
 
 var cardColumns = `d.id, d.account = :viewer, d.folder, d.key, ` + lastSaved + `, ` + versionCount + `,
 	(SELECT name FROM accounts a WHERE a.id = d.account),
-	(SELECT ifnull(group_concat(tag, ' '), '') FROM tags t WHERE t.design = d.id), ` + fileColumns
+	(SELECT ifnull(group_concat(tag, ' '), '') FROM tags t WHERE t.design = d.id), ` + fileColumns(`1`, `''`)
 
 // cardTables has one row for each design that the viewer sees.
 var cardTables = ` FROM designs d JOIN files f ON f.id = ` + newestVersion + ` `
@@ -337,10 +336,12 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		}
 		d.Card = cards[0].Card
 
-		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns+`,
+		// Current and From are left to the loop below. Here each would search all versions again
+		// for every file.
+		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `ifnull(f.made_from, '')`)+`,
 			CASE WHEN d.account = :viewer THEN `+isPublic+` AND `+publishable("f")+` AND `+granted("f")+` END,
 			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+granted("f")+` OR NOT `+isPublic+`) END
-			FROM designs d JOIN files f ON `+visibleFile("f")+f.where+` ORDER BY f.path`, f.args...)
+			FROM designs d JOIN files f ON `+visibleFile("f")+f.where+` ORDER BY f.rank, f.path`, f.args...)
 		files, err := collect(rows, err, func(rows *sql.Rows) (f File, err error) {
 			dest, done := f.into()
 			err = rows.Scan(append(dest, &f.Shared, &f.Shareable)...)
@@ -350,11 +351,22 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		if err != nil {
 			return err
 		}
+		seen := map[string]bool{} // IDs of versions
 		for _, f := range files {
+			if f.Kind == KindDesign {
+				f.Current = len(seen) == 0
+				seen[f.ID] = true
+				d.Versions = append(d.Versions, f)
+			}
+		}
+		for _, f := range files {
+			if !seen[f.From] {
+				f.From = "" // it is gone, or not for this viewer to know of
+			}
 			list := &d.Exports
 			switch {
 			case f.Kind == KindDesign:
-				list = &d.Versions
+				continue
 			case f.Kind == KindNote:
 				list = &d.Notes
 			case f.Kind == KindConflict:
@@ -364,11 +376,9 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 			}
 			*list = append(*list, f)
 		}
-		slices.SortStableFunc(d.Versions, func(a, b File) int {
-			return newestFirst(stem(a.Path), stem(b.Path), a.ModTime, b.ModTime)
-		})
 		d.Current = d.Versions[0]
-		// For the owner only. Vanished designs are hidden from everything else, and lost Public as they went.
+		// For the owner only. Vanished designs are hidden from everything else, and lost Public as
+		// they went.
 		f.args = append(f.args, sql.Named("since", nanos(s.Now().Add(-keep))))
 		rows, err = tx.QueryContext(ctx, `
 			SELECT DISTINCT t.tag
@@ -390,7 +400,7 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 
 // File is one file, or ErrNotFound if v may not see it.
 func (s *Store) File(ctx context.Context, v Viewer, id string) (File, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns+` FROM files f JOIN designs d ON `+visibleFile("f")+` WHERE f.id = :id`,
+	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns(`f.id = `+newestVersion, madeFrom)+` FROM files f JOIN designs d ON `+visibleFile("f")+` WHERE f.id = :id`,
 		sql.Named("viewer", v.Account), sql.Named("id", id))
 	files, err := collect(rows, err, scanFile)
 	if err != nil {
@@ -445,7 +455,7 @@ func (s *Store) Folders(ctx context.Context, v Viewer, scope string) ([]FolderCo
 // converter: current versions first, and the last saved first. It asks nobody's permission,
 // so nothing from it may go into an answer to a request.
 func (s *Store) Versions(ctx context.Context) ([]File, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumnsWith(`f.rank = 0`, `''`)+`
+	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns(`f.rank = 0`, `''`)+`
 		FROM files f JOIN accounts a ON a.id = f.account AND a.disabled = 0
 		WHERE f.kind = '`+KindDesign+`' ORDER BY min(f.rank, 1), f.modified DESC, f.id`)
 	return collect(rows, err, scanFile)

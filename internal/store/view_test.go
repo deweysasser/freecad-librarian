@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -21,12 +22,12 @@ var (
 // lib is a store with two accounts and a clock that a test can move.
 type lib struct {
 	*Store
-	t        *testing.T
+	t        testing.TB
 	now      time.Time
 	ann, bob string
 }
 
-func newLib(t *testing.T) *lib {
+func newLib(t testing.TB) *lib {
 	s, err := Open(path.Join(t.TempDir(), "odd #1 & 50%?.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, s.Close()) })
@@ -451,4 +452,74 @@ func TestOnlyTheOwnerTags(t *testing.T) {
 	}
 	l.replace(l.ann)
 	assert.Equal(t, ErrNotFound, l.AddTag(ctx, l.ann, id, "public"), "a vanished design can't be shared")
+}
+
+// bigDesigns publishes designs of Ann's with so many versions, each with an export, and
+// returns their IDs by name.
+func (l *lib) bigDesigns(sizes map[string]int) map[string]string {
+	l.t.Helper()
+	var es []Entry
+	for name, n := range sizes {
+		for i := range n {
+			es = append(es, entry(fmt.Sprintf("%s v%d.FCStd", name, i+1)), entry(fmt.Sprintf("%s v%d-Lid.stl", name, i+1)))
+		}
+	}
+	l.replace(l.ann, es...)
+	ids := map[string]string{}
+	for name := range sizes {
+		ids[name] = l.find(l.ann, "", name)
+		l.tag(l.ann, ids[name], "public")
+	}
+	return ids
+}
+
+// The time to show a design must grow with its files, not with their square. It is compared
+// with that of a smaller design, so that -race or a busy machine doesn't matter.
+func TestBigDesign(t *testing.T) {
+	l := newLib(t)
+	const small, big = 125, 1000
+	ids := l.bigDesigns(map[string]int{"Jar": small, "Pot": big})
+	for who, account := range map[string]string{"owner": l.ann, "other": l.bob} {
+		d := l.design(account, ids["Pot"])
+		assert.Len(t, d.Versions, big)
+		assert.Len(t, d.Exports, big)
+		assert.Equal(t, d.Versions[0], d.Current)
+		assert.Equal(t, "v1000", d.Current.Version)
+
+		best := func(id string) time.Duration {
+			out := time.Hour
+			for range 3 {
+				start := time.Now()
+				l.design(account, id)
+				out = min(out, time.Since(start))
+			}
+			return out
+		}
+		a, b := best(ids["Jar"]), best(ids["Pot"])
+		assert.Less(t, b, 3*big/small*a, "%s: %v for %d versions, and %v for %d", who, a, small, b, big)
+	}
+}
+
+func BenchmarkBigDesign(b *testing.B) {
+	l := newLib(b)
+	id := l.bigDesigns(map[string]int{"Jar": 3000})["Jar"]
+	for who, account := range map[string]string{"owner": l.ann, "other": l.bob} {
+		b.Run("Design/"+who, func(b *testing.B) {
+			for b.Loop() {
+				l.design(account, id)
+			}
+		})
+		b.Run("Search/"+who, func(b *testing.B) {
+			for b.Loop() {
+				l.found(account, Query{Words: []string{"v2999-lid"}})
+			}
+		})
+		file := l.design(account, id).Current.ID
+		b.Run("File/"+who, func(b *testing.B) {
+			for b.Loop() {
+				_, err := l.File(ctx, Viewer{account}, file)
+				require.NoError(b, err)
+			}
+		})
+	}
 }
