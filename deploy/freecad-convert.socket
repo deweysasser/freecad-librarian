@@ -1,0 +1,15 @@
+# The server connects here. Each connection gets a container of its own, from freecad-convert@.service,
+# so one user's files never meet another's.
+[Unit]
+Description=FreeCAD converter
+
+[Socket]
+ListenStream=%t/freecad-convert.sock
+Accept=yes
+# The server uses two at a time. The others are for containers that are still being removed: they count
+# too, and systemd closes a connection over the limit at once, which would fail the whole batch.
+MaxConnections=4
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

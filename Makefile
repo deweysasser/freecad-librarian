@@ -52,6 +52,20 @@ install:
 image: .Dockerfile.tmp
 	$(DOCKER) build -f $< --build-arg GO_VERSION=$(GO_VERSION) --build-arg PROGRAM=$(BASENAME) --build-arg VERSION=$(VERSION) --build-arg BASENAME=$(BASENAME) -t $(IMAGE) .
 
+# FreeCAD, for deploy/freecad-convert@.service
+CONVERTER_IMAGE=freecad-librarian-converter
+
+.PHONY: image-converter lock-converter test-converter
+image-converter:
+	podman build -t $(CONVERTER_IMAGE) converter
+
+lock-converter:
+	./converter/lock.sh > converter/lock.txt.tmp
+	mv -f converter/lock.txt.tmp converter/lock.txt
+
+test-converter: image-converter
+	./converter/test_converter.sh
+
 .Dockerfile.tmp: Dockerfile
 	sed -e "s|^ENTRYPOINT.*|ENTRYPOINT [\"/${BASENAME}\"]|" < $< > $@.tmp
 	mv -f $@.tmp $@

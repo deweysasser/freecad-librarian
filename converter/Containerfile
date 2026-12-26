@@ -1,0 +1,15 @@
+# FreeCAD, and nothing it can reach. Run it as deploy/freecad-convert@.service does.
+FROM docker.io/mambaorg/micromamba:2 AS env
+COPY lock.txt /tmp/lock.txt
+USER root
+RUN micromamba create -y -q -p /opt/freecad -f /tmp/lock.txt --always-copy --no-pyc \
+ && rm -rf /opt/freecad/include /opt/freecad/share/doc /opt/freecad/share/man /opt/freecad/conda-meta \
+ && find /opt/freecad -name '*.a' -delete
+
+FROM docker.io/library/debian:trixie-slim
+COPY --from=env /opt/freecad /opt/freecad
+COPY worker.py job.py /opt/converter/
+ENV PATH=/opt/freecad/bin:/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+USER 65534
+WORKDIR /tmp
+ENTRYPOINT ["python", "-I", "/opt/converter/worker.py"]
