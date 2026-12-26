@@ -1,8 +1,8 @@
 package names
 
 import (
-	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -12,32 +12,107 @@ import (
 // Sharing is a separate question from placement, and uses none of its rules. It is loose on
 // purpose: it may hide an export that could have been shared, and must not do the reverse.
 
-// ownerOnly reports whether an export, placed on the design whose Key is chosen, could as
-// well belong to another design: one whose words the export begins with, at least as many as
-// chosen has. A design's words are read from its name and from each version's stem, since
-// Split can leave part of a version in a name.
-func ownerOnly(export, chosen string, versions []candidate) bool {
-	e := fold(export)
-	least := math.MaxInt
-	for _, v := range versions {
-		if v.name == chosen {
-			least = min(least, len(v.nameWords), len(v.stemWords))
+// designs holds the words of every design's name and version stems as a trie, so that an
+// export is compared with all of them at once, and only as far as some reading still fits.
+type designs struct {
+	root  node
+	least map[string]int // the fewest words a design certainly has, by the Key of its name
+}
+
+type node struct {
+	next     map[string][]*node // children by each reading of their word
+	optional []*node            // children whose word may be left out
+	child    map[word]*node
+	names    []string // Keys of up to two designs whose words end here: enough to find another
+}
+
+// add records that the design called name has these words.
+func (d *designs) add(name string, words []word) {
+	certain := 0
+	at := &d.root
+	for _, w := range words {
+		if !w.optional {
+			certain++
 		}
-	}
-	for _, v := range versions {
-		if v.name == chosen {
-			continue
-		}
-		for _, d := range [][]string{v.nameWords, v.stemWords} {
-			if len(d) > 0 && len(d) >= least && begins(e, d) {
-				return true
+		to := at.child[w]
+		if to == nil {
+			to = &node{}
+			if at.child == nil {
+				at.child, at.next = map[word]*node{}, map[string][]*node{}
+			}
+			at.child[w] = to
+			at.next[w.text] = append(at.next[w.text], to)
+			if w.alt != "" && w.alt != w.text {
+				at.next[w.alt] = append(at.next[w.alt], to)
+			}
+			if w.optional {
+				at.optional = append(at.optional, to)
 			}
 		}
+		at = to
 	}
-	return false
+	if len(at.names) < 2 && !slices.Contains(at.names, name) {
+		at.names = append(at.names, name)
+	}
+	if least, ok := d.least[name]; !ok || certain < least {
+		d.least[name] = certain
+	}
+}
+
+// ownerOnly reports whether an export, placed on the design whose Key is chosen, could as
+// well belong to another design: one with a reading that some reading of the export begins
+// with, of at least as many words as chosen certainly has.
+func (d *designs) ownerOnly(export, chosen string) bool {
+	need := max(1, d.least[chosen])
+	found := false
+	// reached maps each node a reading has led to onto the most words it took to get there,
+	// counted only up to need.
+	reached, next := map[*node]int{}, map[*node]int{}
+	var reach func(n *node, count int)
+	reach = func(n *node, count int) {
+		if found {
+			return
+		}
+		count = min(count, need) // more makes no difference, and would be walked again
+		if had, ok := next[n]; ok && had >= count {
+			return
+		}
+		next[n] = count
+		if count >= need && slices.ContainsFunc(n.names, func(name string) bool { return name != chosen }) {
+			found = true
+			return
+		}
+		for _, o := range n.optional {
+			reach(o, count)
+		}
+	}
+	reach(&d.root, 0)
+	for _, w := range fold(export, true) {
+		reached, next = next, reached
+		clear(next)
+		for n, count := range reached {
+			if w.optional {
+				reach(n, count)
+			}
+			for _, to := range n.next[w.text] {
+				reach(to, count+1)
+			}
+			if w.alt != "" && w.alt != w.text {
+				for _, to := range n.next[w.alt] {
+					reach(to, count+1)
+				}
+			}
+		}
+		if found || len(next) == 0 {
+			break
+		}
+	}
+	return found
 }
 
 // word is one run of letters or of digits in a name.
+// Every reading of a name is compared: each word may be read as text or alt, and an optional
+// one may be there or not.
 type word struct {
 	text     string
 	alt      string // a second reading: "bigv" before a number may be "big" and a version
@@ -46,9 +121,11 @@ type word struct {
 
 var run = regexp.MustCompile(`\p{L}+|\p{Nd}+`)
 
-// fold reduces a name to its words, without case, accents, separators or versions. A version
-// is a "v" and the number after it; what may or may not be more of it is marked optional.
-func fold(name string) []word {
+// fold reduces a name to its words, without case, accents or separators. A "v" with its
+// number straight after it is a version, and is left out. Whatever could be read either way
+// is optional. An export (loose) may have any number after its version as part of it; in a
+// design's name only one joined by "_" or "." is, so that "Nut-v4-2U" does not claim "Nut".
+func fold(name string, loose bool) []word {
 	s := strings.Map(func(r rune) rune {
 		if unicode.IsMark(r) {
 			return -1
@@ -69,6 +146,9 @@ func fold(name string) []word {
 		switch {
 		case t == "v" && number(i+1):
 			i++
+			if gap(i) != "" { // "Type V (1)" may be words, not a version
+				out = append(out, word{text: t, optional: true}, word{text: text(i), optional: true})
+			}
 		case strings.HasSuffix(t, "v") && number(i+1) && gap(i+1) == "":
 			i++
 			out = append(out, word{text: t, alt: strings.TrimSuffix(t, "v")}, word{text: text(i), optional: true})
@@ -77,45 +157,15 @@ func fold(name string) []word {
 			continue
 		}
 		// The rest of 0_4_1, which may also be a number that is part of the name.
-		for number(i+1) && (gap(i+1) == "_" || gap(i+1) == ".") {
+		for number(i+1) && (loose || gap(i+1) == "_" || gap(i+1) == ".") {
 			i++
 			out = append(out, word{text: text(i), optional: true})
 		}
-		if i+1 < len(at) && gap(i+1) == "" && len(text(i+1)) == 1 { // the b of v4b
+		// The b of v4b, which is not the "v" of another version.
+		if i+1 < len(at) && gap(i+1) == "" && len(text(i+1)) == 1 && (text(i+1) != "v" || !number(i+2)) {
 			i++
 			out = append(out, word{text: text(i), optional: true})
 		}
 	}
 	return out
-}
-
-// definite is the words a name certainly has, read as carrying a version where it may.
-func definite(words []word) []string {
-	var out []string
-	for _, w := range words {
-		switch {
-		case w.optional:
-		case w.alt != "":
-			out = append(out, w.alt)
-		default:
-			out = append(out, w.text)
-		}
-	}
-	return out
-}
-
-// begins reports whether some reading of e starts with the words d.
-func begins(e []word, d []string) bool {
-	reached := make([]bool, len(d)+1) // reached[n]: the first n words of d have been read
-	reached[0] = true
-	for _, w := range e {
-		for n := len(d); n >= 0; n-- {
-			reached[n] = reached[n] && w.optional ||
-				n > 0 && reached[n-1] && (w.text == d[n-1] || w.alt != "" && w.alt == d[n-1])
-		}
-		if reached[len(d)] {
-			return true
-		}
-	}
-	return len(d) == 0
 }

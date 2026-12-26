@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/unicode/norm"
 )
 
 func items(stems ...string) []Item {
@@ -185,6 +186,16 @@ func TestMatchExportShared(t *testing.T) {
 		{versions: []string{"Nut-v3", "Nut-v4-2U"}, stem: "Nut-v3-Body", id: "Nut-v3"},
 		// "v2.1" is another version than "v2", not "v2" and more.
 		{versions: []string{"Spikes-v2", "Spikes-small v1"}, stem: "Spikes-v2.1-small", loose: "spikes-small"},
+		// What could be a version could be words, on either side.
+		{versions: []string{"Jar", "Jar Rev2"}, stem: "Jar-Rev-2", id: "Jar", only: true},
+		{versions: []string{"Jar", "Jar Rev 2"}, stem: "Jar-Rev2", id: "Jar", only: true},
+		{versions: []string{"Jar", "Jar v4_10 Lid"}, stem: "Jar-10-Lid", id: "Jar", only: true},
+		{versions: []string{"Jar", "Jar Lid"}, stem: "Jar-v4-10-Lid", id: "Jar", only: true},
+		{versions: []string{"Jar", "Jar 10 Lid"}, stem: "Jar-v4 10-Lid", id: "Jar", only: true},
+		{versions: []string{"Stand", "Stand Type V"}, stem: "Stand-Type-V (1)", id: "Stand", only: true},
+		{versions: []string{"Clamp", "Clamp_V"}, stem: "Clamp-V (2)", id: "Clamp", only: true},
+		// The "v" of a second version is not the letter suffix of the first.
+		{versions: []string{"Box", "v5.2-Box-Rev 2-Lid"}, stem: "Box-Rev2v1b-Lid", id: "Box", only: true},
 		// A version is not part of a name: "Box 2" does not claim version 2 of "Box".
 		{versions: []string{"Box v2", "Box 2"}, stem: "Box v2", id: "Box v2"},
 		{versions: []string{"Jar", "Jar-Big"}, stem: "Jar-Big", id: "Jar-Big"},
@@ -210,17 +221,19 @@ func TestMatchExportManyNumbers(t *testing.T) {
 }
 
 // The promise: an export placed on a design it did not come from is the owner's only. The
-// test knows which design it built each export from.
+// test knows which design it built each export from. The one exception, which names cannot
+// settle: a part's suffix that completes the name of a longer design puts the export there.
 func TestMatchExportNeverSharesAnother(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	pick := func(s ...string) string { return s[r.IntN(len(s))] }
 	words := func() []string {
-		out := []string{pick("Jar", "Box", "Rev", "Caf\u00e9")}
+		out := []string{pick("Jar", "Box", "Rev", "Caf\u00e9", "Cr\u00e8me")}
 		for range r.IntN(3) {
-			out = append(out, pick("Big", "Lid", "Caf\u00e9", "Jar", "Rev", "M"))
+			out = append(out, pick("Big", "Lid", "left", "Caf\u00e9", "Cr\u00e8me", "Jar", "Rev", "Rev2", "M", "V"))
 		}
 		return out
 	}
+	plain := strings.NewReplacer("\u00e9", "e", "\u00e8", "e")
 	// spell writes a name's words with any separators, accents and perhaps a version.
 	spell := func(words []string) string {
 		at := -1
@@ -240,32 +253,37 @@ func TestMatchExportNeverSharesAnother(t *testing.T) {
 				if out != "" {
 					out += pick(" ", "_", "-", " - ", ".")
 				}
-				out += pick(words[i], strings.ReplaceAll(words[i], "\u00e9", "e"), strings.ReplaceAll(words[i], "\u00e9", "e\u0301"))
+				word := words[i]
+				if word == "Rev2" {
+					word = pick("Rev2", "Rev 2", "Rev-2")
+				}
+				out += pick(word, plain.Replace(word), norm.NFD.String(word))
 			}
 		}
 		return out
 	}
 
-	matched, elsewhere, only := 0, 0, 0
-	for range 100000 {
+	matched, elsewhere, only, parts := 0, 0, 0, 0
+	for range 200000 {
 		var designs [][]string
 		for range 2 + r.IntN(3) {
 			d := words()
 			if len(designs) > 0 && r.IntN(2) == 0 { // a neighbour of an earlier one
-				d = append(slices.Clone(designs[r.IntN(len(designs))]), pick("Big", "Lid"))
+				d = append(slices.Clone(designs[r.IntN(len(designs))]), pick("Big", "Lid", "left", "V", "Rev2"))
 			}
 			designs = append(designs, d)
 		}
 		var versions []Item
 		for _, d := range designs {
-			versions = append(versions, items(spell(d))...)
+			versions = append(versions, Item{ID: strconv.Itoa(len(versions)), Stem: spell(d)})
 		}
 		from := r.IntN(len(designs))
 		e := spell(designs[from])
 		if r.IntN(2) == 0 { // often spelled just as the version was
 			e = versions[from].Stem
 		}
-		e += pick("", "", " (1)", "(2)")
+		part := pick("", "", "", "-Lid", "-left")
+		e += part + pick("", "", " (1)", "(2)")
 		m, ok := MatchExport(Item{Stem: e}, versions, false)
 		if !ok {
 			continue
@@ -281,10 +299,19 @@ func TestMatchExportNeverSharesAnother(t *testing.T) {
 		}
 		if source, _ := Split(versions[from].Stem); Key(source) != on {
 			elsewhere++
+			longer := slices.ContainsFunc(versions, func(v Item) bool {
+				n, _ := Split(v.Stem)
+				i, _ := strconv.Atoi(v.ID)
+				return Key(n) == on && len(designs[i]) > len(designs[from])
+			})
+			if part != "" && longer && !m.OwnerOnly {
+				parts++
+				continue
+			}
 			require.True(t, m.OwnerOnly, "%q from %q among %q is shared with %q", e, versions[from].Stem, versions, on)
 		}
 	}
-	t.Logf("matched %d, placed elsewhere %d, owner only %d", matched, elsewhere, only)
+	t.Logf("matched %d, placed elsewhere %d, owner only %d, parts shown on a longer design %d", matched, elsewhere, only, parts)
 	assert.Greater(t, elsewhere, 1000)
 	assert.Less(t, only, matched)
 }

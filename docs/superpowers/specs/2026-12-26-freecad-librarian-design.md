@@ -100,7 +100,11 @@ Names alone cannot always tell whose an export is, so where it is listed is a be
 guess, and who may see it is decided separately and cautiously: if the export's
 name also begins with the words of another design, at least as many words as the
 chosen design has, only the owner sees it, even if the chosen design is `public`.
-Case, accents, separators and version numbers are ignored in that comparison.
+Case, accents, separators and version numbers are ignored in that comparison,
+and whatever could be read either way counts both ways. An export whose name
+begins with the name of a longer public design is shown there, even if it was
+made from a design with a shorter name, such as a part called `Lid` of `Jar`
+beside a design `Jar Lid`.
 
 **Disappearing files.** A version that vanishes leaves the page. If all of a
 design's files vanish, its tags are kept, hidden, for 90 days, and return if the

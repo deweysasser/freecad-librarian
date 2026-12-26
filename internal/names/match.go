@@ -16,29 +16,34 @@ type Match struct {
 	OwnerOnly  bool   // another design is also a plausible home: only the owner may see this
 }
 
-// candidate is a version of a design, with its stem and design name as Keys, and the words of
-// each for ownerOnly.
+// candidate is a version of a design, with its stem and design name as Keys.
 type candidate struct {
-	item                 Item
-	stem, name           string
-	versioned            bool
-	stemWords, nameWords []string
+	item       Item
+	stem, name string
+	versioned  bool
 }
 
 // Matcher matches exports against one library's versions, having read each version's name
 // once. It does not change after NewMatcher, so it may be used from several goroutines.
-type Matcher struct{ all []candidate }
+type Matcher struct {
+	stems  map[string][]candidate // by stem, in the order given
+	names  map[string]bool        // the Keys of the designs' names
+	shared designs
+}
 
 // NewMatcher prepares to match against versions.
 func NewMatcher(versions []Item) *Matcher {
-	all := make([]candidate, len(versions))
-	for i, item := range versions {
+	m := &Matcher{stems: map[string][]candidate{}, names: map[string]bool{}, shared: designs{least: map[string]int{}}}
+	for _, item := range versions {
 		name, v := Split(item.Stem)
 		c := candidate{item: item, stem: Key(item.Stem), name: Key(name), versioned: v.Label != ""}
-		c.stemWords, c.nameWords = definite(fold(c.stem)), definite(fold(c.name))
-		all[i] = c
+		m.stems[c.stem] = append(m.stems[c.stem], c)
+		m.names[c.name] = true
+		// The stem too, since Split can leave part of a version in a name.
+		m.shared.add(c.name, fold(c.name, false))
+		m.shared.add(c.name, fold(c.stem, false))
 	}
-	return &Matcher{all}
+	return m
 }
 
 // MatchExport is NewMatcher(versions).Match(e, note), for a single export.
@@ -48,7 +53,7 @@ func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
 
 // Match finds what an export or note belongs to among the library's versions. The
 // placement is a best guess, since names alone cannot always tell; OwnerOnly, decided apart
-// by ownerOnly, is what keeps a wrong guess from showing a private file, as designs are
+// apart, is what keeps a wrong guess from showing a private file, as designs are
 // shared one by one.
 //
 // The export belongs to the version with the longest stem it starts with, followed by nothing
@@ -63,39 +68,42 @@ func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
 // else is Loose on the longer design. And a version's stem that the export starts with beats
 // a design that is named only once the export's version is removed.
 func (matcher *Matcher) Match(e Item, note bool) (Match, bool) {
-	all := matcher.all
 	stem := strings.TrimSuffix(Key(e.Stem), ".gcode") // "x.gcode.3mf" arrives as "x.gcode"
 	bare, _ := Split(stem)
 
 	loose := "" // the design the export is Loose on if no stem matches
 	owner := "" // the longest design that names the export
-	for _, c := range all {
-		name := c.name
-		if len(name) > len(loose) && (bare == name || startsWith(bare, name)) {
+	// Every name that matters is a beginning of the export, so look each of those up.
+	for i := 1; i <= len(bare); i++ {
+		if name := bare[:i]; matcher.names[name] && (bare == name || startsWith(bare, name)) {
 			loose = name
 		}
-		if len(name) > len(owner) && (extends(stem, name) || extends(bare, name)) {
-			owner = name
+	}
+	for i := 1; i <= max(len(stem), len(bare)); i++ {
+		for _, s := range []string{stem, bare} {
+			if i <= len(s) && i > len(owner) && matcher.names[s[:i]] && extends(s, s[:i]) {
+				owner = s[:i]
+			}
 		}
 	}
-	// longest picks the accepted version with the longest stem.
+	// longest picks the accepted version with the longest stem, which begins the export's.
 	longest := func(accept func(candidate) bool) *candidate {
-		var best *candidate
-		for i := range all {
-			c := &all[i]
-			if !accept(*c) {
-				continue
+		for i := len(stem); i >= 0; i-- {
+			var best *candidate
+			for _, c := range matcher.stems[stem[:i]] {
+				if accept(c) && (best == nil || best.item.Folder != e.Folder && c.item.Folder == e.Folder) {
+					best = &c
+				}
 			}
-			if best == nil || len(c.stem) > len(best.stem) ||
-				len(c.stem) == len(best.stem) && best.item.Folder != e.Folder && c.item.Folder == e.Folder {
-				best = c
+			if best != nil {
+				return best
 			}
 		}
-		return best
+		return nil
 	}
 	on := func(c *candidate) (Match, bool) {
 		item := c.item
-		return Match{DesignStem: &item, OwnerOnly: ownerOnly(stem, c.name, all)}, true
+		return Match{DesignStem: &item, OwnerOnly: matcher.shared.ownerOnly(stem, c.name)}, true
 	}
 
 	found := longest(func(c candidate) bool { return stem == c.stem || !note && startsWith(stem, c.stem) })
@@ -124,7 +132,7 @@ func (matcher *Matcher) Match(e Item, note bool) (Match, bool) {
 			return on(c)
 		}
 	}
-	return Match{Loose: chosen, OwnerOnly: ownerOnly(stem, chosen, all)}, true
+	return Match{Loose: chosen, OwnerOnly: matcher.shared.ownerOnly(stem, chosen)}, true
 }
 
 // startsWith reports whether s is prefix, then "-" and anything, with spaces allowed between.
