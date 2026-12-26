@@ -434,6 +434,7 @@ func TestStalledUploads(t *testing.T) {
 		conn, err := net.Dial("tcp", strings.TrimPrefix(f.url, "http://"))
 		require.NoError(t, err)
 		defer conn.Close()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(20*time.Second)))
 		fmt.Fprintf(conn, "PUT %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Length: 10\r\n\r\nhalf", upload(fmt.Sprintf("x%d.FCStd", i)), f.ann.write)
 		conns = append(conns, conn)
 	}

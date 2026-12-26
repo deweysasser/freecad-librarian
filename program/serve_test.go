@@ -70,7 +70,9 @@ func TestServe(t *testing.T) {
 	assert.Equal(t, 404, status)
 
 	second := newServe(t, append(args, "--listen", freePort(t))...)
-	assert.ErrorContains(t, second.Run(t.Context()), "another server")
+	short, end := context.WithTimeout(t.Context(), 5*time.Second)
+	defer end()
+	assert.ErrorContains(t, second.Run(short), "another server")
 
 	// It must stop in the middle of a conversion, and with a page open.
 	events, err := http.Get(base + "/api/v1/events")
