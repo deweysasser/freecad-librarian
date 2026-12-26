@@ -1,0 +1,20 @@
+#!/usr/bin/python3 -I
+"""until-hangup COMMAND...: run COMMAND with the connection on descriptor 0, until it ends or the peer has closed.
+
+podman does not end when the peer closes: it only passes the end of input on, and a design that has taken
+over the container can ignore that. When this returns, systemd kills what is left of the unit.
+"""
+import os, select, subprocess, sys
+
+GRACE = 2  # seconds for the container to end by itself, which is how a batch normally ends
+
+command = subprocess.Popen(sys.argv[1:])
+done = os.pidfd_open(command.pid)
+events = select.poll()
+events.register(0, 0)  # only POLLHUP, which needs nobody to read what the peer sent
+events.register(done, select.POLLIN)
+if done not in dict(events.poll()):
+    events.unregister(0)
+    if not events.poll(GRACE * 1000):
+        sys.exit('stopped: the peer closed the connection')
+sys.exit(command.wait())

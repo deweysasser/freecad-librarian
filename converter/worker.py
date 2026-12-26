@@ -3,15 +3,20 @@
 internal/convert/wire.go describes the format. Each design gets a FreeCAD process of its own (job.py),
 because one that crashes or hangs must cost only its own result.
 """
-import json, os, posixpath, select, shutil, signal, stat, struct, subprocess, sys, time
+import ctypes, json, os, posixpath, select, shutil, signal, stat, struct, subprocess, sys, time
 
-MAX_HEADER, MAX_BODY = 1 << 20, 500 << 20
+MAX_HEADER, MAX_BODY, MAX_PREVIEW = 1 << 20, 500 << 20, 100 << 20
 SECONDS = float(os.environ.get('JOB_SECONDS', 120))
 JOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'job.py')
 
+# A job runs as the same user. This keeps it out of /proc/1, where it could open the requests and replies,
+# forge them, and hide that the server hung up. PR_SET_DUMPABLE is 4.
+if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0):
+    sys.exit('prctl failed')
+
 requests = os.fdopen(os.dup(0), 'rb', buffering=0)
 replies = os.fdopen(os.dup(1), 'wb')
-os.dup2(2, 1)  # FreeCAD prints to standard output
+os.dup2(2, 1)
 os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
 
 
@@ -25,10 +30,10 @@ def read(n):
     return bytes(out)
 
 
-def reply(header, data=None):
+def reply(header, data=None, limit=0):
     h = json.dumps(header).encode()
     size = os.fstat(data.fileno()).st_size if data else 0
-    if len(h) > MAX_HEADER or size > MAX_BODY:
+    if len(h) > MAX_HEADER or size > limit:
         return reply(dict(id=header['id'], reason='failed', detail='the result is too large'))
     replies.write(struct.pack('>I', len(h)) + h + struct.pack('>Q', size))
     if data:
@@ -100,7 +105,7 @@ def result(path):
 def run(d):
     """Run job.py for the request in d. Returns (reason, detail) if it failed."""
     job = subprocess.Popen(['freecadcmd', JOB], cwd=d, env={**os.environ, 'JOB': d, 'HOME': d + '/home'},
-                           stdin=subprocess.DEVNULL, start_new_session=True)
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     end = time.monotonic() + SECONDS
     try:
         while job.poll() is None:
@@ -111,6 +116,10 @@ def run(d):
                 sys.exit(0)
     finally:
         stop(job)
+    if job.returncode == -signal.SIGKILL:  # nothing else sends it before the job has ended
+        return 'failed', 'FreeCAD needed too much memory'
+    if job.returncode < 0:
+        return 'failed', f'FreeCAD stopped: {signal.strsignal(-job.returncode)}'
     if job.returncode:
         return 'failed', f'FreeCAD stopped with status {job.returncode}'
 
@@ -140,10 +149,12 @@ def main():
                 continue
             try:
                 with result(d + '/reply.json') as f:
+                    if os.fstat(f.fileno()).st_size > MAX_HEADER:
+                        raise ValueError('the header is too large')
                     header = json.load(f)
                 with result(d + '/reply.bin') as data:
-                    reply({**header, 'id': req['id']}, data)
-            except (OSError, ValueError, TypeError):
+                    reply({**header, 'id': req['id']}, data, MAX_BODY if req['op'] == '3mf' else MAX_PREVIEW)
+            except (OSError, ValueError, TypeError, RecursionError, MemoryError):
                 reply(dict(id=req['id'], reason='failed', detail='FreeCAD stopped without a result'))
         finally:
             shutil.rmtree(d, ignore_errors=True)

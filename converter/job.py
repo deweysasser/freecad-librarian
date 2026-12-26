@@ -74,6 +74,7 @@ def preview(doc):
            or shapes(o for o in c if o in doc.RootObjects))
     V, F = tessellate(got, 600)
     if len(F) > MAX_FACES:  # threads and spikes: coarser is plenty for a preview
+        V = F = None  # the finer mesh can take gigabytes
         for s in got:
             if hasattr(s, 'cleanTessellation'):
                 s.cleanTessellation()
@@ -124,7 +125,7 @@ def main():
             if data is None:
                 header['reason'] = 'empty'
     except Exception as ex:
-        header = dict(reason='failed', detail=f'{type(ex).__name__}: {ex}'[:300])
+        header = dict(reason='failed', detail=f'{type(ex).__name__}: {ex}'[:200])
     with open(JOB + '/reply.bin', 'wb') as f:
         f.write(data or b'')
     with open(JOB + '/reply.json', 'w') as f:

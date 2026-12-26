@@ -11,7 +11,7 @@ units=$run/systemd/user
 work=$(mktemp -d)
 
 cleanup() {
-	for v in real hostile stubborn; do
+	for v in real hostile stubborn limited; do
 		systemctl --user stop "$name-$v.socket" "$name-$v@*.service" 2>/dev/null || true
 		rm -f "${units:?}/${name:?}-$v.socket" "${units:?}/${name:?}-$v@.service" "${run:?}/${name:?}-$v.sock"
 	done
@@ -25,7 +25,7 @@ trap cleanup EXIT
 # install VARIANT IMAGE [SED EXPRESSION]: the units of deploy/ under another name.
 install() {
 	sed "s|freecad-convert|$name-$1|g; ${3:-}" "$here/../deploy/freecad-convert.socket" > "$units/$name-$1.socket"
-	sed "s|freecad-convert-|$name-$1-|g; s|$image|$2|; ${3:-}" "$here/../deploy/freecad-convert@.service" > "$units/$name-$1@.service"
+	sed "s|freecad-convert-|$name-$1-|g; s|$image|$2|; s|/usr/local/lib/freecad-librarian|$here/../deploy|; ${3:-}" "$here/../deploy/freecad-convert@.service" > "$units/$name-$1@.service"
 	grep -q "$2\$" "$units/$name-$1@.service"
 	systemctl --user daemon-reload
 	systemctl --user start "$name-$1.socket"
@@ -118,6 +118,43 @@ def pipe():
     os._exit(0)
 
 
+def steal():
+    """Get at what the worker has open: the requests, the replies and its log."""
+    done = []
+    for f in [f'fd/{n}' for n in range(8)] + ['mem', 'environ']:
+        for flag in os.O_RDONLY, os.O_WRONLY:
+            try:
+                os.close(os.open(f'/proc/1/{f}', flag | os.O_NONBLOCK))
+                done.append(f)
+            except OSError:
+                pass
+    return done
+
+
+def shout():
+    """Print something in every way there is."""
+    for f in '/proc/self/fd/1', '/proc/self/fd/2', '/proc/1/fd/1', '/proc/1/fd/2':
+        try:
+            with open(f, 'w') as out:
+                out.write(request['bodies'][0] + '\n')
+        except OSError:
+            pass
+
+
+def big_header():
+    with open(d + '/reply.json', 'w') as f:
+        json.dump(dict(detail='x' * (2 << 20)), f)
+    open(d + '/reply.bin', 'w').close()
+    os._exit(0)
+
+
+def deep_header():
+    with open(d + '/reply.json', 'w') as f:
+        f.write('[' * 1000000)
+    open(d + '/reply.bin', 'w').close()
+    os._exit(0)
+
+
 def crash():
     os.kill(os.getpid(), signal.SIGSEGV)
 
@@ -130,7 +167,8 @@ os._exit(0)
 EOF
 cat > "$work/worker.py" <<'EOF'
 # A worker that a design has taken over: it ignores the end of its input, and signals.
-import signal, time
+import signal, sys, time
+print('fcl-test-shout from a worker', file=sys.stderr, flush=True)
 for s in range(1, 32):
     if s not in (signal.SIGKILL, signal.SIGSTOP):
         signal.signal(s, signal.SIG_IGN)
@@ -149,10 +187,11 @@ EOF
 mkdir -p "$units"
 install real "$image"
 install hostile "localhost/$name-hostile"
-install stubborn "localhost/$name-stubborn" 's|RuntimeMaxSec=.*|RuntimeMaxSec=5|'
+install stubborn "localhost/$name-stubborn"
+install limited "localhost/$name-stubborn" 's|RuntimeMaxSec=.*|RuntimeMaxSec=5|'
 
 # A design with a body in a group that is moved, a hidden body, a link, and a solid made of two others.
-podman run --rm -i --network=none --entrypoint sh "$image" \
+podman run --rm -i --network=none --log-driver=none --entrypoint sh "$image" \
 	-c 'cat > /tmp/design.py; exec 3>&1 >&2; freecadcmd /tmp/design.py' > "$work/Test.FCStd" 2>/dev/null <<'EOF'
 import os
 import FreeCAD as App
@@ -272,6 +311,7 @@ for c in new:
     c.close()
 
 # Hostile designs.
+started = time.strftime('%Y-%m-%d %H:%M:%S')
 listener = socket.create_server(('127.0.0.1', 0))
 port = listener.getsockname()[1]
 socket.create_connection(('127.0.0.1', port), 3).close()  # it is reachable from here
@@ -285,8 +325,13 @@ equal('a detached process runs', len(c.told('detach', bodies=[marker])), 1)
 equal('and is gone before the next job', running(marker), False)
 equal('sleeping job', c.ask('sleep')[0]['reason'], 'timeout')
 equal('pipe instead of a result', c.ask('pipe')[0]['reason'], 'failed')
-equal('crash', c.ask('crash')[0]['reason'], 'failed')
-equal('the next job works', c.told('leave'), ['job-8', 'left'])
+h, _ = c.ask('crash')
+equal('crash', (h['reason'], h['detail']), ('failed', 'FreeCAD stopped: Segmentation fault'))
+equal('reply header that is too large', c.ask('big_header')[0]['reason'], 'failed')
+equal('reply header that nests too deeply', c.ask('deep_header')[0]['reason'], 'failed')
+equal('no access to the worker', c.told('steal'), [])
+c.told('shout', bodies=['fcl-test-shout from a job'])
+equal('the next job works', c.told('leave')[1:], ['left'])
 second = Converter('hostile')
 equal('a second connection has an empty /tmp', second.told('look'), ['job-1'])
 second.close()
@@ -298,8 +343,23 @@ wait('and is gone after the connection closes', lambda: running(marker), False, 
 
 c = Converter('stubborn')
 wait('a worker that ignores everything runs', lambda: len(containers()), 1, 4)
+c.s.settimeout(1)
+try:
+    while True:
+        c.s.sendall(bytes(1 << 20))
+except TimeoutError:
+    pass  # nobody reads, so every pipe on the way is full
 c.close()
-wait('and is killed at the time limit', containers, [], 25)
+wait('and is killed after the connection closes', containers, [], 8)
+c = Converter('limited')
+wait('another runs', lambda: len(containers()), 1, 4)
+wait('and is killed at the time limit, though the connection is open', containers, [], 12)
+c.close()
+
+subprocess.run(['systemd-cat', 'echo', 'fcl-test-shout from the test'], check=True)
+time.sleep(2)
+heard = subprocess.run(['journalctl', '-q', '-o', 'cat', '--since', started, '-g', '^fcl-test-shout'], capture_output=True, text=True)
+equal('only the test itself reached the journal', heard.stdout.splitlines(), ['fcl-test-shout from the test'])
 EOF
 left=$(find "$run" -maxdepth 1 -name "$name*.cid")
 [ -z "$left" ] || { echo "FAIL left behind: $left"; exit 1; }

@@ -1,5 +1,6 @@
 # One batch of conversions. Designs can run code, so the container has no network, no mounts, no
 # capabilities and nothing to keep, and it is stopped from outside. "make test-converter" checks this.
+# Install deploy/until-hangup, which needs Python 3.9, in /usr/local/lib/freecad-librarian.
 [Unit]
 Description=FreeCAD converter for one connection
 CollectMode=inactive-or-failed
@@ -9,13 +10,17 @@ StandardInput=socket
 StandardOutput=socket
 StandardError=journal
 RuntimeMaxSec=45min
-TimeoutStopSec=5
+# until-hangup returns when the server has closed the connection. What podman leaves behind, ExecStopPost removes.
+KillSignal=SIGKILL
 # At its usual log level, podman's helper writes a line for every retry on a full pipe, thousands for a large design.
-# Without --log-driver=none, podman would copy every reply to the journal.
+# Without --log-driver=none, podman would copy every reply to the journal. Without "-a stdin -a stdout", whatever
+# a design prints would get there too. Only messages from podman and until-hangup should.
 # Without --read-only-tmpfs=false, /run, /var/tmp and /dev/shm would be writable.
-ExecStart=/usr/bin/podman --log-level=error run --rm -i --pull=never --cidfile=%t/freecad-convert-%i.cid --log-driver=none \
+ExecStart=/usr/local/lib/freecad-librarian/until-hangup \
+    /usr/bin/podman --log-level=error run --rm -i -a stdin -a stdout --pull=never \
+    --cidfile=%t/freecad-convert-%i.cid --log-driver=none \
     --network=none --read-only --read-only-tmpfs=false --tmpfs /tmp:rw,size=2g,mode=1777 \
     --cap-drop=ALL --security-opt=no-new-privileges \
-    --memory=4g --cpus=2 --pids-limit=256 --timeout=2700 \
+    --memory=4g --memory-swap=4g --cpus=2 --pids-limit=256 --timeout=2700 \
     localhost/freecad-librarian-converter
 ExecStopPost=/usr/bin/podman rm --force --ignore --time=0 --cidfile=%t/freecad-convert-%i.cid
