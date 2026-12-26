@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,7 +33,7 @@ func start(t *testing.T, l *lib, p pace) {
 	or(&p.rescan, time.Hour)
 	old := l.Library
 	l.Library = New(old.root, old.st, zerolog.Nop())
-	l.deaf, l.pace = old.deaf, p
+	l.deaf, l.replacing, l.pace = old.deaf, old.replacing, p
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error)
 	go func() { done <- l.Run(ctx) }()
@@ -138,32 +138,19 @@ func TestRescanWithoutEvents(t *testing.T) {
 func TestBurst(t *testing.T) {
 	l := newLib(t)
 	l.write("Hook.FCStd", "1")
+	var replaced atomic.Int32
+	l.replacing = func() { replaced.Add(1) }
 	start(t, l, pace{settle: 500 * time.Millisecond})
 	l.indexed("Hook.FCStd", "1")
-	<-l.Changed()
-	var mu sync.Mutex
-	replaced := 0
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-l.Changed():
-				mu.Lock()
-				replaced++
-				mu.Unlock()
-			}
-		}
-	}()
+	before := replaced.Load()
 	for i := range 500 {
 		l.write(fmt.Sprintf("%d/Jar v%d.FCStd", i%10, i), "1")
 	}
 	l.eventually("all", func() bool { return len(l.paths()) == 501 })
-	mu.Lock()
-	defer mu.Unlock()
-	assert.LessOrEqual(t, replaced, 3)
+	time.Sleep(time.Second) // for any that change nothing
+	got := replaced.Load() - before
+	assert.Positive(t, got)
+	assert.LessOrEqual(t, got, int32(3))
 }
 
 func TestAccounts(t *testing.T) {

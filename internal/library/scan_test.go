@@ -217,6 +217,39 @@ func TestNoteText(t *testing.T) {
 	assert.Equal(t, 0, l.found("late"))
 }
 
+func TestNoteTextOutlivesARestart(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar.FCStd", "1")
+	l.write("Jar.md", "about lids")
+	l.write("Hook.FCStd", "1")
+	l.write("Hook.md", "about coats")
+	l.settle()
+	for p, k := range l.f.known {
+		assert.Empty(t, k.Text, "%s stays in memory", p)
+	}
+	l.write("Tray.FCStd", "1")
+	l.settle()
+	assert.Equal(t, 1, l.found("lids"), "though it is not in memory")
+
+	// One can't be read, and the other keeps changing.
+	jar := filepath.Join(l.dir, "Jar.md")
+	require.NoError(t, os.Chmod(jar, 0))
+	l.restart()
+	for i := range 70 {
+		l.write("Hook.md", strings.Repeat("x", i))
+		l.after(time.Second)
+	}
+	assert.Contains(t, l.problem(), "1 of your files")
+	assert.Equal(t, 1, l.found("lids"))
+	assert.Equal(t, 1, l.found("coats"))
+
+	require.NoError(t, os.Chmod(jar, 0o644))
+	l.settle()
+	assert.Empty(t, l.problem())
+	assert.Equal(t, 1, l.found("lids"))
+	assert.Equal(t, 0, l.found("coats"))
+}
+
 func TestChangedWhileRead(t *testing.T) {
 	for name, change := range map[string]func(l *lib){
 		"grows":     func(l *lib) { l.write("Jar v1.FCStd", "longer") },
@@ -308,6 +341,108 @@ func TestPatienceEnds(t *testing.T) {
 	l.after(5 * time.Second)
 	assert.Equal(t, []string{"Growing.stl", "Jar v1.FCStd", "Late.FCStd", "Log.md"}, l.paths())
 	assert.Equal(t, sha(strings.Repeat("x", 131)), l.entries()["Log.md"].SHA256)
+}
+
+// It is still at every look, and changes at every read.
+func TestPatienceEndsWithFileThatChangesWhileRead(t *testing.T) {
+	l := newLib(t)
+	l.write("Log.md", "0")
+	l.write("Hook.FCStd", "1")
+	l.settle()
+	l.reading = func(p string) {
+		if p == "Log.md" {
+			l.write(p, l.written.String())
+		}
+	}
+	l.write("Log.md", "1")
+	l.write("Jar v1.FCStd", "1")
+	indexed := 0
+	for i := range 90 {
+		l.after(time.Second)
+		if len(l.paths()) == 3 {
+			indexed = i
+			break
+		}
+	}
+	assert.InDelta(t, 60, indexed, 6)
+	assert.Equal(t, sha("0"), l.entries()["Log.md"].SHA256)
+}
+
+// What came before a folder went missing does not use up the patience for when it is back.
+func TestPatienceStartsAgainAfterAProblem(t *testing.T) {
+	l := newLib(t)
+	l.write("Hook.FCStd", "1")
+	l.settle()
+	l.write("Jar v1.FCStd", "1")
+	l.after(time.Second)
+	require.NoError(t, os.Rename(l.dir, l.dir+".away"))
+	l.after(time.Second)
+	l.after(time.Hour)
+	require.NoError(t, os.Rename(l.dir+".away", l.dir))
+	l.write("Jar v2.FCStd", "1")
+	l.after(time.Second)
+	assert.Equal(t, []string{"Hook.FCStd"}, l.paths())
+	l.after(5 * time.Second)
+	assert.Len(t, l.paths(), 3)
+}
+
+func TestProblemEndsWhenTheFolderIsBack(t *testing.T) {
+	l := newLib(t)
+	l.write("Hook.FCStd", "1")
+	l.settle()
+	require.NoError(t, os.Rename(l.dir, l.dir+".away"))
+	l.after(time.Second)
+	require.Equal(t, problemMissing, l.problem())
+	require.NoError(t, os.Mkdir(l.dir, 0o755))
+	l.after(time.Second)
+	assert.Equal(t, problemMissing, l.problem(), "an empty one is no better")
+	l.remove("")
+	require.NoError(t, os.Rename(l.dir+".away", l.dir))
+	l.write("Jar v1.FCStd", "1")
+	assert.Equal(t, 5*time.Second, l.after(time.Second))
+	assert.Empty(t, l.problem(), "though the new file has to settle")
+}
+
+// A tool that keeps times can put another file of the same size in place.
+func TestReplacedWithSameSizeAndTime(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		l := newLib(t)
+		l.write("Jar v1.FCStd", "1")
+		l.write("Tray.FCStd", "1")
+		l.settle()
+		if restart {
+			l.restart()
+			l.write("Hook.FCStd", "1") // so that the first look does not read yet
+			l.after(time.Second)
+		}
+		at := func(name string) time.Time {
+			info, err := os.Stat(filepath.Join(l.dir, name))
+			require.NoError(t, err)
+			return info.ModTime()
+		}
+		jar, tray := at("Jar v1.FCStd"), at("Tray.FCStd")
+		l.write("new", "2")
+		require.NoError(t, os.Chtimes(filepath.Join(l.dir, "new"), jar, jar))
+		l.rename("new", "Jar v1.FCStd")
+		time.Sleep(20 * time.Millisecond) // the clock of change times has coarse steps
+		l.write("Tray.FCStd", "3")
+		require.NoError(t, os.Chtimes(filepath.Join(l.dir, "Tray.FCStd"), tray, tray))
+		l.settle()
+		assert.Equal(t, sha("2"), l.entries()["Jar v1.FCStd"].SHA256, "restart: %t", restart)
+		assert.Equal(t, sha("3"), l.entries()["Tray.FCStd"].SHA256, "restart: %t", restart)
+	}
+}
+
+func TestFileFrom1970(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar v1.FCStd", "1")
+	require.NoError(t, os.Chtimes(filepath.Join(l.dir, "Jar v1.FCStd"), time.Unix(0, 0), time.Unix(0, 0)))
+	l.settle()
+	require.Len(t, l.paths(), 1)
+	l.read = nil
+	l.restart()
+	assert.Equal(t, 10*time.Minute, l.after(time.Second))
+	assert.Empty(t, l.read)
 }
 
 func TestMissingFolderKeepsTheIndex(t *testing.T) {
@@ -503,7 +638,7 @@ func TestOpen(t *testing.T) {
 		_, err := l.Open(l.ann, p)
 		assert.Error(t, err, p)
 	}
-	for _, dir := range []string{"..", ".", "ann/linked", "/", "", "ann/../../x", "secret"} {
+	for _, dir := range []string{"..", ".", "ann/", "./ann", "ann/a", "ann/../ann", "ann/linked", "/", "", "ann/../../x", "secret"} {
 		_, err := l.Folder(store.Account{Dir: dir})
 		assert.Error(t, err, dir)
 	}

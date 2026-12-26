@@ -6,9 +6,9 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,8 +49,9 @@ type Library struct {
 	warned  sync.Once   // that not everything can be watched
 
 	// For tests.
-	deaf    bool              // to events
-	reading func(path string) // called while a file is open to be read
+	deaf      bool              // to events
+	reading   func(path string) // called while a file is open to be read
+	replacing func()            // called before each store.Replace
 
 	mu        sync.Mutex
 	followers map[string]*follower // by account ID
@@ -150,17 +151,19 @@ func (l *Library) Folder(a store.Account) (*os.Root, error) {
 		return nil, err
 	}
 	defer root.Close()
-	dir := path.Clean(a.Dir)
-	want, err := fcstd.Lstat(root, dir)
+	refused := &fs.PathError{Op: "open", Path: a.Dir, Err: errors.New("not a folder in the library, or a symlink")}
+	// One plain name, as "." has everyone's files, and "ann/x" would have some of ann's.
+	if !filepath.IsLocal(a.Dir) || a.Dir == "." || strings.Contains(a.Dir, "/") {
+		return nil, refused
+	}
+	want, err := root.Lstat(a.Dir)
 	if err != nil {
 		return nil, err
 	}
-	refused := &fs.PathError{Op: "open", Path: dir, Err: errors.New("not a folder, or behind a symlink")}
-	// "." would be everyone's files.
-	if dir == "." || !filepath.IsLocal(dir) || !want.IsDir() {
+	if !want.IsDir() {
 		return nil, refused
 	}
-	folder, err := root.OpenRoot(dir)
+	folder, err := root.OpenRoot(a.Dir)
 	if err != nil {
 		return nil, err
 	}

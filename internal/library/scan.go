@@ -21,11 +21,9 @@ import (
 )
 
 const (
-	maxFile  = 200 << 20 // the largest file that is indexed
 	maxText  = 20_000    // how much of a note can be searched, in bytes
 	maxFiles = 20_000    // in one index; matching the names of many more takes minutes
 	maxNames = 1_000_000 // looked at in one folder and those in it
-	maxDepth = 100       // of folders in folders
 )
 
 const (
@@ -41,14 +39,34 @@ var (
 )
 
 // stat is what tells whether a file has changed.
-type stat struct{ size, modified int64 }
+type stat struct {
+	size, modified int64
+	// The store does not have these, so both are 0 for a file that this run has not seen yet.
+	inode   uint64
+	changed int64 // when the file or what is said of it changed; no program can set it
+}
 
-func statOf(size int64, modified time.Time) stat { return stat{size, modified.UnixNano()} }
+func statOf(info fs.FileInfo) stat {
+	s := stat{size: info.Size(), modified: info.ModTime().UnixNano()}
+	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
+		s.inode, s.changed = sys.Ino, sys.Ctim.Nano()
+	}
+	return s
+}
+
+// same tells whether nothing speaks for a change from s to t.
+func (s stat) same(t stat) bool {
+	if s.inode == 0 {
+		t.inode, t.changed = 0, 0
+	}
+	return s == t
+}
 
 // file is a file as it was when it was last still.
 type file struct {
-	store.Entry
-	reread bool // it is from an earlier run, which leaves out a note's text
+	store.Entry      // without a note's text once the store has it
+	stat        stat // as it was read
+	reread      bool // it is a note from an earlier run, which may have failed to store its text
 }
 
 // follower keeps one account's index in step with its folder. Only run uses it, except for the
@@ -60,7 +78,7 @@ type follower struct {
 	known     map[string]file      // what the index has, or gets when all files are still; nil before the first look
 	seen      map[string]stat      // the files at the last look
 	since     map[string]time.Time // when a file that is not still yet, or not gone for long enough, was first seen so
-	unsettled time.Time            // when since was last empty, or the index last changed without waiting for it
+	unsettled time.Time            // when files began to hold up the index, or it last changed without waiting for them
 	looked    time.Duration        // how long the last look took
 
 	watcher *fsnotify.Watcher // nil without events
@@ -111,12 +129,21 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 	}
 
 	f.compare(s, now)
+	f.l.mu.Lock()
+	was := f.problem
+	f.l.mu.Unlock()
+	if (was == problemMissing || was == problemMany) && len(s.files) > 0 {
+		f.setProblem(ctx, "", nil)
+	}
 	if f.waits(now) {
 		return min(next, f.wait(now))
 	}
 	entries, unread, err := f.read(ctx, folder, now)
 	if err != nil {
 		return next // ctx has ended
+	}
+	if len(f.since) == 0 {
+		f.unsettled = time.Time{} // and not before, as a file may change at every read
 	}
 	if f.waits(now) { // something changed while it was read
 		return min(next, f.wait(now))
@@ -128,6 +155,9 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 			return f.hold(ctx, problemEmpty, nil)
 		}
 	}
+	if f.l.replacing != nil {
+		f.l.replacing()
+	}
 	changed, err := f.l.st.Replace(ctx, f.account.ID, entries)
 	if err != nil {
 		return f.hold(ctx, problemIndex, err)
@@ -136,9 +166,12 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 		f.l.log.Info().Str("account", f.account.ID).Int("files", len(entries)).Dur("took", time.Since(start)).Msg("Indexed")
 		f.note(ctx)
 	}
-	for p := range f.known {
+	for p, was := range f.known {
 		if _, there := f.seen[p]; !there && f.since[p].IsZero() {
 			delete(f.known, p)
+		} else if was.Text != "" {
+			was.Text, was.TextUnknown = "", true
+			f.known[p] = was
 		}
 	}
 	var problems []string
@@ -146,7 +179,7 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 		problems = append(problems, fmt.Sprintf("%d of your files or folders can't be read. What was known of them is kept.", unread))
 	}
 	if s.large > 0 {
-		problems = append(problems, fmt.Sprintf("%d of your files are larger than %d MB and are not listed.", s.large, maxFile>>20))
+		problems = append(problems, fmt.Sprintf("%d of your files are larger than %d MB and are not listed.", s.large, fcstd.MaxFile>>20))
 	}
 	f.setProblem(ctx, strings.Join(problems, " "), nil)
 	if len(f.since) > 0 {
@@ -164,8 +197,14 @@ func (f *follower) load(ctx context.Context) error {
 	}
 	f.known, f.seen = map[string]file{}, map[string]stat{}
 	for _, e := range entries {
-		f.known[e.Path] = file{e, e.Kind == store.KindNote}
-		f.seen[e.Path] = statOf(e.Size, e.ModTime)
+		s := stat{size: e.Size}
+		if !e.ModTime.IsZero() { // the store's word for 1970
+			s.modified = e.ModTime.UnixNano()
+		}
+		note := e.Kind == store.KindNote
+		e.TextUnknown = note
+		f.known[e.Path] = file{Entry: e, stat: s, reread: note}
+		f.seen[e.Path] = s
 	}
 	return nil
 }
@@ -197,7 +236,7 @@ func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error)
 			_, wanted := kindOf(d.Name())
 			switch {
 			case d.IsDir() && !ignored(d.Name()):
-				if strings.Count(p, "/") >= maxDepth {
+				if strings.Count(p, "/") >= fcstd.MaxDepth {
 					s.unread[p] = true
 				} else {
 					dirs = append(dirs, p)
@@ -210,14 +249,14 @@ func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error)
 				if err != nil {
 					return err
 				}
-				if info.Size() > maxFile {
+				if info.Size() > fcstd.MaxFile {
 					s.large++
 					return nil
 				}
 				if len(s.files) == maxFiles {
 					return errTooMany
 				}
-				s.files[p] = statOf(info.Size(), info.ModTime())
+				s.files[p] = statOf(info)
 			}
 			return nil
 		})
@@ -302,8 +341,12 @@ func (f *follower) compare(s *sighting, now time.Time) {
 		f.since[p] = now
 	}
 	for p, is := range s.files {
-		if was, there := f.seen[p]; !there || was != is {
+		was, there := f.seen[p]
+		if !there || !was.same(is) {
 			f.since[p] = now
+		} else if k, ok := f.known[p]; ok && was.inode == 0 {
+			k.stat = is // from now on another file in its place is noticed
+			f.known[p] = k
 		}
 	}
 	f.seen = s.files
@@ -311,9 +354,6 @@ func (f *follower) compare(s *sighting, now time.Time) {
 		if now.Sub(t) >= f.l.pace.settle {
 			delete(f.since, p)
 		}
-	}
-	if len(f.since) == 0 {
-		f.unsettled = time.Time{}
 	}
 }
 
@@ -356,13 +396,13 @@ func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (en
 	for p, is := range f.seen {
 		_, moving := f.since[p]
 		was, known := f.known[p]
-		if !moving && (!known || was.reread || statOf(was.Size, was.ModTime) != is) {
+		if !moving && (!known || was.reread || !was.stat.same(is)) {
 			e, err := f.readFile(ctx, folder, p, is)
 			switch {
 			case ctx.Err() != nil:
 				return nil, 0, ctx.Err()
 			case err == nil:
-				was, known = file{Entry: e}, true
+				was, known = file{Entry: e, stat: is}, true
 				f.known[p] = was
 			case errors.Is(err, errMoving) || errors.Is(err, fs.ErrNotExist):
 				f.since[p] = now
@@ -410,7 +450,7 @@ func (f *follower) readFile(ctx context.Context, folder *os.Root, p string, seen
 	if err != nil {
 		return store.Entry{}, err
 	}
-	if n != seen.size || statOf(info.Size(), info.ModTime()) != seen {
+	if n != seen.size || !seen.same(statOf(info)) {
 		return store.Entry{}, errMoving
 	}
 	return store.Entry{
@@ -459,6 +499,7 @@ func (f *follower) holdsEmpty(ctx context.Context) (bool, error) {
 
 // hold leaves the index as it is, and says why.
 func (f *follower) hold(ctx context.Context, problem string, err error) time.Duration {
+	f.unsettled = time.Time{} // files that come back have all the time to settle
 	if ctx.Err() == nil {
 		f.setProblem(ctx, problem, err)
 	}
