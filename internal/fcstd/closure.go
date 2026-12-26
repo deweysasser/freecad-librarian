@@ -10,6 +10,16 @@ import (
 )
 
 const (
+	// MaxFile is the largest file that is read, and MaxDepth how many folders deep one may be.
+	MaxFile  = 200 << 20
+	MaxDepth = 100
+)
+
+const (
+	// What a zip file may list its members with, in bytes. The largest of 344 real files has
+	// 57,802 for 874 members. Each member takes some ten times its bytes in memory.
+	maxDirectory = 1 << 20
+
 	maxDocument = 200 << 20 // what one Document.xml may expand to
 	maxClosure  = 400 << 20 // what all those of one closure may
 	maxToken    = 1 << 20   // one tag or text in it; the largest in 344 real files has 2,248 bytes

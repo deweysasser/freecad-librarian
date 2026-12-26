@@ -19,8 +19,12 @@ const maxLink = 4096
 
 var errNotPlain = errors.New("not an ordinary file, or behind a symlink")
 
-// Lstat describes what is at name, which may not have a symlink in any part but the last.
+// Lstat describes what is at name, which may not have a symlink in any part but the last, nor be
+// in more than MaxDepth folders.
 func Lstat(root *os.Root, name string) (fs.FileInfo, error) {
+	if strings.Count(name, "/") > MaxDepth {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: errors.New("too many folders deep")}
+	}
 	for i, c := range name {
 		if c != '/' || i == 0 {
 			continue
@@ -81,6 +85,45 @@ func (b budget) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// directory limits what is read while the zip reader loads the list of members. It goes by what
+// is read and not by what the end of the file says, as that may lie.
+type directory struct {
+	r    io.ReaderAt
+	left int
+	done bool // the list is loaded
+}
+
+func (d *directory) ReadAt(p []byte, off int64) (int, error) {
+	if !d.done {
+		if d.left -= len(p); d.left < 0 {
+			return 0, ErrTooMuch
+		}
+	}
+	return d.r.ReadAt(p, off)
+}
+
+// openDocument opens the Document.xml in a FreeCAD file, unless it says it is over limit bytes.
+func openDocument(f io.ReaderAt, size, limit int64) (io.ReadCloser, error) {
+	d := &directory{r: f, left: maxDirectory}
+	z, err := zip.NewReader(d, size)
+	if err != nil {
+		return nil, err
+	}
+	d.done = true
+	// Reader.Open would first list all folders of all members, which hostile names make slow.
+	for _, m := range z.File {
+		if m.Name != "Document.xml" {
+			continue
+		}
+		// This may lie, so budget counts as well, but honesty saves the reading.
+		if m.UncompressedSize64 > uint64(limit) {
+			return nil, ErrTooMuch
+		}
+		return m.Open()
+	}
+	return nil, fmt.Errorf("Document.xml: %w", fs.ErrNotExist)
+}
+
 // links returns the files named by a document's links, as written there, each once. It reads at
 // most document bytes, and takes what it read off total.
 func links(ctx context.Context, root *os.Root, name string, document int64, total *int64) ([]string, error) {
@@ -96,19 +139,14 @@ func links(ctx context.Context, root *os.Root, name string, document int64, tota
 	if err != nil {
 		return nil, err
 	}
-	z, err := zip.NewReader(f, info.Size())
-	if err != nil {
-		return nil, err
+	if info.Size() > MaxFile {
+		return nil, ErrTooMuch
 	}
-	doc, err := z.Open("Document.xml")
+	doc, err := openDocument(f, info.Size(), document)
 	if err != nil {
 		return nil, err
 	}
 	defer doc.Close()
-	// A header may lie, so budget counts as well, but an honest one saves the reading.
-	if info, err := doc.Stat(); err != nil || info.Size() > document {
-		return nil, errors.Join(err, ErrTooMuch)
-	}
 	var out []string
 	known := map[string]bool{}
 	var left int64

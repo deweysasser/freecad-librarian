@@ -2,7 +2,9 @@ package fcstd
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -228,4 +230,78 @@ func TestClosureOfManyTokens(t *testing.T) {
 	_, missing, err := closure(t, dir, "Main.FCStd")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"A.FCStd"}, missing)
+}
+
+// zipped makes a file of a document and n empty members.
+func zipped(t *testing.T, dir, name string, n int) {
+	t.Helper()
+	f, err := os.Create(filepath.Join(dir, name))
+	require.NoError(t, err)
+	z := zip.NewWriter(f)
+	w, err := z.Create("Document.xml")
+	require.NoError(t, err)
+	_, err = io.WriteString(w, `<Document><XLink file="A.FCStd"/></Document>`)
+	require.NoError(t, err)
+	for i := range n {
+		_, err := z.CreateRaw(&zip.FileHeader{Name: fmt.Sprintf("%x", i)})
+		require.NoError(t, err)
+	}
+	require.NoError(t, z.Close())
+	require.NoError(t, f.Close())
+}
+
+func TestClosureLimitsZipDirectory(t *testing.T) {
+	dir := t.TempDir()
+	design(t, dir, "A.FCStd")
+	zipped(t, dir, "Large.FCStd", 5000) // the largest real one has 874
+	zipped(t, dir, "Over.FCStd", 300_000)
+	files, _, err := closure(t, dir, "Large.FCStd")
+	require.NoError(t, err)
+	assert.Len(t, files, 2)
+
+	// The end record says there are few members, or none of the directory's size.
+	b, err := os.ReadFile(filepath.Join(dir, "Over.FCStd"))
+	require.NoError(t, err)
+	end := bytes.LastIndex(b, []byte("PK\x05\x06"))
+	lying := bytes.Clone(b)
+	end64 := bytes.LastIndex(lying, []byte("PK\x06\x06"))
+	require.Greater(t, end64, 0)
+	binary.LittleEndian.PutUint64(lying[end64+24:], 1)
+	binary.LittleEndian.PutUint64(lying[end64+32:], 1)
+	binary.LittleEndian.PutUint16(lying[end+8:], 0xffff)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Lying.FCStd"), lying, 0o644))
+
+	for _, name := range []string{"Over.FCStd", "Lying.FCStd"} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, _, err = closure(t, dir, name)
+		runtime.ReadMemStats(&after)
+		assert.ErrorIs(t, err, ErrTooMuch, name)
+		used := (after.TotalAlloc - before.TotalAlloc) >> 20
+		t.Logf("%s allocated %d MB", name, used)
+		assert.Less(t, used, uint64(30), name)
+	}
+}
+
+func TestClosureLimitsFileSize(t *testing.T) {
+	dir := t.TempDir()
+	design(t, dir, "Main.FCStd", "Huge.FCStd")
+	design(t, dir, "Huge.FCStd")
+	require.NoError(t, os.Truncate(filepath.Join(dir, "Huge.FCStd"), 200<<20+1))
+	for _, name := range []string{"Huge.FCStd", "Main.FCStd"} {
+		_, _, err := closure(t, dir, name)
+		assert.ErrorIs(t, err, ErrTooMuch, name)
+	}
+}
+
+func TestClosureLimitsDepth(t *testing.T) {
+	dir := t.TempDir()
+	deepest := strings.Repeat("d/", 100) + "A.FCStd"
+	design(t, dir, deepest)
+	design(t, dir, "d/"+deepest)
+	design(t, dir, "Main.FCStd", deepest, "d/"+deepest)
+	files, missing, err := closure(t, dir, "Main.FCStd")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Main.FCStd", deepest}, files)
+	assert.Equal(t, []string{"d/" + deepest}, missing)
 }
