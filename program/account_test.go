@@ -95,7 +95,7 @@ func TestAuthSettings(t *testing.T) {
 	links := filepath.Join(t.TempDir(), "accounts.yaml")
 	require.NoError(t, os.WriteFile(links, []byte("- {issuer: https://id.example, subject: s, dir: ann, readonly: true}\n"), 0o600))
 	t.Setenv("OIDC_CLIENT_SECRET", "s3cret")
-	s := AuthSettings{OIDCIssuer: "https://id.example", OIDCClientID: "c", OIDCGroup: "makers", OIDCGroupsClaim: "roles", PublicURL: "https://x.example", Accounts: links}
+	s := AuthSettings{OIDCIssuer: "https://id.example", OIDCClientID: "c", OIDCGroup: new("makers"), OIDCGroupsClaim: "roles", PublicURL: "https://x.example", Accounts: links}
 	got, err := s.Config("127.0.0.1:1", "/library")
 	require.NoError(t, err)
 	assert.Equal(t, auth.Config{Issuer: "https://id.example", ClientID: "c", ClientSecret: "s3cret", Group: "makers", GroupsClaim: "roles",
@@ -143,7 +143,7 @@ func TestLocalUserFlag(t *testing.T) {
 func TestSettingsFromTheEnvironment(t *testing.T) {
 	links := filepath.Join(t.TempDir(), "accounts.yaml")
 	require.NoError(t, os.WriteFile(links, nil, 0o600))
-	want := AuthSettings{OIDCIssuer: "i", OIDCClientID: "c", OIDCGroup: "g", OIDCGroupsClaim: "r", PublicURL: "p", Accounts: links, LocalUser: "l"}
+	want := AuthSettings{OIDCIssuer: "i", OIDCClientID: "c", OIDCGroup: new("g"), OIDCGroupsClaim: "r", PublicURL: "p", Accounts: links, LocalUser: "l"}
 	for k, v := range map[string]string{"OIDC_ISSUER": "i", "OIDC_CLIENT_ID": "c", "OIDC_GROUP": "g", "OIDC_GROUPS_CLAIM": "r",
 		"PUBLIC_URL": "p", "ACCOUNTS": links, "LOCAL_USER": "l"} {
 		t.Setenv("FCL_"+k, v)
@@ -166,4 +166,37 @@ func TestSettingsFromTheEnvironment(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, data, all.Account.Data)
 	assert.Equal(t, data, all.Account.AcceptEmpty.Library)
+}
+
+// An empty group would let everybody in, where the operator meant to give one.
+func TestEmptyGroupIsRefused(t *testing.T) {
+	config := func(args ...string) (auth.Config, error) {
+		var o struct{ AuthSettings }
+		k, err := kong.New(&o)
+		require.NoError(t, err)
+		_, err = k.Parse(args)
+		require.NoError(t, err)
+		return o.Config("", "")
+	}
+	for _, blank := range []string{"", " ", "\t"} {
+		_, err := config("--oidc-group=" + blank)
+		assert.ErrorContains(t, err, "--oidc-group", "%q", blank)
+	}
+	c, err := config()
+	assert.NoError(t, err)
+	assert.Empty(t, c.Group)
+	t.Setenv("FCL_OIDC_GROUP", "")
+	_, err = config()
+	assert.ErrorContains(t, err, "FCL_OIDC_GROUP")
+	c, err = config("--oidc-group=g")
+	assert.NoError(t, err)
+	assert.Equal(t, "g", c.Group)
+}
+
+func TestAccountCommandsDoNotMigrate(t *testing.T) {
+	data := t.TempDir()
+	file := filepath.Join(data, databaseName)
+	require.NoError(t, os.WriteFile(file, nil, 0o600)) // version 0
+	_, err := run(t, "account", "list", "--data", data)
+	assert.ErrorContains(t, err, "version")
 }

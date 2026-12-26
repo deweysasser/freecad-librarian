@@ -28,13 +28,8 @@ type Account struct {
 	AcceptEmpty AcceptEmpty    `cmd:"" help:"Accept that an account's folder is empty, and empty its list of designs"`
 }
 
-// open opens the database, which must be there: a wrong directory must not get a new one.
 func (a *Account) open() (*store.Store, error) {
-	file := filepath.Join(a.Data, databaseName)
-	if _, err := os.Stat(file); err != nil {
-		return nil, err
-	}
-	return store.Open(file)
+	return store.OpenAsItIs(filepath.Join(a.Data, databaseName))
 }
 
 // with runs f for the account with a folder.
@@ -128,6 +123,10 @@ The designs' tags are kept for 90 days and return if the files do, except "publi
 // Run checks the folder and empties the index.
 func (e *AcceptEmpty) Run(ctx context.Context, parent *Account) error {
 	return parent.with(ctx, e.Name, func(st *store.Store, a store.Account) error {
+		had, err := st.Entries(ctx, a.ID) // before the look, so that what the server finds later is safe
+		if err != nil {
+			return err
+		}
 		empty, err := library.New(e.Library, st, log.Logger).Empty(ctx, a)
 		if err != nil {
 			return fmt.Errorf("the folder can't be read, so nothing was changed: %w", err)
@@ -135,7 +134,6 @@ func (e *AcceptEmpty) Run(ctx context.Context, parent *Account) error {
 		if !empty {
 			return errors.New("the folder is not empty, so nothing was changed")
 		}
-		_, err = st.Replace(ctx, a.ID, nil)
-		return err
+		return st.EmptyIndex(ctx, a.ID, had)
 	})
 }
