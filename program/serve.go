@@ -28,11 +28,11 @@ import (
 
 // Serve runs the server.
 type Serve struct {
-	Listen        string `env:"FCL_LISTEN" default:"127.0.0.1:8080" help:"Address to serve on. Put a reverse proxy with https in front"`
-	Data          Dir    `env:"FCL_DATA" required:"" help:"Folder for the database, the cache and files that uploads have replaced. Back up the database and 'replaced'"`
-	Library       Dir    `env:"FCL_LIBRARY" required:"" help:"Folder with everyone's folders"`
-	Converter     string `env:"FCL_CONVERTER" default:"/run/freecad-convert.sock" help:"Unix socket that starts a converter for each connection, or 'exec:' and a command that runs one, split at spaces. A podman run needs --log-driver=none -a stdin -a stdout, or every result is copied to the journal"`
-	MetricsListen string `env:"FCL_METRICS_LISTEN" help:"Address for /metrics, for Prometheus. It asks nobody to sign in. Without this there are no metrics"`
+	Listen        NotBlank `env:"FCL_LISTEN" default:"127.0.0.1:8080" help:"Address to serve on. Put a reverse proxy with https in front"`
+	Data          Dir      `env:"FCL_DATA" required:"" help:"Folder for the database, the cache and files that uploads have replaced. Back up the database and 'replaced'"`
+	Library       Dir      `env:"FCL_LIBRARY" required:"" help:"Folder with everyone's folders"`
+	Converter     string   `env:"FCL_CONVERTER" default:"/run/freecad-convert.sock" help:"Unix socket that starts a converter for each connection, or 'exec:' and a command that runs one, split at spaces. A podman run needs --log-driver=none -a stdin -a stdout, or every result is copied to the journal"`
+	MetricsListen string   `env:"FCL_METRICS_LISTEN" help:"Address for /metrics, for Prometheus. It asks nobody to sign in. Without this there are no metrics"`
 
 	AuthSettings
 }
@@ -46,7 +46,8 @@ func (s *Serve) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	settings, err := s.Config(s.Listen, string(s.Library))
+	listen := string(s.Listen)
+	settings, err := s.Config(listen, string(s.Library))
 	if err != nil {
 		return err
 	}
@@ -73,9 +74,9 @@ func (s *Serve) Run(ctx context.Context) error {
 	server := web.New(ctx, signedIn, st, lib, queue, log.Logger)
 
 	// All addresses are taken before anything starts.
-	sites := map[string]http.Handler{s.Listen: server.Handler()}
+	sites := map[string]http.Handler{listen: server.Handler()}
 	if at := given(s.MetricsListen); at != "" {
-		if at == s.Listen {
+		if at == listen {
 			return errors.New("--metrics-listen must be another address than --listen, as it asks nobody to sign in")
 		}
 		sites[at] = server.Metrics()
@@ -125,7 +126,7 @@ func (s *Serve) Run(ctx context.Context) error {
 			return nil
 		})
 	}
-	log.Info().Str("listen", s.Listen).Str("version", Version).Msg("Serving")
+	log.Info().Str("listen", listen).Str("version", Version).Msg("Serving")
 
 	<-ctx.Done()
 	cancel() // another signal ends the program at once
