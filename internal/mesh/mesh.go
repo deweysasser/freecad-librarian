@@ -10,7 +10,7 @@ import (
 
 const (
 	headerSize   = 24
-	maxTriangles = 4_000_000
+	maxTriangles = 6_000_000
 )
 
 // Mesh is a preview. A vertex is at Pos/65535*Max mm, from the lowest corner of the design's outline.

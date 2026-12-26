@@ -78,7 +78,7 @@ func TestDecodeRefuses(t *testing.T) {
 		"NaN max":           changed(func(m *Mesh) { m.Max = nan }),
 		"zero max":          changed(func(m *Mesh) { m.Max = 0 }),
 		"max is not a size": changed(func(m *Mesh) { m.Max = 21 }),
-		"too many":          encode(t, &Mesh{Size: [3]float32{1, 1, 1}, Max: 1, Index: make([]uint32, 3*4_000_001), Pos: make([]uint16, 3)}),
+		"too many":          encode(t, &Mesh{Size: [3]float32{1, 1, 1}, Max: 1, Index: make([]uint32, 3*6_000_001), Pos: make([]uint16, 3)}),
 		// 2^32-1 of both: the length must not wrap.
 		"huge counts": append([]byte{255, 255, 255, 255, 255, 255, 255, 255}, good[8:]...),
 	} {
@@ -89,10 +89,10 @@ func TestDecodeRefuses(t *testing.T) {
 	}
 }
 
-func TestDecodeAcceptsFourMillion(t *testing.T) {
-	m, err := Decode(encode(t, &Mesh{Size: [3]float32{1, 1, 1}, Max: 1, Index: make([]uint32, 3*4_000_000), Pos: make([]uint16, 3)}))
+func TestDecodeAcceptsSixMillion(t *testing.T) {
+	m, err := Decode(encode(t, &Mesh{Size: [3]float32{1, 1, 1}, Max: 1, Index: make([]uint32, 3*6_000_000), Pos: make([]uint16, 3)}))
 	require.NoError(t, err)
-	assert.Len(t, m.Index, 12_000_000)
+	assert.Len(t, m.Index, 18_000_000)
 }
 
 func TestCubeEdges(t *testing.T) {
