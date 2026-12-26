@@ -1,0 +1,205 @@
+// Package library follows each account's folder of designs and keeps the index in step with it.
+package library
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/deweysasser/freecad-librarian/internal/fcstd"
+	"github.com/deweysasser/freecad-librarian/internal/store"
+)
+
+// pace says how long to wait for what.
+type pace struct {
+	settle   time.Duration // how long a file must be still before it is read
+	patience time.Duration // how long files that keep changing may hold up the others
+	debounce time.Duration // from an event to a look at the folder
+	retry    time.Duration // from a problem to the next look
+	rescan   time.Duration // in case an event was missed
+	accounts time.Duration // between looks for new accounts
+}
+
+var usual = pace{
+	settle:   5 * time.Second,
+	patience: time.Minute,
+	debounce: 500 * time.Millisecond,
+	retry:    time.Minute,
+	rescan:   10 * time.Minute,
+	accounts: 5 * time.Second,
+}
+
+// Library follows the folders of all accounts, each on its own, so that trouble with one does
+// not hold up another.
+type Library struct {
+	root    string
+	st      *store.Store
+	log     zerolog.Logger
+	pace    pace
+	changed chan string
+	notes   chan string // from followers, for deliver
+	warned  sync.Once   // that not everything can be watched
+
+	// For tests.
+	deaf    bool              // to events
+	reading func(path string) // called while a file is open to be read
+
+	mu        sync.Mutex
+	followers map[string]*follower // by account ID
+}
+
+// New prepares to follow the folders in root. Nothing happens before Run.
+func New(root string, st *store.Store, log zerolog.Logger) *Library {
+	return &Library{
+		root:      root,
+		st:        st,
+		log:       log,
+		pace:      usual,
+		changed:   make(chan string),
+		notes:     make(chan string),
+		followers: map[string]*follower{},
+	}
+}
+
+// Run keeps the index in step with the folders until ctx ends, and then returns nil. An account
+// that is created meanwhile is followed too. Call it once.
+func (l *Library) Run(ctx context.Context) error {
+	var running sync.WaitGroup
+	defer running.Wait()
+	running.Go(func() { l.deliver(ctx) })
+	tick := time.NewTicker(l.pace.accounts)
+	defer tick.Stop()
+	for {
+		if err := l.follow(ctx, &running); err != nil && ctx.Err() == nil {
+			l.log.Err(err).Msg("Can't list the accounts to follow")
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+	}
+}
+
+// follow starts a follower for each account that has none, or whose folder is another now.
+func (l *Library) follow(ctx context.Context, running *sync.WaitGroup) error {
+	accounts, err := l.st.Accounts(ctx)
+	if err != nil {
+		return err
+	}
+	for _, a := range accounts {
+		l.mu.Lock()
+		old := l.followers[a.ID]
+		l.mu.Unlock()
+		if old != nil {
+			if old.account.Dir == a.Dir {
+				continue
+			}
+			old.stop()
+			<-old.done
+		}
+		f := newFollower(l, a)
+		ctx, stop := context.WithCancel(ctx)
+		f.stop = stop
+		l.mu.Lock()
+		l.followers[a.ID] = f
+		l.mu.Unlock()
+		running.Go(func() { f.run(ctx) })
+	}
+	return nil
+}
+
+// Changed gives the ID of an account each time its index or its Problem has changed. Changes
+// that nobody has received yet are given once. It is for a single reader.
+func (l *Library) Changed() <-chan string { return l.changed }
+
+// deliver keeps notes for the reader of Changed, so that a slow one holds up nobody.
+func (l *Library) deliver(ctx context.Context) {
+	var waiting []string
+	for {
+		var out chan string
+		var first string
+		if len(waiting) > 0 {
+			out, first = l.changed, waiting[0]
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-l.notes:
+			if !slices.Contains(waiting, id) {
+				waiting = append(waiting, id)
+			}
+		case out <- first:
+			waiting = waiting[1:]
+		}
+	}
+}
+
+// Folder opens an account's folder. Close it after use.
+func (l *Library) Folder(a store.Account) (*os.Root, error) {
+	root, err := os.OpenRoot(l.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	dir := path.Clean(a.Dir)
+	want, err := fcstd.Lstat(root, dir)
+	if err != nil {
+		return nil, err
+	}
+	refused := &fs.PathError{Op: "open", Path: dir, Err: errors.New("not a folder, or behind a symlink")}
+	// "." would be everyone's files.
+	if dir == "." || !filepath.IsLocal(dir) || !want.IsDir() {
+		return nil, refused
+	}
+	folder, err := root.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	if got, err := folder.Stat("."); err != nil || !os.SameFile(got, want) {
+		_ = folder.Close()
+		return nil, refused
+	}
+	return folder, nil
+}
+
+// Open opens a file of an account for reading. It refuses a path with a symlink in any part.
+// It does not ask who wants it: take the path from what the store shows that person.
+func (l *Library) Open(a store.Account, path string) (*os.File, error) {
+	folder, err := l.Folder(a)
+	if err != nil {
+		return nil, err
+	}
+	defer folder.Close()
+	return fcstd.Open(folder, path)
+}
+
+// Problem says, for its owner, why an account's index is held or lacks some files, or "".
+func (l *Library) Problem(account string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if f := l.followers[account]; f != nil {
+		return f.problem
+	}
+	return ""
+}
+
+// AcceptEmpty lets the index of an account become empty, once, if it is held at this moment
+// because the folder is. Otherwise it does nothing: a permission kept for later could let a
+// missing disk empty the index.
+func (l *Library) AcceptEmpty(account string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if f := l.followers[account]; f != nil && f.problem == problemEmpty {
+		f.acceptEmpty = true
+		f.wake()
+	}
+}

@@ -4,6 +4,7 @@ go 1.27.0
 
 require (
 	github.com/alecthomas/kong v1.14.0
+	github.com/fsnotify/fsnotify v1.9.0
 	github.com/mattn/go-colorable v0.1.14
 	github.com/rs/zerolog v1.34.0
 	github.com/stretchr/testify v1.11.1

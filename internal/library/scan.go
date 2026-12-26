@@ -1,0 +1,502 @@
+package library
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+
+	"github.com/deweysasser/freecad-librarian/internal/fcstd"
+	"github.com/deweysasser/freecad-librarian/internal/store"
+)
+
+const (
+	maxFile  = 200 << 20 // the largest file that is indexed
+	maxText  = 20_000    // how much of a note can be searched, in bytes
+	maxFiles = 20_000    // in one index; matching the names of many more takes minutes
+	maxNames = 1_000_000 // looked at in one folder and those in it
+	maxDepth = 100       // of folders in folders
+)
+
+const (
+	problemMissing = "Your folder can't be read. The list is kept as it was until the folder is back."
+	problemEmpty   = "Your folder is empty. The list is kept as it was, in case the files are only missing for now. If you removed them all, ask the operator to accept that."
+	problemMany    = "Your folder has too many files. The list is kept as it was."
+	problemIndex   = "The list could not be brought up to date. This is tried again every minute."
+)
+
+var (
+	errTooMany = errors.New("too many files")
+	errMoving  = errors.New("the file is changing")
+)
+
+// stat is what tells whether a file has changed.
+type stat struct{ size, modified int64 }
+
+func statOf(size int64, modified time.Time) stat { return stat{size, modified.UnixNano()} }
+
+// file is a file as it was when it was last still.
+type file struct {
+	store.Entry
+	reread bool // it is from an earlier run, which leaves out a note's text
+}
+
+// follower keeps one account's index in step with its folder. Only run uses it, except for the
+// last few fields.
+type follower struct {
+	l       *Library
+	account store.Account
+
+	known     map[string]file      // what the index has, or gets when all files are still; nil before the first look
+	seen      map[string]stat      // the files at the last look
+	since     map[string]time.Time // when a file that is not still yet, or not gone for long enough, was first seen so
+	unsettled time.Time            // when since was last empty, or the index last changed without waiting for it
+	looked    time.Duration        // how long the last look took
+
+	watcher *fsnotify.Watcher // nil without events
+	watched map[string]bool
+
+	stop  context.CancelFunc
+	done  chan struct{}
+	woken chan struct{}
+
+	problem     string // guarded by l.mu
+	acceptEmpty bool   // guarded by l.mu
+}
+
+func newFollower(l *Library, a store.Account) *follower {
+	return &follower{l: l, account: a, since: map[string]time.Time{}, done: make(chan struct{}), woken: make(chan struct{}, 1)}
+}
+
+// scan looks at the folder once, and brings the index up to date if the files are still. It
+// returns when to look again.
+//
+// The index changes only when every change in the folder has settled, as the store decides from
+// what moves together who may see it. When something never settles, the rest is indexed after
+// pace.patience, and then that often; what is not still keeps its place in the index, or waits.
+func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
+	pace := f.l.pace
+	if f.known == nil {
+		if err := f.load(ctx); err != nil {
+			return f.hold(ctx, problemIndex, err)
+		}
+	}
+	folder, err := f.l.Folder(f.account)
+	if err != nil {
+		return f.hold(ctx, problemMissing, err)
+	}
+	defer folder.Close()
+	start := time.Now()
+	s, err := f.look(ctx, folder)
+	f.looked = time.Since(start)
+	if errors.Is(err, errTooMany) {
+		return f.hold(ctx, problemMany, err)
+	}
+	if err != nil {
+		return f.hold(ctx, problemMissing, err)
+	}
+	next := pace.rescan
+	if f.watcher != nil && f.unwatch(s.watched) {
+		next = pace.debounce
+	}
+
+	f.compare(s, now)
+	if f.waits(now) {
+		return min(next, f.wait(now))
+	}
+	entries, unread, err := f.read(ctx, folder, now)
+	if err != nil {
+		return next // ctx has ended
+	}
+	if f.waits(now) { // something changed while it was read
+		return min(next, f.wait(now))
+	}
+	if len(entries) == 0 {
+		if held, err := f.holdsEmpty(ctx); err != nil {
+			return f.hold(ctx, problemIndex, err)
+		} else if held {
+			return f.hold(ctx, problemEmpty, nil)
+		}
+	}
+	changed, err := f.l.st.Replace(ctx, f.account.ID, entries)
+	if err != nil {
+		return f.hold(ctx, problemIndex, err)
+	}
+	if changed {
+		f.l.log.Info().Str("account", f.account.ID).Int("files", len(entries)).Dur("took", time.Since(start)).Msg("Indexed")
+		f.note(ctx)
+	}
+	for p := range f.known {
+		if _, there := f.seen[p]; !there && f.since[p].IsZero() {
+			delete(f.known, p)
+		}
+	}
+	var problems []string
+	if unread += len(s.unread); unread > 0 {
+		problems = append(problems, fmt.Sprintf("%d of your files or folders can't be read. What was known of them is kept.", unread))
+	}
+	if s.large > 0 {
+		problems = append(problems, fmt.Sprintf("%d of your files are larger than %d MB and are not listed.", s.large, maxFile>>20))
+	}
+	f.setProblem(ctx, strings.Join(problems, " "), nil)
+	if len(f.since) > 0 {
+		f.unsettled = now
+		return min(next, f.wait(now))
+	}
+	return next
+}
+
+// load starts from the index of an earlier run, so that nothing unchanged is read or waited for.
+func (f *follower) load(ctx context.Context) error {
+	entries, err := f.l.st.Entries(ctx, f.account.ID)
+	if err != nil {
+		return err
+	}
+	f.known, f.seen = map[string]file{}, map[string]stat{}
+	for _, e := range entries {
+		f.known[e.Path] = file{e, e.Kind == store.KindNote}
+		f.seen[e.Path] = statOf(e.Size, e.ModTime)
+	}
+	return nil
+}
+
+// sighting is what one look at a folder finds.
+type sighting struct {
+	files   map[string]stat
+	unread  map[string]bool // folders
+	large   int             // files left out
+	watched map[string]bool
+}
+
+// look finds every file that belongs in the index, without reading any.
+func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error) {
+	s := &sighting{files: map[string]stat{}, unread: map[string]bool{}, watched: map[string]bool{}}
+	names := 0
+	for dirs := []string{"."}; len(dirs) > 0; {
+		dir := dirs[len(dirs)-1]
+		dirs = dirs[:len(dirs)-1]
+		f.watch(dir, s.watched) // first, so that nothing falls between looking and watching
+		err := readDir(folder, dir, func(d fs.DirEntry) error {
+			if names++; names > maxNames {
+				return errTooMany
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			p := path.Join(dir, d.Name())
+			_, wanted := kindOf(d.Name())
+			switch {
+			case d.IsDir() && !ignored(d.Name()):
+				if strings.Count(p, "/") >= maxDepth {
+					s.unread[p] = true
+				} else {
+					dirs = append(dirs, p)
+				}
+			case d.Type().IsRegular() && wanted:
+				info, err := folder.Lstat(p)
+				if errors.Is(err, fs.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if info.Size() > maxFile {
+					s.large++
+					return nil
+				}
+				if len(s.files) == maxFiles {
+					return errTooMany
+				}
+				s.files[p] = statOf(info.Size(), info.ModTime())
+			}
+			return nil
+		})
+		switch {
+		case err == nil:
+		case dir == "." || errors.Is(err, errTooMany) || ctx.Err() != nil:
+			return nil, err
+		case !errors.Is(err, fs.ErrNotExist):
+			s.unread[dir] = true
+		}
+	}
+	return s, nil
+}
+
+// readDir calls each for everything in a folder. It holds only a part of a large one in memory.
+func readDir(folder *os.Root, dir string, each func(fs.DirEntry) error) error {
+	want, err := fcstd.Lstat(folder, dir)
+	if err != nil {
+		return err
+	}
+	d, err := folder.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if got, err := d.Stat(); err != nil || !os.SameFile(got, want) {
+		return errMoving
+	}
+	for {
+		some, err := d.ReadDir(1000)
+		for _, e := range some {
+			if err := each(e); err != nil {
+				return err
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// ignored are names that no file or folder in an index has.
+func ignored(name string) bool {
+	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "~syncthing~") ||
+		strings.EqualFold(path.Ext(name), ".FCBak")
+}
+
+// kindOf tells what a file is by its name, and whether it belongs in the index at all.
+func kindOf(name string) (kind string, ok bool) {
+	if ignored(name) {
+		return "", false
+	}
+	switch strings.ToLower(path.Ext(name)) {
+	case ".fcstd":
+		kind = store.KindDesign
+	case ".3mf", ".stl", ".step", ".stp":
+		kind = store.KindExport
+	case ".md":
+		kind = store.KindNote
+	default:
+		return "", false
+	}
+	if strings.Contains(name, ".sync-conflict-") {
+		kind = store.KindConflict
+	}
+	return kind, true
+}
+
+// compare finds what has changed since the last look, and what has been still for long enough.
+func (f *follower) compare(s *sighting, now time.Time) {
+	for p, was := range f.seen {
+		if _, there := s.files[p]; there {
+			continue
+		}
+		if s.hides(p) {
+			s.files[p] = was
+			continue
+		}
+		f.since[p] = now
+	}
+	for p, is := range s.files {
+		if was, there := f.seen[p]; !there || was != is {
+			f.since[p] = now
+		}
+	}
+	f.seen = s.files
+	for p, t := range f.since {
+		if now.Sub(t) >= f.l.pace.settle {
+			delete(f.since, p)
+		}
+	}
+	if len(f.since) == 0 {
+		f.unsettled = time.Time{}
+	}
+}
+
+// hides tells whether a path is in a folder that could not be read.
+func (s *sighting) hides(p string) bool {
+	for len(s.unread) > 0 && p != "." {
+		p = path.Dir(p)
+		if s.unread[p] {
+			return true
+		}
+	}
+	return false
+}
+
+// waits tells whether the index should wait for files to become still.
+func (f *follower) waits(now time.Time) bool {
+	if len(f.since) == 0 {
+		return false
+	}
+	if f.unsettled.IsZero() {
+		f.unsettled = now
+	}
+	return now.Sub(f.unsettled) < f.l.pace.patience
+}
+
+// wait is how long until every file may be still, or patience ends.
+func (f *follower) wait(now time.Time) time.Duration {
+	var last time.Time
+	for _, t := range f.since {
+		if t.After(last) {
+			last = t
+		}
+	}
+	return min(last.Add(f.l.pace.settle).Sub(now), f.unsettled.Add(f.l.pace.patience).Sub(now))
+}
+
+// read gives the entries for the index. It reads the files that are new or have changed, once
+// they are still. unread counts those that it can't.
+func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (entries []store.Entry, unread int, err error) {
+	for p, is := range f.seen {
+		_, moving := f.since[p]
+		was, known := f.known[p]
+		if !moving && (!known || was.reread || statOf(was.Size, was.ModTime) != is) {
+			e, err := f.readFile(ctx, folder, p, is)
+			switch {
+			case ctx.Err() != nil:
+				return nil, 0, ctx.Err()
+			case err == nil:
+				was, known = file{Entry: e}, true
+				f.known[p] = was
+			case errors.Is(err, errMoving) || errors.Is(err, fs.ErrNotExist):
+				f.since[p] = now
+			default:
+				unread++
+			}
+		}
+		if known {
+			entries = append(entries, was.Entry)
+		}
+	}
+	for p, was := range f.known {
+		if _, there := f.seen[p]; there {
+			continue
+		}
+		if _, moving := f.since[p]; moving {
+			entries = append(entries, was.Entry)
+		}
+	}
+	return entries, unread, nil
+}
+
+// readFile reads a file, unless it is not, or does not stay, as it was seen.
+func (f *follower) readFile(ctx context.Context, folder *os.Root, p string, seen stat) (store.Entry, error) {
+	r, err := fcstd.Open(folder, p)
+	if err != nil {
+		return store.Entry{}, err
+	}
+	defer r.Close()
+	if f.l.reading != nil {
+		f.l.reading(p)
+	}
+	kind, _ := kindOf(path.Base(p))
+	hash := sha256.New()
+	var text strings.Builder
+	var to io.Writer = hash
+	if kind == store.KindNote {
+		to = io.MultiWriter(hash, &head{&text, maxText})
+	}
+	n, err := io.Copy(to, io.LimitReader(untilDone{ctx, r}, seen.size+1))
+	if err != nil {
+		return store.Entry{}, err
+	}
+	info, err := r.Stat()
+	if err != nil {
+		return store.Entry{}, err
+	}
+	if n != seen.size || statOf(info.Size(), info.ModTime()) != seen {
+		return store.Entry{}, errMoving
+	}
+	return store.Entry{
+		Path: p, Size: n, ModTime: info.ModTime(), SHA256: hex.EncodeToString(hash.Sum(nil)), Kind: kind, Text: text.String(),
+	}, nil
+}
+
+// head keeps the first bytes written to it.
+type head struct {
+	to   *strings.Builder
+	left int
+}
+
+func (h *head) Write(p []byte) (int, error) {
+	n := min(len(p), h.left)
+	h.left -= n
+	h.to.Write(p[:n])
+	return len(p), nil
+}
+
+// untilDone reads until its context ends.
+type untilDone struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (u untilDone) Read(p []byte) (int, error) {
+	if err := u.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return u.r.Read(p)
+}
+
+// holdsEmpty tells whether an empty folder must not empty the index. It asks the store, as
+// another program may have emptied the index for the operator.
+func (f *follower) holdsEmpty(ctx context.Context) (bool, error) {
+	f.l.mu.Lock()
+	accepted := f.acceptEmpty
+	f.l.mu.Unlock()
+	if accepted {
+		return false, nil
+	}
+	had, err := f.l.st.Entries(ctx, f.account.ID)
+	return len(had) > 0, err
+}
+
+// hold leaves the index as it is, and says why.
+func (f *follower) hold(ctx context.Context, problem string, err error) time.Duration {
+	if ctx.Err() == nil {
+		f.setProblem(ctx, problem, err)
+	}
+	return f.l.pace.retry
+}
+
+func (f *follower) setProblem(ctx context.Context, problem string, err error) {
+	f.l.mu.Lock()
+	was := f.problem
+	f.problem = problem
+	if problem != problemEmpty {
+		f.acceptEmpty = false
+	}
+	f.l.mu.Unlock()
+	if was == problem {
+		return
+	}
+	if problem == "" {
+		f.l.log.Info().Str("account", f.account.ID).Msg("The folder is well again")
+	} else {
+		f.l.log.Warn().Str("account", f.account.ID).AnErr("cause", cause(err)).Msg(problem)
+	}
+	f.note(ctx)
+}
+
+// note tells the reader of Changed.
+func (f *follower) note(ctx context.Context) {
+	select {
+	case f.l.notes <- f.account.ID:
+	case <-ctx.Done():
+	}
+}
+
+// cause is an error without the path it is about, which does not belong in a log.
+func cause(err error) error {
+	var p *fs.PathError
+	if errors.As(err, &p) {
+		return p.Err
+	}
+	return err
+}
