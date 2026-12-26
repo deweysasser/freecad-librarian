@@ -1,0 +1,425 @@
+package store
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/deweysasser/freecad-librarian/internal/names"
+)
+
+// visible is the rule for who may see what. It holds for a design d and the account :viewer:
+// their own designs, and those others have made public. A disabled account sees nothing and
+// shows nothing, and an unknown or empty one sees nothing.
+const visible = `(d.vanished IS NULL
+	AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = :viewer AND a.disabled = 0)
+	AND (d.account = :viewer
+		OR EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag = '` + Public + `')
+		AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = d.account AND a.disabled = 0)))`
+
+// visibleFile is the same rule for a file f of design d. Exports and notes are matched to
+// designs by name, so others see only those in the design's own folder that can belong to no
+// other design.
+const visibleFile = `(` + visible + ` AND f.design = d.id
+	AND (d.account = :viewer
+		OR f.folder = d.folder AND f.owner_only = 0
+		AND f.kind IN ('` + KindDesign + `', '` + KindExport + `', '` + KindNote + `')))`
+
+// Scopes for Query and the counts. An empty scope is both.
+const (
+	ScopeMine   = "mine"
+	ScopeShared = "shared" // other people's public designs
+)
+
+// Orders for Query.
+const (
+	SortRecent = "recent" // last saved first; the default
+	SortName   = "name"
+)
+
+const (
+	defaultLimit = 100
+	maxLimit     = 500
+	maxTerms     = 20 // words, and tags, in one query
+)
+
+// ErrBadQuery means a query has an unknown scope or order, a bad cursor or too many terms.
+var ErrBadQuery = errors.New("bad query")
+
+// Viewer is who is asking.
+type Viewer struct{ Account string }
+
+// Query narrows a search. A design must match all of it.
+type Query struct {
+	Words  []string // each is in the name, a file's name, a note or a tag
+	Tags   []string // Untagged finds designs without any
+	Folder string   // exactly this one; "" is all, "." the top one
+	Scope  string
+	Sort   string
+	Cursor string // Page.Next of the page before
+	Limit  int
+}
+
+// Page is a part of a search's result.
+type Page struct {
+	Designs []Card
+	Total   int    // designs on all pages
+	Next    string // Cursor for the next page, "" on the last
+}
+
+// Card is a design in a list.
+type Card struct {
+	ID       string
+	Owner    string // name, for show
+	Mine     bool
+	Folder   string
+	Name     string // empty for a file called just "v2"
+	Tags     []string
+	Modified time.Time // when any version was last saved
+	Stale    bool      // an older version was saved after the current one
+	Versions int
+	Current  File
+}
+
+// Design is a design with all its files that the viewer may see.
+type Design struct {
+	Card
+	Versions     []File // newest version first
+	Exports      []File
+	LooseExports []File // of a version that is gone
+	Notes        []File
+	Conflicts    []File   // owner only
+	OldTags      []string // owner only: tags of a vanished design that had one of these files
+}
+
+// File is one file of a design.
+type File struct {
+	ID      string
+	Account string `json:"-"` // the owner's ID
+	Design  string
+	Path    string // in the owner's directory
+	Kind    string
+	Size    int64
+	ModTime time.Time
+	SHA256  string
+	Version string // "v5"; only on versions
+	Current bool   // it is the design's highest version
+	From    string // ID of the version an export or note belongs to
+}
+
+const fileColumns = `f.id, f.account, f.design, f.path, f.kind, f.size, f.modified, f.sha256, f.current, ifnull(f.made_from, '')`
+
+// into is where the values of fileColumns go. Call done after scanning.
+func (f *File) into() (dest []any, done func()) {
+	var modified int64
+	return []any{&f.ID, &f.Account, &f.Design, &f.Path, &f.Kind, &f.Size, &modified, &f.SHA256, &f.Current, &f.From}, func() {
+		f.ModTime = fromNanos(modified)
+		if f.Kind == KindDesign {
+			_, v := names.Split(stem(f.Path))
+			f.Version = v.Label
+		}
+	}
+}
+
+func scanFile(rows *sql.Rows) (f File, err error) {
+	dest, done := f.into()
+	err = rows.Scan(dest...)
+	done()
+	return f, err
+}
+
+const cardColumns = `d.id, d.account = :viewer, d.folder, d.key, d.name, d.modified, d.stale,
+	(SELECT name FROM accounts a WHERE a.id = d.account),
+	(SELECT ifnull(group_concat(tag, ' '), '') FROM tags t WHERE t.design = d.id),
+	(SELECT count(*) FROM files f WHERE f.kind = '` + KindDesign + `' AND ` + visibleFile + `), ` + fileColumns
+
+// cardTables has one row for each design, as every design has one current version.
+const cardTables = ` FROM designs d JOIN files f ON f.design = d.id AND f.current = 1 `
+
+type cardRow struct {
+	Card
+	key string
+}
+
+func scanCard(rows *sql.Rows) (c cardRow, err error) {
+	var modified int64
+	var tags string
+	dest, done := c.Current.into()
+	err = rows.Scan(append([]any{&c.ID, &c.Mine, &c.Folder, &c.key, &c.Name, &modified, &c.Stale, &c.Owner, &tags, &c.Card.Versions}, dest...)...)
+	done()
+	c.Modified = fromNanos(modified)
+	c.Tags = strings.Fields(tags) // no tag has a space
+	slices.Sort(c.Tags)
+	return c, err
+}
+
+// filter is a WHERE clause and its arguments. It always starts from visible.
+type filter struct {
+	where string
+	args  []any
+}
+
+func (v Viewer) filter(scope string) (*filter, error) {
+	f := &filter{where: ` WHERE ` + visible, args: []any{sql.Named("viewer", v.Account)}}
+	switch scope {
+	case "":
+	case ScopeMine:
+		f.where += ` AND d.account = :viewer`
+	case ScopeShared:
+		f.where += ` AND d.account <> :viewer`
+	default:
+		return nil, ErrBadQuery
+	}
+	return f, nil
+}
+
+// and adds a condition, in which each %s stands for the value.
+func (f *filter) and(condition string, value any) {
+	name := fmt.Sprintf("p%d", len(f.args))
+	f.where += ` AND (` + strings.ReplaceAll(condition, "%s", ":"+name) + `)`
+	f.args = append(f.args, sql.Named(name, value))
+}
+
+// cursor is the last design of a page.
+type cursor struct {
+	Sort     string
+	Modified int64
+	Key      []byte // not a string, since JSON would change one that is not UTF-8
+	ID       string
+}
+
+// Search lists the designs that v may see and that match q.
+func (s *Store) Search(ctx context.Context, v Viewer, q Query) (Page, error) {
+	f, err := v.filter(q.Scope)
+	if err != nil {
+		return Page{}, err
+	}
+	if len(q.Words) > maxTerms || len(q.Tags) > maxTerms {
+		return Page{}, ErrBadQuery
+	}
+	for _, word := range q.Words {
+		// instr has no wildcards. Only files that v may see can match.
+		f.and(`instr(d.key, %s)
+			OR EXISTS (SELECT 1 FROM tags t WHERE t.design = d.id AND instr(t.tag, %s))
+			OR EXISTS (SELECT 1 FROM files f WHERE instr(f.search, %s) AND `+visibleFile+`)`, names.Key(word))
+	}
+	for _, tag := range q.Tags {
+		if tag == Untagged {
+			f.where += ` AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.design = d.id)`
+			continue
+		}
+		f.and(`EXISTS (SELECT 1 FROM tags t WHERE t.design = d.id AND t.tag = %s)`, strings.ToLower(tag))
+	}
+	if q.Folder != "" {
+		f.and(`d.folder = %s`, q.Folder)
+	}
+	order := cmp.Or(q.Sort, SortRecent)
+	if order != SortRecent && order != SortName {
+		return Page{}, ErrBadQuery
+	}
+	limit := defaultLimit
+	if q.Limit > 0 {
+		limit = min(q.Limit, maxLimit)
+	}
+
+	var page Page
+	err = s.read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM designs d`+f.where, f.args...).Scan(&page.Total); err != nil {
+			return err
+		}
+		if q.Cursor != "" {
+			var c cursor
+			raw, err := base64.RawURLEncoding.DecodeString(q.Cursor)
+			if err != nil || json.Unmarshal(raw, &c) != nil || c.Sort != order {
+				return ErrBadQuery
+			}
+			f.args = append(f.args, sql.Named("id", c.ID))
+			if order == SortName {
+				f.and(`(d.key, d.id) > (%s, :id)`, string(c.Key))
+			} else {
+				f.and(`(d.modified, d.id) < (%s, :id)`, c.Modified)
+			}
+		}
+		by := ` ORDER BY d.modified DESC, d.id DESC`
+		if order == SortName {
+			by = ` ORDER BY d.key, d.id`
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT `+cardColumns+cardTables+f.where+by+fmt.Sprintf(` LIMIT %d`, limit+1), f.args...)
+		cards, err := collect(rows, err, scanCard)
+		if err != nil {
+			return err
+		}
+		if len(cards) > limit {
+			cards = cards[:limit]
+			last := cards[limit-1]
+			raw, err := json.Marshal(cursor{Sort: order, Modified: nanos(last.Modified), Key: []byte(last.key), ID: last.ID})
+			if err != nil {
+				return err
+			}
+			page.Next = base64.RawURLEncoding.EncodeToString(raw)
+		}
+		for _, c := range cards {
+			page.Designs = append(page.Designs, c.Card)
+		}
+		return nil
+	})
+	if err != nil {
+		return Page{}, err
+	}
+	return page, nil
+}
+
+// Design is one design, or ErrNotFound if v may not see it.
+func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error) {
+	var d Design
+	err := s.read(ctx, func(tx *sql.Tx) error {
+		f, err := v.filter("")
+		if err != nil {
+			return err
+		}
+		f.and(`d.id = %s`, id)
+		rows, err := tx.QueryContext(ctx, `SELECT `+cardColumns+cardTables+f.where, f.args...)
+		cards, err := collect(rows, err, scanCard)
+		if err != nil {
+			return err
+		}
+		if len(cards) == 0 {
+			return ErrNotFound
+		}
+		d.Card = cards[0].Card
+
+		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns+` FROM designs d JOIN files f ON `+visibleFile+f.where+` ORDER BY f.path`, f.args...)
+		files, err := collect(rows, err, scanFile)
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
+			list := &d.Exports
+			switch {
+			case f.Kind == KindDesign:
+				list = &d.Versions
+			case f.Kind == KindNote:
+				list = &d.Notes
+			case f.Kind == KindConflict:
+				list = &d.Conflicts
+			case f.From == "":
+				list = &d.LooseExports
+			}
+			*list = append(*list, f)
+		}
+		slices.SortStableFunc(d.Versions, func(a, b File) int {
+			return newestFirst(stem(a.Path), stem(b.Path), a.ModTime, b.ModTime)
+		})
+		// For the owner only. Vanished designs are hidden from everything else, and lost Public as they went.
+		f.args = append(f.args, sql.Named("since", nanos(s.Now().Add(-keep))))
+		rows, err = tx.QueryContext(ctx, `
+			SELECT DISTINCT t.tag
+			FROM designs d
+			JOIN files f ON f.design = d.id AND f.kind = '`+KindDesign+`'
+			JOIN vanished_versions gone ON gone.sha256 = f.sha256
+			JOIN designs old ON old.id = gone.design AND old.account = d.account AND old.vanished >= :since
+			JOIN tags t ON t.design = old.id`+f.where+` AND d.account = :viewer
+				AND NOT EXISTS (SELECT 1 FROM tags has WHERE has.design = d.id AND has.tag = t.tag)
+			ORDER BY t.tag`, f.args...)
+		d.OldTags, err = collect(rows, err, scanString)
+		return err
+	})
+	if err != nil {
+		return Design{}, err
+	}
+	return d, nil
+}
+
+// File is one file, or ErrNotFound if v may not see it.
+func (s *Store) File(ctx context.Context, v Viewer, id string) (File, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns+` FROM files f JOIN designs d ON `+visibleFile+` WHERE f.id = :id`,
+		sql.Named("viewer", v.Account), sql.Named("id", id))
+	files, err := collect(rows, err, scanFile)
+	if err != nil {
+		return File{}, err
+	}
+	if len(files) == 0 {
+		return File{}, ErrNotFound
+	}
+	return files[0], nil
+}
+
+// TagCount is a tag, or Untagged, and how many designs have it.
+type TagCount struct {
+	Tag   string
+	Count int
+}
+
+// Tags counts the tags of the designs that v may see.
+func (s *Store) Tags(ctx context.Context, v Viewer, scope string) ([]TagCount, error) {
+	f, err := v.filter(scope)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT ifnull(t.tag, ''), count(*)
+		FROM designs d LEFT JOIN tags t ON t.design = d.id`+f.where+` GROUP BY t.tag ORDER BY t.tag`, f.args...)
+	return collect(rows, err, func(rows *sql.Rows) (c TagCount, err error) {
+		err = rows.Scan(&c.Tag, &c.Count)
+		return c, err
+	})
+}
+
+// FolderCount is a folder, "." for the top one, and how many designs are right in it.
+type FolderCount struct {
+	Folder string
+	Count  int
+}
+
+// Folders counts the designs that v may see in each folder.
+func (s *Store) Folders(ctx context.Context, v Viewer, scope string) ([]FolderCount, error) {
+	f, err := v.filter(scope)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT d.folder, count(*) FROM designs d`+f.where+` GROUP BY d.folder ORDER BY d.folder`, f.args...)
+	return collect(rows, err, func(rows *sql.Rows) (c FolderCount, err error) {
+		err = rows.Scan(&c.Folder, &c.Count)
+		return c, err
+	})
+}
+
+// Versions lists every version of every design whose account is not disabled, for the
+// converter: current versions first, and the last saved first. It asks nobody's permission,
+// so nothing from it may go into an answer to a request.
+func (s *Store) Versions(ctx context.Context) ([]File, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns+`
+		FROM files f JOIN accounts a ON a.id = f.account AND a.disabled = 0
+		WHERE f.kind = '`+KindDesign+`' ORDER BY f.current DESC, f.modified DESC, f.id`)
+	return collect(rows, err, scanFile)
+}
+
+// mustOwn is ErrNotFound unless account owns a design that it can see.
+func mustOwn(ctx context.Context, tx *sql.Tx, account, design string) error {
+	f, err := Viewer{account}.filter(ScopeMine)
+	if err != nil {
+		return err
+	}
+	f.and(`d.id = %s`, design)
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM designs d`+f.where, f.args...).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// stem is a file's name without its extension.
+func stem(p string) string {
+	base := path.Base(p)
+	return strings.TrimSuffix(base, path.Ext(base))
+}

@@ -1,0 +1,71 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"regexp"
+	"strings"
+)
+
+// Public is the one tag with a meaning: everyone who can sign in may see the design.
+const Public = "public"
+
+// Untagged stands for having no tags, in a Query and a TagCount. No tag is empty.
+const Untagged = ""
+
+// maxTags is how many tags a design can have.
+const maxTags = 50
+
+var (
+	ErrBadTag      = errors.New("a tag is 1 to 50 letters a-z, digits and - _ . : /")
+	ErrTooManyTags = errors.New("a design can have at most 50 tags")
+)
+
+var tagPattern = regexp.MustCompile(`^[a-z0-9_.:/-]{1,50}$`)
+
+func normalTag(tag string) (string, error) {
+	tag = strings.ToLower(tag)
+	if !tagPattern.MatchString(tag) {
+		return "", ErrBadTag
+	}
+	return tag, nil
+}
+
+// AddTag tags one of account's own designs. Adding a tag it has does nothing.
+func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
+	return s.changeTag(ctx, account, design, tag, func(tx *sql.Tx, tag string) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tags (design, tag) VALUES (?, ?) ON CONFLICT DO NOTHING`, design, tag); err != nil {
+			return err
+		}
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM tags WHERE design = ?`, design).Scan(&n); err != nil {
+			return err
+		}
+		if n > maxTags {
+			return ErrTooManyTags
+		}
+		return nil
+	})
+}
+
+// RemoveTag takes a tag off one of account's own designs. Removing one it lacks does nothing.
+func (s *Store) RemoveTag(ctx context.Context, account, design, tag string) error {
+	return s.changeTag(ctx, account, design, tag, func(tx *sql.Tx, tag string) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE design = ? AND tag = ?`, design, tag)
+		return err
+	})
+}
+
+func (s *Store) changeTag(ctx context.Context, account, design, tag string, change func(*sql.Tx, string) error) error {
+	tag, err := normalTag(tag)
+	if err != nil {
+		return err
+	}
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := mustOwn(ctx, tx, account, design); err != nil {
+			return err
+		}
+		return change(tx, tag)
+	})
+}
