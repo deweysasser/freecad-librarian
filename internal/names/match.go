@@ -24,19 +24,21 @@ type candidate struct {
 }
 
 // MatchExport finds what an export or note belongs to among one library's versions. The
-// placement is a best guess, since names alone cannot always tell; OwnerOnly is what keeps a
-// wrong guess from showing a private file, as designs are shared one by one.
+// placement is a best guess, since names alone cannot always tell; OwnerOnly, decided apart
+// by ownerOnly, is what keeps a wrong guess from showing a private file, as designs are
+// shared one by one.
 //
 // The export belongs to the version with the longest stem it starts with, followed by nothing
 // or a "-": "Salt Jar v5-Lid" is from "Salt Jar v5". Failing that, it is Loose on the design its
 // name without the version starts with. A note must match a stem exactly. Among versions
 // with the same stem, the first in the export's own folder wins, else the first.
 //
-// A design names an export when the export, with or without its version, starts with the
-// design's name and goes no further into the same word. When a design with a longer name
-// names it than the one chosen above, the export goes to a version it starts with, if that
-// version's stem carries a version or is the longer design's, and else is Loose on the longer
-// design. OwnerOnly is set exactly when a longer design than the final one names it.
+// Two things override that guess. A design names an export when the export, with or without
+// its version, starts with the design's name and goes no further into the same word. When a
+// design with a longer name names it than the one chosen above, the export goes to a version
+// it starts with, if that version's stem carries a version or is the longer design's, and
+// else is Loose on the longer design. And a version's stem that the export starts with beats
+// a design that is named only once the export's version is removed.
 func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
 	stem := strings.TrimSuffix(Key(e.Stem), ".gcode") // "x.gcode.3mf" arrives as "x.gcode"
 	bare, _ := Split(stem)
@@ -72,7 +74,7 @@ func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
 	}
 	on := func(c *candidate) (Match, bool) {
 		item := c.item
-		return Match{DesignStem: &item, OwnerOnly: len(owner) > len(c.name)}, true
+		return Match{DesignStem: &item, OwnerOnly: ownerOnly(stem, c.name, all)}, true
 	}
 
 	found := longest(func(c candidate) bool { return stem == c.stem || !note && startsWith(stem, c.stem) })
@@ -89,21 +91,30 @@ func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
 		return Match{}, false
 	}
 	if len(owner) > len(chosen) {
+		chosen = owner
 		if c := longest(func(c candidate) bool { return (c.versioned || c.name == owner) && extends(stem, c.stem) }); c != nil {
 			return on(c)
 		}
-		return Match{Loose: owner}, true
-	}
-	if found != nil {
+	} else if found != nil {
 		return on(found)
 	}
-	return Match{Loose: loose}, true
+	if !extends(stem, chosen) { // named only once the version is removed
+		if c := longest(func(c candidate) bool { return c.versioned && extends(stem, c.stem) && !continues(stem[len(c.stem):]) }); c != nil {
+			return on(c)
+		}
+	}
+	return Match{Loose: chosen, OwnerOnly: ownerOnly(stem, chosen, all)}, true
 }
 
 // startsWith reports whether s is prefix, then "-" and anything, with spaces allowed between.
 func startsWith(s, prefix string) bool {
 	rest, ok := strings.CutPrefix(s, prefix)
 	return ok && strings.HasPrefix(strings.TrimLeftFunc(rest, unicode.IsSpace), "-")
+}
+
+// continues reports whether what follows a version is more of its number, as in "v2.1".
+func continues(rest string) bool {
+	return len(rest) > 1 && (rest[0] == '.' || rest[0] == '_') && rest[1] >= '0' && rest[1] <= '9'
 }
 
 // extends reports whether s is prefix, or goes on from it with something other than more of

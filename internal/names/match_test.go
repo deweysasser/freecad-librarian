@@ -2,7 +2,7 @@ package names
 
 import (
 	"math/rand/v2"
-	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -159,68 +159,131 @@ func TestMatchExportOwnerOnly(t *testing.T) {
 	}
 }
 
-// ownerOnly is the rule written a second way: a design with a longer name than the chosen
-// one also names the export.
-func ownerOnly(e, chosen string, versions []Item) bool {
-	stem := strings.TrimSuffix(Key(e), ".gcode")
-	bare, _ := Split(stem)
-	for _, v := range versions {
-		n, _ := Split(v.Stem)
-		if n = Key(n); len(n) <= len(chosen) {
-			continue
+// The names from both review findings, and the other cases sharing turns on.
+func TestMatchExportShared(t *testing.T) {
+	for _, c := range []struct {
+		versions  []string
+		stem      string
+		id, loose string
+		only      bool
+	}{
+		{versions: []string{"Jar", "Jar-Bigv1"}, stem: "Jar-Bigv1(1)", id: "Jar", only: true},
+		{versions: []string{"Jar", "Jar-Bigv1"}, stem: "Jar-Bigv7(1)", id: "Jar", only: true},
+		{versions: []string{"Jar v5", "Jar Lid v1"}, stem: "Jar v5 Lid", id: "Jar v5", only: true},
+		{versions: []string{"Jar v5", "Jar_Lid v1"}, stem: "Jar v5_Lid", id: "Jar v5", only: true},
+		{versions: []string{"Jar", "Jar Big v1"}, stem: "Jar-Big", id: "Jar", only: true},
+		{versions: []string{"Jar", "Jar-Big v1"}, stem: "Jar - Big v7", id: "Jar", only: true},
+		{versions: []string{"Box v3", "Box Lid v1"}, stem: "Box-Lid", loose: "box", only: true},
+		{versions: []string{"Jar v5", "Jar-Big Lid v1"}, stem: "Jar v5-Big_Lid", id: "Jar v5", only: true},
+		{versions: []string{"Caf\u00e9", "Cafe-Big"}, stem: "Caf\u00e9-Big", id: "Caf\u00e9", only: true},
+		{versions: []string{"Jar v1 v5", "Jar v5"}, stem: "Jar v5", id: "Jar v5", only: true},
+		{versions: []string{"Box v2", "Box 10"}, stem: "Box v2 10", id: "Box v2", only: true},
+		{versions: []string{"Rev", "Re"}, stem: "Rev2", loose: "re", only: true},
+		{versions: []string{"v2", "Jar"}, stem: "v2-Jar", id: "v2", only: true},
+		// A number set off from the version is part of the name: "Nut-2U" claims nothing of "Nut".
+		{versions: []string{"Nut-v3", "Nut-v4-2U"}, stem: "Nut-v3-Body", id: "Nut-v3"},
+		// "v2.1" is another version than "v2", not "v2" and more.
+		{versions: []string{"Spikes-v2", "Spikes-small v1"}, stem: "Spikes-v2.1-small", loose: "spikes-small"},
+		// A version is not part of a name: "Box 2" does not claim version 2 of "Box".
+		{versions: []string{"Box v2", "Box 2"}, stem: "Box v2", id: "Box v2"},
+		{versions: []string{"Jar", "Jar-Big"}, stem: "Jar-Big", id: "Jar-Big"},
+		{versions: []string{"Jar v5", "Jar-Big v1"}, stem: "Jar v5b-Lid", loose: "jar"},
+	} {
+		m, ok := MatchExport(Item{Stem: c.stem}, items(c.versions...), false)
+		assert.True(t, ok, "%q among %q", c.stem, c.versions)
+		id := ""
+		if m.DesignStem != nil {
+			id = m.DesignStem.ID
 		}
-		re := regexp.MustCompile(`^` + regexp.QuoteMeta(n) + `($|[^\p{L}\p{Nd}\p{M}])`)
-		if re.MatchString(stem) || re.MatchString(Key(bare)) {
-			return true
-		}
+		assert.Equal(t, c.id, id, "%q among %q", c.stem, c.versions)
+		assert.Equal(t, c.loose, m.Loose, "%q among %q", c.stem, c.versions)
+		assert.Equal(t, c.only, m.OwnerOnly, "%q among %q", c.stem, c.versions)
 	}
-	return false
 }
 
-// Any export of any library is on the longest design that names it, or is the owner's only.
-func TestMatchExportOwnerOnlyProperty(t *testing.T) {
-	parts := []string{"Jar", "-Big", "-Lid", "ger", " v1", " v5", "-v2", "_", " ", "-", ".", "(1)", "+", "2", "\u0301"}
+// A long name of many numbers must not take long to compare.
+func TestMatchExportManyNumbers(t *testing.T) {
+	long := "Jar v" + strings.Repeat("1_", 120) + "x"
+	_, ok := MatchExport(Item{Stem: "Jar-" + long}, items("Jar", "Jar "+strings.Repeat("1 ", 60)), false)
+	assert.True(t, ok)
+}
+
+// The promise: an export placed on a design it did not come from is the owner's only. The
+// test knows which design it built each export from.
+func TestMatchExportNeverSharesAnother(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
-	name := func() string {
-		s := "Jar"
-		for range r.IntN(5) {
-			s += parts[r.IntN(len(parts))]
+	pick := func(s ...string) string { return s[r.IntN(len(s))] }
+	words := func() []string {
+		out := []string{pick("Jar", "Box", "Rev", "Caf\u00e9")}
+		for range r.IntN(3) {
+			out = append(out, pick("Big", "Lid", "Caf\u00e9", "Jar", "Rev", "M"))
 		}
-		return s
+		return out
 	}
-	matched, only := 0, 0
-	for range 20000 {
-		var versions []Item
-		for range 1 + r.IntN(4) {
-			versions = append(versions, items(name())...)
+	// spell writes a name's words with any separators, accents and perhaps a version.
+	spell := func(words []string) string {
+		at := -1
+		if r.IntN(3) > 0 {
+			at = r.IntN(len(words) + 1)
 		}
-		e, note := name(), r.IntN(10) == 0
-		if r.IntN(2) == 0 { // an export named after one of the versions, with more on the end
-			e = versions[r.IntN(len(versions))].Stem
-			for range r.IntN(3) {
-				e += parts[r.IntN(len(parts))]
+		version := "v" + pick("1", "5", "12") + pick("", "", "b", ".2", "_4_1")
+		out := ""
+		for i := 0; i <= len(words); i++ {
+			if i == at {
+				if out != "" {
+					out += pick("", " ", "_", "-", " - ", ".")
+				}
+				out += version
+			}
+			if i < len(words) {
+				if out != "" {
+					out += pick(" ", "_", "-", " - ", ".")
+				}
+				out += pick(words[i], strings.ReplaceAll(words[i], "\u00e9", "e"), strings.ReplaceAll(words[i], "\u00e9", "e\u0301"))
 			}
 		}
-		if r.IntN(2) == 0 { // and a design that the export, less its version, is named for
-			bare, _ := Split(e)
-			versions = append(versions, items(bare+" v1")...)
+		return out
+	}
+
+	matched, elsewhere, only := 0, 0, 0
+	for range 100000 {
+		var designs [][]string
+		for range 2 + r.IntN(3) {
+			d := words()
+			if len(designs) > 0 && r.IntN(2) == 0 { // a neighbour of an earlier one
+				d = append(slices.Clone(designs[r.IntN(len(designs))]), pick("Big", "Lid"))
+			}
+			designs = append(designs, d)
 		}
-		m, ok := MatchExport(Item{Stem: e}, versions, note)
+		var versions []Item
+		for _, d := range designs {
+			versions = append(versions, items(spell(d))...)
+		}
+		from := r.IntN(len(designs))
+		e := spell(designs[from])
+		if r.IntN(2) == 0 { // often spelled just as the version was
+			e = versions[from].Stem
+		}
+		e += pick("", "", " (1)", "(2)")
+		m, ok := MatchExport(Item{Stem: e}, versions, false)
 		if !ok {
 			continue
-		}
-		chosen := m.Loose
-		if m.DesignStem != nil {
-			n, _ := Split(m.DesignStem.Stem)
-			chosen = Key(n)
 		}
 		matched++
 		if m.OwnerOnly {
 			only++
 		}
-		require.Equal(t, ownerOnly(e, chosen, versions), m.OwnerOnly, "%q among %q chose %q", e, versions, chosen)
+		on := m.Loose
+		if m.DesignStem != nil {
+			n, _ := Split(m.DesignStem.Stem)
+			on = Key(n)
+		}
+		if source, _ := Split(versions[from].Stem); Key(source) != on {
+			elsewhere++
+			require.True(t, m.OwnerOnly, "%q from %q among %q is shared with %q", e, versions[from].Stem, versions, on)
+		}
 	}
-	t.Logf("matched %d, owner only %d", matched, only)
-	assert.Greater(t, matched, 1000)
-	assert.Greater(t, only, 100)
+	t.Logf("matched %d, placed elsewhere %d, owner only %d", matched, elsewhere, only)
+	assert.Greater(t, elsewhere, 1000)
+	assert.Less(t, only, matched)
 }

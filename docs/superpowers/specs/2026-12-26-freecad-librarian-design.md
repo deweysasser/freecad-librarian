@@ -96,10 +96,11 @@ warning when an older version was saved last.
 attach to a design by name with the prototype's rules, but only within one
 user's directory. An export whose FreeCAD version is gone is listed on the
 design. The rules move to Go with the prototype's behaviour as test cases.
-Names alone cannot always tell whose an export is, so placement is a best guess:
-when a design with a longer name than the chosen one also names the export (the
-export, with or without its version, starts with that name and does not go on in
-the same word), only the owner sees it, even if the chosen design is `public`.
+Names alone cannot always tell whose an export is, so where it is listed is a best
+guess, and who may see it is decided separately and cautiously: if the export's
+name also begins with the words of another design, at least as many words as the
+chosen design has, only the owner sees it, even if the chosen design is `public`.
+Case, accents, separators and version numbers are ignored in that comparison.
 
 **Disappearing files.** A version that vanishes leaves the page. If all of a
 design's files vanish, its tags are kept, hidden, for 90 days, and return if the
