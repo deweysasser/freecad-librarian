@@ -210,7 +210,7 @@ func TestTags(t *testing.T) {
 	l.tag(l.ann, jar, "Kitchen", "kitchen", "a_b.c:d/e-9", strings.Repeat("x", 50))
 	l.tag(l.ann, pot, "kitchen")
 	assert.Equal(t, []string{"a_b.c:d/e-9", "kitchen", strings.Repeat("x", 50)}, l.design(l.ann, jar).Tags)
-	for _, bad := range []string{"", " x", "x ", "x\n", "a b", "tür", "a,b", "<b>", "x\x00", strings.Repeat("x", 51)} {
+	for _, bad := range []string{"", " x", "x ", "x\n", "a b", "tür", "a,b", "PUBL\u0130C", "\u212aitchen", "<b>", "x\x00", strings.Repeat("x", 51)} {
 		assert.Equal(t, ErrBadTag, l.AddTag(ctx, l.ann, jar, bad), "%q", bad)
 		assert.Equal(t, ErrBadTag, l.RemoveTag(ctx, l.ann, jar, bad), "%q", bad)
 	}
@@ -270,9 +270,10 @@ func TestSearch(t *testing.T) {
 	assert.Equal(t, "Ann", c.Owner)
 	assert.Equal(t, []string{"glass", "kitchen"}, c.Tags)
 	assert.Equal(t, 1, c.Versions)
-	assert.Equal(t, l.design(l.ann, c.ID).Versions[0], c.Current)
+	assert.Equal(t, l.design(l.ann, c.ID).Versions[0].ID, c.Current.ID)
 
 	for _, q := range []Query{{Scope: "all"}, {Sort: "size"}, {Cursor: "!"}, {Cursor: "e30"},
+		{Words: []string{strings.Repeat("x", 101)}}, {Tags: []string{"publ\u0130c"}},
 		{Words: make([]string, maxTerms+1)}, {Tags: make([]string, maxTerms+1)}} {
 		_, err := l.Search(ctx, Viewer{l.ann}, q)
 		assert.Equal(t, ErrBadQuery, err)

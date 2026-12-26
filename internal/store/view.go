@@ -22,16 +22,20 @@ import (
 const visible = `(d.vanished IS NULL
 	AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = :viewer AND a.disabled = 0)
 	AND (d.account = :viewer
-		OR EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag = '` + Public + `')
+		OR ` + isPublic + `
 		AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = d.account AND a.disabled = 0)))`
 
-// visibleFile is the same rule for a file f of design d. Exports and notes are matched to
-// designs by name, so others see only those in the design's own folder that can belong to no
-// other design.
+const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag = '` + Public + `')`
+
+// visibleFile is the same rule for a file f of design d.
 const visibleFile = `(` + visible + ` AND f.design = d.id
-	AND (d.account = :viewer
-		OR f.folder = d.folder AND f.owner_only = 0
-		AND f.kind IN ('` + KindDesign + `', '` + KindExport + `', '` + KindNote + `')))`
+	AND (d.account = :viewer OR ` + shareable + `))`
+
+// shareable is which files f of a public design d others see. Exports and notes are matched
+// to designs by name, so it is only those in the design's own folder that can belong to no
+// other design.
+const shareable = `(f.folder = d.folder AND f.owner_only = 0
+	AND f.kind IN ('` + KindDesign + `', '` + KindExport + `', '` + KindNote + `'))`
 
 // Scopes for Query and the counts. An empty scope is both.
 const (
@@ -48,10 +52,11 @@ const (
 const (
 	defaultLimit = 100
 	maxLimit     = 500
-	maxTerms     = 20 // words, and tags, in one query
+	maxTerms     = 20  // words, and tags, in one query
+	maxWord      = 100 // bytes
 )
 
-// ErrBadQuery means a query has an unknown scope or order, a bad cursor or too many terms.
+// ErrBadQuery means a query has an unknown scope or order, a bad cursor or tag, or too many or too long words.
 var ErrBadQuery = errors.New("bad query")
 
 // Viewer is who is asking.
@@ -113,6 +118,10 @@ type File struct {
 	Version string // "v5"; only on versions
 	Current bool   // it is the design's highest version
 	From    string // ID of the version an export or note belongs to
+
+	// Only in a Design, and only for its owner; nil otherwise.
+	Shared    *bool `json:",omitempty"` // others see it now
+	Shareable *bool `json:",omitempty"` // others see it when the design is public
 }
 
 const fileColumns = `f.id, f.account, f.design, f.path, f.kind, f.size, f.modified, f.sha256, f.current, ifnull(f.made_from, '')`
@@ -206,6 +215,9 @@ func (s *Store) Search(ctx context.Context, v Viewer, q Query) (Page, error) {
 		return Page{}, ErrBadQuery
 	}
 	for _, word := range q.Words {
+		if len(word) > maxWord {
+			return Page{}, ErrBadQuery
+		}
 		// instr has no wildcards. Only files that v may see can match.
 		f.and(`instr(d.key, %s)
 			OR EXISTS (SELECT 1 FROM tags t WHERE t.design = d.id AND instr(t.tag, %s))
@@ -216,7 +228,11 @@ func (s *Store) Search(ctx context.Context, v Viewer, q Query) (Page, error) {
 			f.where += ` AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.design = d.id)`
 			continue
 		}
-		f.and(`EXISTS (SELECT 1 FROM tags t WHERE t.design = d.id AND t.tag = %s)`, strings.ToLower(tag))
+		tag, err := NormalTag(tag)
+		if err != nil {
+			return Page{}, ErrBadQuery
+		}
+		f.and(`EXISTS (SELECT 1 FROM tags t WHERE t.design = d.id AND t.tag = %s)`, tag)
 	}
 	if q.Folder != "" {
 		f.and(`d.folder = %s`, q.Folder)
@@ -296,8 +312,16 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		}
 		d.Card = cards[0].Card
 
-		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns+` FROM designs d JOIN files f ON `+visibleFile+f.where+` ORDER BY f.path`, f.args...)
-		files, err := collect(rows, err, scanFile)
+		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns+`,
+			CASE WHEN d.account = :viewer THEN `+shareable+` AND `+isPublic+` END,
+			CASE WHEN d.account = :viewer THEN `+shareable+` END
+			FROM designs d JOIN files f ON `+visibleFile+f.where+` ORDER BY f.path`, f.args...)
+		files, err := collect(rows, err, func(rows *sql.Rows) (f File, err error) {
+			dest, done := f.into()
+			err = rows.Scan(append(dest, &f.Shared, &f.Shareable)...)
+			done()
+			return f, err
+		})
 		if err != nil {
 			return err
 		}
@@ -318,6 +342,7 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		slices.SortStableFunc(d.Versions, func(a, b File) int {
 			return newestFirst(stem(a.Path), stem(b.Path), a.ModTime, b.ModTime)
 		})
+		d.Current = d.Versions[0]
 		// For the owner only. Vanished designs are hidden from everything else, and lost Public as they went.
 		f.args = append(f.args, sql.Named("since", nanos(s.Now().Add(-keep))))
 		rows, err = tx.QueryContext(ctx, `

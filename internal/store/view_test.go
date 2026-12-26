@@ -4,6 +4,7 @@ import (
 	"context"
 	"path"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -182,6 +183,7 @@ func TestPrivateDesignIsAbsentForOthers(t *testing.T) {
 	for _, f := range files {
 		got, err := l.File(ctx, Viewer{l.ann}, f.ID)
 		require.NoError(t, err)
+		f.Shared, f.Shareable = nil, nil // only a Design has these
 		assert.Equal(t, f, got)
 	}
 
@@ -301,18 +303,80 @@ func TestLooseExportWithTwoFolders(t *testing.T) {
 	assert.Equal(t, ErrNotFound, err)
 }
 
-// names decides which exports may belong to another design, and Replace has to store that.
-func TestOwnerOnlyFromNames(t *testing.T) {
+// The owner is told what others see, and it is what they really see.
+func TestOwnerSeesWhatIsShared(t *testing.T) {
 	l := newLib(t)
-	l.replace(l.ann, entries("Jar v5.FCStd", "Jar-Big v1.FCStd", "Jar v5-Big.stl", "Jar v5-Lid.stl")...)
-	id := l.find(l.ann, "", "Jar")
+	l.replace(l.ann, append(annsFiles(), entry("box/Jar-Big.FCStd"), entry("box/Jar v2-Big.stl"))...)
+	id := l.find(l.ann, "box", "Jar")
+	flags := func() (shared, shareable []string) {
+		d := l.design(l.ann, id)
+		for _, f := range allFiles(d) {
+			if *f.Shared {
+				shared = append(shared, f.ID)
+			}
+			if *f.Shareable {
+				shareable = append(shareable, f.ID)
+			}
+		}
+		assert.Equal(t, d.Versions[0], d.Current)
+		return shared, shareable
+	}
+	shared, shareable := flags()
+	assert.Empty(t, shared)
 	l.tag(l.ann, id, "public")
-	assert.Equal(t, []string{"Jar v5-Big.stl", "Jar v5-Lid.stl"}, paths(l.design(l.ann, id).Exports))
-	assert.Equal(t, []string{"Jar v5-Lid.stl"}, paths(l.design(l.bob, id).Exports))
+	var bobs []string
+	d := l.design(l.bob, id)
+	for _, f := range append(allFiles(d), d.Current) {
+		assert.Nil(t, f.Shared)
+		assert.Nil(t, f.Shareable)
+	}
+	for _, f := range allFiles(d) {
+		bobs = append(bobs, f.ID)
+	}
+	require.Len(t, bobs, 5)
+	assert.Equal(t, bobs, shareable, "as foretold")
+	shared, shareable = flags()
+	assert.Equal(t, bobs, shared)
+	assert.Equal(t, bobs, shareable)
+}
 
-	// With no other design to belong to, it is shared.
-	l.replace(l.ann, entries("Jar v5.FCStd", "Jar v5-Big.stl", "Jar v5-Lid.stl")...)
-	assert.Len(t, l.design(l.bob, id).Exports, 2)
+func TestAtOnce(t *testing.T) {
+	l := newLib(t)
+	l.replace(l.ann, annsFiles()...)
+	id := l.find(l.ann, "box", "Jar")
+	more := append(annsFiles(), entry("box/Jar v3.FCStd"))
+	var wg sync.WaitGroup
+	for _, f := range []func(i int) error{
+		func(i int) error {
+			_, err := l.Replace(ctx, l.ann, [][]Entry{annsFiles(), more}[i%2])
+			return err
+		},
+		func(i int) error {
+			return []func(context.Context, string, string, string) error{l.AddTag, l.RemoveTag}[i%2](ctx, l.ann, id, "public")
+		},
+		func(int) error {
+			d, err := l.Design(ctx, Viewer{l.bob}, id)
+			if err == ErrNotFound {
+				return nil
+			}
+			assert.Contains(t, d.Tags, "public")
+			assert.Empty(t, d.Conflicts)
+			assert.Len(t, d.Versions, d.Card.Versions, "one state of the database")
+			return err
+		},
+		func(int) error {
+			p, err := l.Search(ctx, Viewer{l.bob}, Query{Words: []string{"jar"}})
+			assert.Len(t, p.Designs, p.Total)
+			return err
+		},
+	} {
+		wg.Go(func() {
+			for i := range 30 {
+				assert.NoError(t, f(i))
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // An export that may belong to another design is its owner's alone, even beside a public one.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // Public is the one tag with a meaning: everyone who can sign in may see the design.
@@ -24,12 +25,15 @@ var (
 
 var tagPattern = regexp.MustCompile(`^[a-z0-9_.:/-]{1,50}$`)
 
-func normalTag(tag string) (string, error) {
-	tag = strings.ToLower(tag)
-	if !tagPattern.MatchString(tag) {
+// NormalTag is the form a tag is stored in: lower case.
+func NormalTag(tag string) (string, error) {
+	// Only A to Z have a lower case here. Unicode has other letters that turn into plain ones,
+	// and "PUBL\u0130C" must not share a design.
+	lower := strings.ToLower(tag)
+	if strings.ContainsFunc(tag, func(r rune) bool { return r > unicode.MaxASCII }) || !tagPattern.MatchString(lower) {
 		return "", ErrBadTag
 	}
-	return tag, nil
+	return lower, nil
 }
 
 // AddTag tags one of account's own designs. Adding a tag it has does nothing.
@@ -58,7 +62,7 @@ func (s *Store) RemoveTag(ctx context.Context, account, design, tag string) erro
 }
 
 func (s *Store) changeTag(ctx context.Context, account, design, tag string, change func(*sql.Tx, string) error) error {
-	tag, err := normalTag(tag)
+	tag, err := NormalTag(tag)
 	if err != nil {
 		return err
 	}
