@@ -20,7 +20,7 @@ const databaseName = "librarian.db"
 
 // Account has the operator's commands. They work while the server runs.
 type Account struct {
-	Data string `env:"FCL_DATA" required:"" type:"existingdir" help:"The server's data directory"`
+	Data Dir `env:"FCL_DATA" required:"" help:"The server's data directory"`
 
 	List        AccountList    `cmd:"" help:"List the accounts, with their folders"`
 	Disable     AccountDisable `cmd:"" help:"End an account's sessions and delete its tokens at once, and refuse its sign-in"`
@@ -29,7 +29,7 @@ type Account struct {
 }
 
 func (a *Account) open() (*store.Store, error) {
-	return store.OpenAsItIs(filepath.Join(a.Data, databaseName))
+	return store.OpenAsItIs(filepath.Join(string(a.Data), databaseName))
 }
 
 // with runs f for the account with a folder.
@@ -110,7 +110,7 @@ func (e *AccountEnable) Run(ctx context.Context, parent *Account) error {
 // AcceptEmpty empties the index of an account whose folder is empty.
 type AcceptEmpty struct {
 	Name    string `arg:"" help:"The account's folder, as 'account list' shows it"`
-	Library string `env:"FCL_LIBRARY" required:"" type:"existingdir" help:"Folder with everyone's folders"`
+	Library Dir    `env:"FCL_LIBRARY" required:"" help:"Folder with everyone's folders"`
 }
 
 // Help is the longer text for --help.
@@ -123,17 +123,24 @@ The designs' tags are kept for 90 days and return if the files do, except "publi
 // Run checks the folder and empties the index.
 func (e *AcceptEmpty) Run(ctx context.Context, parent *Account) error {
 	return parent.with(ctx, e.Name, func(st *store.Store, a store.Account) error {
-		had, err := st.Entries(ctx, a.ID) // before the look, so that what the server finds later is safe
+		look := func() error {
+			empty, err := library.New(string(e.Library), st, log.Logger).Empty(ctx, a)
+			if err != nil {
+				return fmt.Errorf("the folder can't be read, so nothing was changed: %w", err)
+			}
+			if !empty {
+				return errors.New("the folder is not empty, so nothing was changed")
+			}
+			return nil
+		}
+		had, err := st.Entries(ctx, a.ID)
 		if err != nil {
 			return err
 		}
-		empty, err := library.New(e.Library, st, log.Logger).Empty(ctx, a)
-		if err != nil {
-			return fmt.Errorf("the folder can't be read, so nothing was changed: %w", err)
+		// Once before, as the server can't write during the second look, and a full folder takes long.
+		if err := look(); err != nil {
+			return err
 		}
-		if !empty {
-			return errors.New("the folder is not empty, so nothing was changed")
-		}
-		return st.EmptyIndex(ctx, a.ID, had)
+		return st.EmptyIndex(ctx, a.ID, had, look)
 	})
 }

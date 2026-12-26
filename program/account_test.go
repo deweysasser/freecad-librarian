@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,7 +96,7 @@ func TestAuthSettings(t *testing.T) {
 	links := filepath.Join(t.TempDir(), "accounts.yaml")
 	require.NoError(t, os.WriteFile(links, []byte("- {issuer: https://id.example, subject: s, dir: ann, readonly: true}\n"), 0o600))
 	t.Setenv("OIDC_CLIENT_SECRET", "s3cret")
-	s := AuthSettings{OIDCIssuer: "https://id.example", OIDCClientID: "c", OIDCGroup: new("makers"), OIDCGroupsClaim: "roles", PublicURL: "https://x.example", Accounts: links}
+	s := AuthSettings{OIDCIssuer: "https://id.example", OIDCClientID: "c", OIDCGroup: new("makers"), OIDCGroupsClaim: "roles", PublicURL: "https://x.example", Accounts: NotBlank(links)}
 	got, err := s.Config("127.0.0.1:1", "/library")
 	require.NoError(t, err)
 	assert.Equal(t, auth.Config{Issuer: "https://id.example", ClientID: "c", ClientSecret: "s3cret", Group: "makers", GroupsClaim: "roles",
@@ -105,7 +106,7 @@ func TestAuthSettings(t *testing.T) {
 	require.NoError(t, os.WriteFile(links, []byte("- {issuer: i, subject: s, folder: ann}\n"), 0o600))
 	_, err = s.Config("", "")
 	assert.ErrorContains(t, err, "--accounts")
-	s.Accounts = links + "x"
+	s.Accounts = NotBlank(links + "x")
 	_, err = s.Config("", "")
 	assert.Error(t, err)
 }
@@ -143,7 +144,7 @@ func TestLocalUserFlag(t *testing.T) {
 func TestSettingsFromTheEnvironment(t *testing.T) {
 	links := filepath.Join(t.TempDir(), "accounts.yaml")
 	require.NoError(t, os.WriteFile(links, nil, 0o600))
-	want := AuthSettings{OIDCIssuer: "i", OIDCClientID: "c", OIDCGroup: new("g"), OIDCGroupsClaim: "r", PublicURL: "p", Accounts: links, LocalUser: "l"}
+	want := AuthSettings{OIDCIssuer: "i", OIDCClientID: "c", OIDCGroup: new("g"), OIDCGroupsClaim: "r", PublicURL: "p", Accounts: NotBlank(links), LocalUser: "l"}
 	for k, v := range map[string]string{"OIDC_ISSUER": "i", "OIDC_CLIENT_ID": "c", "OIDC_GROUP": "g", "OIDC_GROUPS_CLAIM": "r",
 		"PUBLIC_URL": "p", "ACCOUNTS": links, "LOCAL_USER": "l"} {
 		t.Setenv("FCL_"+k, v)
@@ -156,7 +157,7 @@ func TestSettingsFromTheEnvironment(t *testing.T) {
 	assert.Equal(t, want, o.AuthSettings)
 	_, err = k.Parse([]string{"--oidc-issuer", "flag"})
 	require.NoError(t, err)
-	assert.Equal(t, "flag", o.OIDCIssuer)
+	assert.EqualValues(t, "flag", o.OIDCIssuer)
 
 	data := t.TempDir()
 	t.Setenv("FCL_DATA", data)
@@ -164,8 +165,8 @@ func TestSettingsFromTheEnvironment(t *testing.T) {
 	var all Options
 	_, err = all.Parse([]string{"account", "accept-empty", "ann"})
 	require.NoError(t, err)
-	assert.Equal(t, data, all.Account.Data)
-	assert.Equal(t, data, all.Account.AcceptEmpty.Library)
+	assert.EqualValues(t, data, all.Account.Data)
+	assert.EqualValues(t, data, all.Account.AcceptEmpty.Library)
 }
 
 // An empty group would let everybody in, where the operator meant to give one.
@@ -199,4 +200,75 @@ func TestAccountCommandsDoNotMigrate(t *testing.T) {
 	require.NoError(t, os.WriteFile(file, nil, 0o600)) // version 0
 	_, err := run(t, "account", "list", "--data", data)
 	assert.ErrorContains(t, err, "version")
+}
+
+// A blank folder is not the current one. Other blank settings are as if left out.
+func TestBlankSettings(t *testing.T) {
+	t.Setenv("OIDC_CLIENT_SECRET", "")
+	data := t.TempDir()
+	st, err := store.Open(filepath.Join(data, databaseName))
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	t.Chdir(data) // where a blank folder used to lead
+	settings := func(args ...string) (auth.Config, error) {
+		var o struct{ AuthSettings }
+		k, err := kong.New(&o)
+		require.NoError(t, err)
+		if _, err = k.Parse(args); err != nil {
+			return auth.Config{}, err
+		}
+		return o.Config("", "")
+	}
+	for _, blank := range []string{"", "  "} {
+		for name, args := range map[string][]string{
+			"data":    {"account", "list"},
+			"library": {"account", "accept-empty", "ann", "--data", data},
+		} {
+			_, err := run(t, append(args, "--"+name+"="+blank)...)
+			assert.ErrorContains(t, err, "--"+name)
+			assert.ErrorContains(t, err, "blank")
+			t.Run(name, func(t *testing.T) {
+				t.Setenv("FCL_"+strings.ToUpper(name), blank)
+				_, err := run(t, args...)
+				assert.ErrorContains(t, err, "FCL_"+strings.ToUpper(name))
+				assert.ErrorContains(t, err, "blank")
+			})
+		}
+		for _, name := range []string{"oidc-issuer", "public-url", "accounts"} {
+			_, err := settings("--" + name + "=" + blank)
+			assert.ErrorContains(t, err, "blank", name)
+		}
+		got, err := settings("--oidc-client-id="+blank, "--oidc-groups-claim="+blank, "--local-user="+blank)
+		require.NoError(t, err)
+		assert.Equal(t, auth.Config{GroupsClaim: "groups"}, got)
+		t.Run("others", func(t *testing.T) {
+			for _, name := range []string{"DEBUG", "QUIET", "OUTPUT_FORMAT", "OIDC_CLIENT_ID", "OIDC_GROUPS_CLAIM", "LOCAL_USER"} {
+				t.Setenv("FCL_"+name, blank)
+			}
+			_, err := run(t, "account", "list", "--data", data)
+			assert.NoError(t, err)
+			got, err := settings()
+			require.NoError(t, err)
+			assert.Equal(t, auth.Config{GroupsClaim: "groups"}, got)
+		})
+	}
+	_, err = run(t, "account", "list", "--data", filepath.Join(data, databaseName))
+	assert.ErrorContains(t, err, "folder")
+	_, err = run(t, "account", "list", "--data", filepath.Join(data, "missing"))
+	assert.Error(t, err)
+
+	// Only what is used matters: a flag wins, and other commands' settings are theirs.
+	t.Setenv("FCL_DATA", "")
+	t.Setenv("FCL_LIBRARY", "")
+	t.Setenv("FCL_PUBLIC_URL", "")
+	_, err = run(t, "account", "list", "--data", data)
+	assert.NoError(t, err)
+	got, err := settings("--public-url=https://x.example")
+	require.NoError(t, err)
+	assert.Equal(t, "https://x.example", got.PublicURL)
+	got, err = settings("--public-url=https://x.example", "--public-url=https://y.example")
+	require.NoError(t, err)
+	assert.Equal(t, "https://y.example", got.PublicURL, "the last one, as with other flags")
+	_, err = settings()
+	assert.ErrorContains(t, err, "FCL_PUBLIC_URL")
 }

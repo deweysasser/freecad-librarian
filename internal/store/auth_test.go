@@ -2,6 +2,7 @@ package store
 
 import (
 	"crypto/sha256"
+	"errors"
 	"path"
 	"testing"
 	"time"
@@ -95,11 +96,17 @@ func TestEmptyIndexOnlyAsItWas(t *testing.T) {
 	had, err := l.Entries(ctx, l.ann)
 	require.NoError(t, err)
 	l.replace(l.ann, entries("Jar v1.FCStd", "a.md", "Jar v2.FCStd")...)
-	assert.Error(t, l.EmptyIndex(ctx, l.ann, had))
+	yes := func() error { return nil }
+	assert.Error(t, l.EmptyIndex(ctx, l.ann, had, yes))
 	had, err = l.Entries(ctx, l.ann)
 	require.NoError(t, err)
 	assert.Len(t, had, 3)
-	require.NoError(t, l.EmptyIndex(ctx, l.ann, had))
+	no := errors.New("a file came")
+	assert.ErrorIs(t, l.EmptyIndex(ctx, l.ann, had, func() error { return no }), no)
+	still, err := l.Entries(ctx, l.ann)
+	require.NoError(t, err)
+	assert.Equal(t, had, still)
+	require.NoError(t, l.EmptyIndex(ctx, l.ann, had, yes))
 	had, err = l.Entries(ctx, l.ann)
 	require.NoError(t, err)
 	assert.Empty(t, had)

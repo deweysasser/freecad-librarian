@@ -149,8 +149,9 @@ func (s *Store) LinkAccounts(ctx context.Context, links []Link) error {
 	})
 }
 
-// EmptyIndex empties an account's index, unless it is no longer as Entries gave it.
-func (s *Store) EmptyIndex(ctx context.Context, account string, had []Entry) error {
+// EmptyIndex empties an account's index, unless it is no longer as Entries gave it, or check fails.
+// Nothing can write to the database while check runs.
+func (s *Store) EmptyIndex(ctx context.Context, account string, had []Entry, check func() error) error {
 	had = slices.Clone(had)
 	for i := range had {
 		had[i].TextUnknown = true // Entries leaves the text out
@@ -166,6 +167,9 @@ func (s *Store) EmptyIndex(ctx context.Context, account string, had []Entry) err
 		}
 		if !same(is, had) {
 			return errors.New("the index has changed in the meantime")
+		}
+		if err := check(); err != nil {
+			return err
 		}
 		return replace(ctx, tx, s.Now(), account, nil, groups, places)
 	})

@@ -40,6 +40,7 @@ func (versionFlag) BeforeReset() error {
 func (program *Options) Parse(args []string) (*kong.Context, error) {
 	parser, err := kong.New(program,
 		kong.ShortUsageOnError(),
+		kong.PostBuild(blankIsUnset),
 		// kong.Description("Brief Program Summary"),
 	)
 
