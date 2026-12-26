@@ -1,0 +1,317 @@
+package work
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"image/png"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/deweysasser/freecad-librarian/internal/convert"
+	"github.com/deweysasser/freecad-librarian/internal/mesh"
+	"github.com/deweysasser/freecad-librarian/internal/store"
+)
+
+// converterVersion is part of every key. Change it when the converter, or the drawing of
+// thumbnails, makes something else of the same design: then everything is converted again.
+const converterVersion = "1"
+
+// A result is up to three files in the account's folder, named by the key.
+const (
+	outcomeExt = ".json" // written last: without it there is no result
+	meshExt    = ".mesh.gz"
+	pictureExt = ".png"
+	tmpPrefix  = "tmp-"
+)
+
+const (
+	picture   = 400  // pixels
+	maxBodies = 1000 // of one design; the largest real one has a few dozen
+	maxName   = 200  // bytes, of a body
+)
+
+// outcome is what is kept of a conversion besides the mesh and the picture.
+type outcome struct {
+	Main           string // SHA-256 of the design itself
+	Status, Reason string
+	Bodies         []convert.Body
+}
+
+type hashWriter struct{ hash.Hash }
+
+func newHash() hashWriter { return hashWriter{sha256.New()} }
+
+func (h hashWriter) sum() string { return hex.EncodeToString(h.Sum(nil)) }
+
+// cacheKey names a result by everything it depends on. Of the paths it is only those of the links,
+// from the design, so that a folder can move without its designs being converted again.
+func cacheKey(account, op string, d design) string {
+	h := newHash()
+	fmt.Fprintf(h, "%q", []string{account, op, converterVersion})
+	for i, p := range d.parts {
+		from := ""
+		if i > 0 {
+			from = relative(d.parts[0].path, p.path)
+		}
+		fmt.Fprintf(h, "%q", []string{from, p.sha256})
+	}
+	for _, p := range d.missing {
+		fmt.Fprintf(h, "%q", []string{relative(d.parts[0].path, p)})
+	}
+	return h.sum()
+}
+
+func relative(design, link string) string {
+	if r, err := filepath.Rel(path.Dir(design), link); err == nil {
+		return r
+	}
+	return link // absolute, or out of the library
+}
+
+func (q *Queue) name(it *item, ext string) string {
+	return filepath.Join(q.dir, it.account, it.key+ext)
+}
+
+func (q *Queue) load(it *item) (outcome, error) { return readOutcome(q.name(it, outcomeExt)) }
+
+func readOutcome(name string) (o outcome, err error) {
+	b, err := os.ReadFile(name)
+	if err != nil {
+		return o, err
+	}
+	if err := json.Unmarshal(b, &o); err != nil {
+		return o, err
+	}
+	if !slices.Contains([]string{Ready, Empty, Failed}, o.Status) {
+		return o, errors.New("not a kept result")
+	}
+	return o, nil
+}
+
+// keep turns a reply into a result.
+func (q *Queue) keep(j job, r convert.Reply) {
+	o := outcome{Status: Ready, Bodies: believable(r.Bodies)}
+	var compressed, drawn []byte
+	switch r.Reason {
+	case "":
+		var err error
+		if compressed, drawn, err = q.draw(r.Data); err != nil {
+			q.log.Warn().Err(err).Str("account", j.file.Account).Str("file", j.file.ID).Msg("The converter returned a bad mesh")
+			o = outcome{Status: Failed, Reason: badMesh}
+		}
+	case "empty":
+		o.Status = Empty
+	default:
+		o = outcome{Status: Failed, Reason: reasonFrom(r.Detail)}
+	}
+	q.save(j, o, compressed, drawn)
+}
+
+// draw checks a mesh, and gives it compressed and as a picture.
+func (q *Queue) draw(raw []byte) (compressed, drawn []byte, err error) {
+	q.drawing.Lock()
+	defer q.drawing.Unlock()
+	m, err := mesh.Decode(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	var p, z bytes.Buffer
+	if err := png.Encode(&p, m.Thumbnail(picture)); err != nil {
+		return nil, nil, err
+	}
+	w := gzip.NewWriter(&z)
+	_, _ = w.Write(raw) // a Buffer takes everything
+	_ = w.Close()
+	return z.Bytes(), p.Bytes(), nil
+}
+
+// save writes a result, and gives the item its status.
+func (q *Queue) save(j job, o outcome, compressed, drawn []byte) {
+	o.Main = j.file.SHA256
+	b, err := json.Marshal(o)
+	if err == nil && o.Status == Ready {
+		err = errors.Join(q.write(j.item, meshExt, compressed), q.write(j.item, pictureExt, drawn))
+	}
+	if err == nil {
+		err = q.write(j.item, outcomeExt, b)
+	}
+	if err != nil {
+		q.log.Err(pathless(err)).Str("account", j.file.Account).Msg("Can't write to the cache")
+		q.settle(j.item, Waiting, unsaved, true)
+		return
+	}
+	q.settle(j.item, o.Status, o.Reason, false)
+}
+
+// write puts a file in the cache in one step.
+func (q *Queue) write(it *item, ext string, content []byte) error {
+	name := q.name(it, ext)
+	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(name), tmpPrefix)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(content)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = os.Rename(f.Name(), name)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
+}
+
+func (q *Queue) result(file store.File, ext string) (io.ReadSeekCloser, error) {
+	q.mu.Lock()
+	d := q.find(file)
+	ready := d != nil && d.item.status == Ready
+	q.mu.Unlock()
+	if !ready {
+		return nil, ErrNotReady
+	}
+	f, err := os.Open(q.name(d.item, ext))
+	if err != nil {
+		q.lost(d.item, err)
+		return nil, ErrNotReady
+	}
+	return f, nil
+}
+
+// lost converts a design again whose result is no longer in the cache.
+func (q *Queue) lost(it *item, err error) {
+	q.log.Warn().Err(pathless(err)).Str("account", it.account).Msg("A result can't be read from the cache")
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if it.status == Ready || it.status == Empty {
+		it.status = Waiting
+		q.note(it.account)
+		q.wake()
+	}
+}
+
+// drop removes the outcome of an item.
+func (q *Queue) drop(it *item) {
+	if err := os.Remove(q.name(it, outcomeExt)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		q.log.Err(pathless(err)).Str("account", it.account).Msg("Can't remove a result from the cache")
+	}
+}
+
+// clean removes results that no design in the index has. It leaves alone the accounts whose
+// designs it doesn't know, and whatever is so new that it may belong to a design just now.
+func (q *Queue) clean() {
+	type use struct{ keys, unknown map[string]bool }
+	uses := map[string]use{}
+	q.mu.Lock()
+	for account, designs := range q.designs {
+		u := use{map[string]bool{}, map[string]bool{}}
+		for _, d := range designs {
+			if d.item == nil || d.item.key == "" {
+				u.unknown[d.file.SHA256] = true // which of its results it needs will show later
+			} else {
+				u.keys[d.item.key] = true
+			}
+		}
+		uses[account] = u
+	}
+	q.mu.Unlock()
+
+	removed := 0
+	for account, u := range uses {
+		dir := filepath.Join(q.dir, account)
+		files, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			q.log.Err(pathless(err)).Str("account", account).Msg("Can't clean the cache")
+		}
+		keep := map[string]bool{}
+		for _, f := range files {
+			key, _, _ := strings.Cut(f.Name(), ".")
+			if _, known := keep[key]; !known {
+				keep[key] = u.keys[key]
+				if !keep[key] && len(u.unknown) > 0 {
+					o, err := readOutcome(filepath.Join(dir, key+outcomeExt))
+					keep[key] = err == nil && u.unknown[o.Main]
+				}
+			}
+			info, err := f.Info()
+			if keep[key] || err != nil || time.Since(info.ModTime()) < time.Hour {
+				continue
+			}
+			if os.Remove(filepath.Join(dir, f.Name())) == nil {
+				removed++
+			}
+		}
+	}
+	q.log.Info().Int("files", removed).Msg("Cleaned the cache")
+}
+
+// reasonFrom makes a converter's detail fit for people. The paths in it are the container's, with
+// the user's own behind them; as a copy of the design has the same result, they must not show.
+func reasonFrom(detail string) string {
+	if before, _, found := strings.Cut(detail, "/tmp/"); found {
+		detail = strings.TrimRight(before, " :'\"(")
+	}
+	if detail == "" {
+		return "The converter gave no reason"
+	}
+	return detail
+}
+
+// believable is the part of a converter's list of bodies that can be used.
+func believable(claims []convert.Body) (bodies []convert.Body) {
+	known := map[string]bool{}
+	for _, b := range claims {
+		if b.Name == "" || b.Name != short(b.Name) || known[b.Name] || !slices.Contains([]string{"body", "link", "solid"}, b.Kind) {
+			continue
+		}
+		if len(bodies) == maxBodies {
+			break
+		}
+		known[b.Name] = true
+		b.Label = short(b.Label)
+		bodies = append(bodies, b)
+	}
+	return bodies
+}
+
+// short leaves out what can't be printed, and all after maxName bytes.
+func short(s string) string {
+	var b strings.Builder
+	for _, c := range s {
+		if !unicode.IsPrint(c) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(c) > maxName {
+			break
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}
+
+// pathless is an error without the path it is about, which does not belong in a log.
+func pathless(err error) error {
+	var p *fs.PathError
+	if errors.As(err, &p) {
+		return p.Err
+	}
+	return err
+}
