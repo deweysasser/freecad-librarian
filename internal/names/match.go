@@ -16,14 +16,37 @@ type Match struct {
 	OwnerOnly  bool   // another design is also a plausible home: only the owner may see this
 }
 
-// candidate is a version of a design, with its stem and design name as Keys.
+// candidate is a version of a design, with its stem and design name as Keys, and the words of
+// each for ownerOnly.
 type candidate struct {
-	item       Item
-	stem, name string
-	versioned  bool
+	item                 Item
+	stem, name           string
+	versioned            bool
+	stemWords, nameWords []string
 }
 
-// MatchExport finds what an export or note belongs to among one library's versions. The
+// Matcher matches exports against one library's versions, having read each version's name
+// once. It does not change after NewMatcher, so it may be used from several goroutines.
+type Matcher struct{ all []candidate }
+
+// NewMatcher prepares to match against versions.
+func NewMatcher(versions []Item) *Matcher {
+	all := make([]candidate, len(versions))
+	for i, item := range versions {
+		name, v := Split(item.Stem)
+		c := candidate{item: item, stem: Key(item.Stem), name: Key(name), versioned: v.Label != ""}
+		c.stemWords, c.nameWords = definite(fold(c.stem)), definite(fold(c.name))
+		all[i] = c
+	}
+	return &Matcher{all}
+}
+
+// MatchExport is NewMatcher(versions).Match(e, note), for a single export.
+func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
+	return NewMatcher(versions).Match(e, note)
+}
+
+// Match finds what an export or note belongs to among the library's versions. The
 // placement is a best guess, since names alone cannot always tell; OwnerOnly, decided apart
 // by ownerOnly, is what keeps a wrong guess from showing a private file, as designs are
 // shared one by one.
@@ -39,17 +62,15 @@ type candidate struct {
 // it starts with, if that version's stem carries a version or is the longer design's, and
 // else is Loose on the longer design. And a version's stem that the export starts with beats
 // a design that is named only once the export's version is removed.
-func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
+func (matcher *Matcher) Match(e Item, note bool) (Match, bool) {
+	all := matcher.all
 	stem := strings.TrimSuffix(Key(e.Stem), ".gcode") // "x.gcode.3mf" arrives as "x.gcode"
 	bare, _ := Split(stem)
 
-	all := make([]candidate, len(versions))
 	loose := "" // the design the export is Loose on if no stem matches
 	owner := "" // the longest design that names the export
-	for i, item := range versions {
-		name, v := Split(item.Stem)
-		name = Key(name)
-		all[i] = candidate{item: item, stem: Key(item.Stem), name: name, versioned: v.Label != ""}
+	for _, c := range all {
+		name := c.name
 		if len(name) > len(loose) && (bare == name || startsWith(bare, name)) {
 			loose = name
 		}

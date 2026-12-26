@@ -1,6 +1,7 @@
 package names
 
 import (
+	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -17,18 +18,18 @@ import (
 // Split can leave part of a version in a name.
 func ownerOnly(export, chosen string, versions []candidate) bool {
 	e := fold(export)
-	least := len(definite(fold(chosen)))
+	least := math.MaxInt
 	for _, v := range versions {
 		if v.name == chosen {
-			least = min(least, len(definite(fold(v.stem))))
+			least = min(least, len(v.nameWords), len(v.stemWords))
 		}
 	}
 	for _, v := range versions {
 		if v.name == chosen {
 			continue
 		}
-		for _, s := range []string{v.name, v.stem} {
-			if d := definite(fold(s)); len(d) > 0 && len(d) >= least && begins(e, d) {
+		for _, d := range [][]string{v.nameWords, v.stemWords} {
+			if len(d) > 0 && len(d) >= least && begins(e, d) {
 				return true
 			}
 		}

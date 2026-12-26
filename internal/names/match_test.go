@@ -3,6 +3,7 @@ package names
 import (
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -286,4 +287,31 @@ func TestMatchExportNeverSharesAnother(t *testing.T) {
 	t.Logf("matched %d, placed elsewhere %d, owner only %d", matched, elsewhere, only)
 	assert.Greater(t, elsewhere, 1000)
 	assert.Less(t, only, matched)
+}
+
+// One Matcher, asked many things, answers each as a fresh match would.
+func TestMatcher(t *testing.T) {
+	parts := []string{"Jar", "-Big", " Lid", "_", " v1", "v5b", ".2", "-", " (1)", "Caf\u00e9"}
+	r := rand.New(rand.NewPCG(3, 4))
+	name := func() string {
+		s := parts[r.IntN(len(parts))]
+		for range r.IntN(4) {
+			s += parts[r.IntN(len(parts))]
+		}
+		return s
+	}
+	for range 200 {
+		var versions []Item
+		for i := range 1 + r.IntN(5) {
+			versions = append(versions, Item{ID: strconv.Itoa(i), Folder: []string{"a", "b"}[r.IntN(2)], Stem: name()})
+		}
+		m := NewMatcher(versions)
+		for range 50 {
+			e, note := Item{Folder: "a", Stem: name()}, r.IntN(5) == 0
+			want, wantOK := MatchExport(e, versions, note)
+			got, ok := m.Match(e, note)
+			require.Equal(t, wantOK, ok, "%q among %q", e.Stem, versions)
+			require.Equal(t, want, got, "%q among %q", e.Stem, versions)
+		}
+	}
 }
