@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	_ "embed"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -21,6 +23,10 @@ var authSchema string
 
 // idle is how long tokens work after their owner's last sign-in.
 const idle = 90 * 24 * time.Hour
+
+// ahead is how far in the future a sign-in may seem to be, as a clock may have been set back. One
+// further ahead was made while the clock was wrong, and would count for too long.
+const ahead = 5 * time.Minute
 
 // ErrDirTaken means that another account has the folder.
 var ErrDirTaken = errors.New("another account has this folder")
@@ -79,20 +85,89 @@ func (s *Store) AccountBySubject(ctx context.Context, issuer, subject string) (A
 		`SELECT `+accountColumns+` FROM accounts a WHERE a.issuer = ? AND a.subject = ?`, issuer, subject))
 }
 
-// LinkAccount gives a person's account this folder. Without an account yet, it only checks that
-// no one else has the folder.
-func (s *Store) LinkAccount(ctx context.Context, issuer, subject, dir string, readOnly bool) error {
+// Link gives a person a folder.
+type Link struct {
+	Issuer, Subject, Dir string
+	ReadOnly             bool
+}
+
+// LinkError says which of the links is refused, and why.
+type LinkError struct {
+	Entry  int    // from 0
+	Holder string // with ErrDirTaken: the issuer of the account that has the folder and no link
+	Err    error
+}
+
+func (e *LinkError) Error() string { return fmt.Sprintf("link %d: %v", e.Entry+1, e.Err) }
+func (e *LinkError) Unwrap() error { return e.Err }
+
+// LinkAccounts gives people's accounts these folders, all or, with a LinkError, none. Only the
+// outcome must have no folder twice, so accounts may swap theirs. A person without an account
+// changes nothing, but no one else may have their folder.
+func (s *Store) LinkAccounts(ctx context.Context, links []Link) error {
+	type person struct{ issuer, subject string }
+	people, dirs := map[person]bool{}, map[string]int{}
+	for i, l := range links {
+		if err := CheckDir(l.Dir); err != nil {
+			return &LinkError{Entry: i, Err: err}
+		}
+		if _, twice := dirs[DirKey(l.Dir)]; twice {
+			return &LinkError{Entry: i, Err: ErrDirTaken}
+		}
+		people[person{l.Issuer, l.Subject}], dirs[DirKey(l.Dir)] = true, i
+	}
 	return s.write(ctx, func(tx *sql.Tx) error {
-		var id string
-		err := tx.QueryRowContext(ctx, `SELECT id FROM accounts WHERE issuer = ? AND subject = ?`, issuer, subject).Scan(&id)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		rows, err := tx.QueryContext(ctx, `SELECT issuer, subject, dir FROM accounts ORDER BY dir`)
+		accounts, err := collect(rows, err, func(rows *sql.Rows) (l Link, err error) {
+			err = rows.Scan(&l.Issuer, &l.Subject, &l.Dir)
+			return l, err
+		})
+		if err != nil {
 			return err
 		}
-		if err := dirFree(ctx, tx, dir, id); err != nil {
-			return err
+		for _, a := range accounts {
+			if people[person{a.Issuer, a.Subject}] {
+				continue
+			}
+			if i, taken := dirs[DirKey(a.Dir)]; taken {
+				return &LinkError{Entry: i, Holder: a.Issuer, Err: ErrDirTaken}
+			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE accounts SET dir = ?, read_only = ? WHERE id = ?`, dir, readOnly, id)
+		// First out of each other's way, to names that no folder has.
+		for _, l := range links {
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET dir = '/' || id WHERE issuer = ? AND subject = ?`, l.Issuer, l.Subject); err != nil {
+				return err
+			}
+		}
+		for _, l := range links {
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET dir = ?, read_only = ? WHERE issuer = ? AND subject = ?`,
+				l.Dir, l.ReadOnly, l.Issuer, l.Subject); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// EmptyIndex empties an account's index, unless it is no longer as Entries gave it.
+func (s *Store) EmptyIndex(ctx context.Context, account string, had []Entry) error {
+	had = slices.Clone(had)
+	for i := range had {
+		had[i].TextUnknown = true // Entries leaves the text out
+	}
+	groups, places, err := arrange(ctx, nil)
+	if err != nil {
 		return err
+	}
+	return s.write(ctx, func(tx *sql.Tx) error {
+		is, err := indexOf(ctx, tx, account)
+		if err != nil {
+			return err
+		}
+		if !same(is, had) {
+			return errors.New("the index has changed in the meantime")
+		}
+		return replace(ctx, tx, s.Now(), account, nil, groups, places)
 	})
 }
 
@@ -144,7 +219,8 @@ func (s *Store) AddSession(ctx context.Context, account string, key [32]byte, en
 func (s *Store) SessionAccount(ctx context.Context, key [32]byte) (Account, error) {
 	return scanAccount(s.db.QueryRowContext(ctx, `SELECT `+accountColumns+`
 		FROM sessions s JOIN accounts a ON a.id = s.account
-		WHERE s.key = ? AND s.ends > ? AND a.disabled = 0`, key[:], nanos(s.Now())))
+		WHERE s.key = ? AND s.ends > ? AND a.last_sign_in <= ? AND a.disabled = 0`,
+		key[:], nanos(s.Now()), nanos(s.Now().Add(ahead))))
 }
 
 // EndSession ends a session, if there is one.
@@ -198,8 +274,8 @@ func (s *Store) TokenAccount(ctx context.Context, key [32]byte) (Account, Token,
 	now := s.Now()
 	a, err := scanAccount(s.db.QueryRowContext(ctx, `SELECT `+accountColumns+`, t.id, t.name, t.write, t.used
 		FROM tokens t JOIN accounts a ON a.id = t.account
-		WHERE t.key = ? AND (t.expires = 0 OR t.expires > ?) AND a.last_sign_in > ? AND a.disabled = 0`,
-		key[:], nanos(now), nanos(now.Add(-idle))), &t.ID, &t.Name, &t.Write, &used)
+		WHERE t.key = ? AND (t.expires = 0 OR t.expires > ?) AND a.last_sign_in > ? AND a.last_sign_in <= ? AND a.disabled = 0`,
+		key[:], nanos(now), nanos(now.Add(-idle)), nanos(now.Add(ahead))), &t.ID, &t.Name, &t.Write, &used)
 	if err != nil {
 		return Account{}, Token{}, err
 	}

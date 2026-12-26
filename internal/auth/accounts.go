@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"unicode"
@@ -42,32 +43,76 @@ func ReadLinks(r io.Reader) ([]Link, error) {
 	return links, nil
 }
 
-// link checks Links and gives the accounts there are their folders. An account that has lost
-// its entry stays as it was.
+// link checks Links and gives the accounts there are their folders, all or none. An account that
+// has lost its entry stays as it was.
 func (a *Auth) link(ctx context.Context) error {
-	people, dirs := map[[2]string]bool{}, map[string]bool{}
+	if len(a.cfg.Links) == 0 {
+		return nil
+	}
+	// These errors leave out who it is, as they end up in the log.
+	bad := func(i int, err error) error { return fmt.Errorf("--accounts: entry %d: %w", i+1, err) }
+	accounts, err := a.st.Accounts(ctx)
+	if err != nil {
+		return err
+	}
+	type key struct{ issuer, subject string }
+	has := map[key]string{}
+	for _, x := range accounts {
+		has[key{x.Issuer, x.Subject}] = x.Dir
+	}
+	people := map[key]bool{}
+	var links []store.Link
 	for i, l := range a.cfg.Links {
-		// These errors leave out who it is, as they end up in the log.
-		bad := func(err error) error { return fmt.Errorf("--accounts: entry %d: %w", i+1, err) }
 		if l.Issuer == "" || l.Subject == "" {
-			return bad(errors.New("it needs an issuer and a subject"))
+			return bad(i, errors.New("it needs an issuer and a subject"))
 		}
 		if err := store.CheckDir(l.Dir); err != nil {
-			return bad(err)
+			return bad(i, err)
 		}
-		person, dir := [2]string{l.Issuer, l.Subject}, store.DirKey(l.Dir)
-		if people[person] || dirs[dir] {
-			return bad(errors.New("an earlier entry has the same person or folder"))
+		k := key{l.Issuer, l.Subject}
+		if people[k] {
+			return bad(i, errors.New("an earlier entry has the same person"))
 		}
-		people[person], dirs[dir] = true, true
+		people[k] = true
 		if l.Issuer != a.issuer {
 			a.log.Warn().Int("entry", i+1).Msg("An entry of --accounts is for another issuer than --oidc-issuer")
 		}
-		if err := a.st.LinkAccount(ctx, l.Issuer, l.Subject, l.Dir, l.ReadOnly); err != nil {
-			return bad(err)
+		if dir, there := has[k]; there && dir != l.Dir {
+			if err := a.haveFolder(l.Dir); err != nil {
+				return bad(i, err)
+			}
 		}
+		links = append(links, store.Link(l))
+	}
+	err = a.st.LinkAccounts(ctx, links)
+	var at *store.LinkError
+	if !errors.As(err, &at) {
+		return err
+	}
+	if at.Holder != "" && at.Holder != a.issuer {
+		return bad(at.Entry, errors.New("an account of another issuer than --oidc-issuer has this folder. To free it, add an entry that gives that account another folder that exists; 'account list' shows its issuer and subject"))
+	}
+	return bad(at.Entry, at.Err)
+}
+
+// haveFolder makes sure that a folder is in the library, and is not a symlink to another.
+func (a *Auth) haveFolder(dir string) error {
+	root, err := os.OpenRoot(a.cfg.Library)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if !isFolder(root, dir) {
+		return errNoFolder
 	}
 	return nil
+}
+
+var errNoFolder = errors.New("there is no such folder in the library, or it is a symlink")
+
+func isFolder(root *os.Root, dir string) bool {
+	info, err := root.Lstat(dir)
+	return err == nil && info.IsDir()
 }
 
 // person is someone the identity provider has vouched for.
@@ -108,7 +153,7 @@ func (a *Auth) accountOf(ctx context.Context, p person) (store.Account, error) {
 		if l.Issuer != a.issuer || l.Subject != p.subject {
 			continue
 		}
-		if info, err := root.Lstat(l.Dir); err != nil || !info.IsDir() {
+		if !isFolder(root, l.Dir) {
 			return store.Account{}, refusal{"the folder that --accounts names for this person is not a folder in the library",
 				"Your folder is missing. Tell the operator."}
 		}
@@ -224,7 +269,8 @@ func displayName(s string) string {
 func (a *Auth) startLocal(ctx context.Context) error {
 	c := a.cfg
 	host, _, err := net.SplitHostPort(c.Listen)
-	if err != nil || host == "localhost" || !loopback(host) { // that name may lead elsewhere
+	ip, notIP := netip.ParseAddr(host) // a name may lead elsewhere, "localhost" too
+	if err != nil || notIP != nil || !ip.IsLoopback() {
 		return errors.New("--local-user lets everyone in who can connect, so the server must listen on 127.0.0.1:PORT")
 	}
 	if c.Issuer != "" || c.ClientID != "" || c.ClientSecret != "" || c.Group != "" || c.GroupsClaim != "" || c.PublicURL != "" || len(c.Links) > 0 {
@@ -246,7 +292,7 @@ func (a *Auth) startLocal(ctx context.Context) error {
 		return err
 	}
 	a.local = who.ID
-	a.log.Warn().Msg("--local-user is set: everyone who can connect to this machine's own address is signed in without a password. Use it only to try this out")
+	a.log.Warn().Msg("--local-user is set: everyone who can connect to this machine's own address is signed in without a password. Use it only to try this out, and never put a proxy in front of it: others would come in through that")
 	return nil
 }
 

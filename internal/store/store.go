@@ -39,13 +39,27 @@ type Store struct {
 }
 
 // Open opens the database at path, and creates or updates it as needed.
-func Open(path string) (*Store, error) {
+func Open(path string) (*Store, error) { return open(path, os.O_CREATE, migrate) }
+
+// OpenAsItIs opens a database that is there and up to date, and changes nothing about it
+// otherwise. It is for commands beside a server, whose program may be another version.
+func OpenAsItIs(path string) (*Store, error) {
+	return open(path, 0, func(tx *sql.Tx) error {
+		have, err := version(tx)
+		if err == nil && have != len(migrations) {
+			err = fmt.Errorf("it has version %d, and this program needs %d: use the server's own program, after the server has started with it", have, len(migrations))
+		}
+		return err
+	})
+}
+
+func open(path string, create int, prepare func(*sql.Tx) error) (*Store, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
 	// SQLite would let everyone read a new file. Its companion files copy this one's mode.
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|create, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +75,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{Now: time.Now, db: db}
-	if err := s.write(context.Background(), migrate); err != nil {
+	if err := s.write(context.Background(), prepare); err != nil {
 		return nil, errors.Join(fmt.Errorf("open database: %w", err), db.Close())
 	}
 	return s, nil
@@ -70,9 +84,15 @@ func Open(path string) (*Store, error) {
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// version counts the migrations that the database has.
+func version(tx *sql.Tx) (have int, err error) {
+	err = tx.QueryRow(`PRAGMA user_version`).Scan(&have)
+	return have, err
+}
+
 func migrate(tx *sql.Tx) error {
-	var have int
-	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&have); err != nil {
+	have, err := version(tx)
+	if err != nil {
 		return err
 	}
 	if have > len(migrations) {
@@ -83,7 +103,7 @@ func migrate(tx *sql.Tx) error {
 			return err
 		}
 	}
-	_, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, len(migrations)))
+	_, err = tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, len(migrations)))
 	return err
 }
 

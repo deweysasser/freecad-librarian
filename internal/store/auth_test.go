@@ -47,21 +47,86 @@ func TestAccountsNeverShareAFolder(t *testing.T) {
 	}
 }
 
-func TestLinkAccount(t *testing.T) {
+func TestLinkAccounts(t *testing.T) {
 	l := newLib(t)
-	a, err := l.Account(ctx, l.ann)
-	require.NoError(t, err)
-	require.NoError(t, l.LinkAccount(ctx, a.Issuer, a.Subject, "work", true))
-	a, err = l.Account(ctx, l.ann)
-	require.NoError(t, err)
-	assert.Equal(t, "work", a.Dir)
-	assert.True(t, a.ReadOnly)
-	require.NoError(t, l.LinkAccount(ctx, a.Issuer, a.Subject, "Work", false), "its own folder is not in the way")
+	of := func(id string) Account {
+		a, err := l.Account(ctx, id)
+		require.NoError(t, err)
+		return a
+	}
+	ann, bob := of(l.ann), of(l.bob)
+	link := func(a Account, dir string) Link { return Link{Issuer: a.Issuer, Subject: a.Subject, Dir: dir} }
+	stranger := Account{Issuer: ann.Issuer, Subject: "nobody yet"}
 
-	assert.ErrorIs(t, l.LinkAccount(ctx, a.Issuer, a.Subject, "BOB", false), ErrDirTaken)
-	assert.ErrorIs(t, l.LinkAccount(ctx, a.Issuer, "nobody yet", "bob", false), ErrDirTaken)
-	assert.NoError(t, l.LinkAccount(ctx, a.Issuer, "nobody yet", "free", false))
-	assert.Error(t, l.LinkAccount(ctx, a.Issuer, a.Subject, "../x", false))
+	require.NoError(t, l.LinkAccounts(ctx, []Link{{ann.Issuer, ann.Subject, "work", true}, link(stranger, "ann")}))
+	assert.Equal(t, "work", of(l.ann).Dir)
+	assert.True(t, of(l.ann).ReadOnly)
+	require.NoError(t, l.LinkAccounts(ctx, []Link{link(ann, "Work")}), "its own folder is not in the way")
+	require.NoError(t, l.LinkAccounts(ctx, []Link{link(ann, "bob"), link(bob, "WORK")}), "a swap")
+	assert.Equal(t, "bob", of(l.ann).Dir)
+	assert.Equal(t, "WORK", of(l.bob).Dir)
+	for range 2 { // in either order, a chain
+		require.NoError(t, l.LinkAccounts(ctx, []Link{link(ann, "work"), link(bob, "new")}))
+		require.NoError(t, l.LinkAccounts(ctx, []Link{link(bob, "work"), link(ann, "new")}))
+	}
+
+	for name, bad := range map[string][]Link{
+		"held":            {link(ann, "moved"), link(stranger, "Work")},
+		"not a name":      {link(ann, "moved"), link(bob, "../x")},
+		"twice":           {link(ann, "same"), link(bob, "SAME")},
+		"twice, promised": {link(ann, "same"), link(stranger, "same")},
+	} {
+		var at *LinkError
+		require.ErrorAs(t, l.LinkAccounts(ctx, bad), &at, name)
+		assert.Equal(t, 1, at.Entry, name)
+		assert.Equal(t, "new", of(l.ann).Dir, "nothing has changed")
+		assert.Equal(t, "work", of(l.bob).Dir)
+	}
+	err := l.LinkAccounts(ctx, []Link{link(stranger, "work")})
+	assert.ErrorIs(t, err, ErrDirTaken)
+	var at *LinkError
+	require.ErrorAs(t, err, &at)
+	assert.Equal(t, bob.Issuer, at.Holder)
+}
+
+func TestEmptyIndexOnlyAsItWas(t *testing.T) {
+	l := newLib(t)
+	l.replace(l.ann, entries("Jar v1.FCStd", "a.md")...)
+	had, err := l.Entries(ctx, l.ann)
+	require.NoError(t, err)
+	l.replace(l.ann, entries("Jar v1.FCStd", "a.md", "Jar v2.FCStd")...)
+	assert.Error(t, l.EmptyIndex(ctx, l.ann, had))
+	had, err = l.Entries(ctx, l.ann)
+	require.NoError(t, err)
+	assert.Len(t, had, 3)
+	require.NoError(t, l.EmptyIndex(ctx, l.ann, had))
+	had, err = l.Entries(ctx, l.ann)
+	require.NoError(t, err)
+	assert.Empty(t, had)
+}
+
+func TestOpenAsItIs(t *testing.T) {
+	file := path.Join(t.TempDir(), "x.db")
+	_, err := OpenAsItIs(file)
+	require.Error(t, err)
+	assert.NoFileExists(t, file)
+	all := migrations
+	defer func() { migrations = all }()
+	migrations = all[:1]
+	s, err := Open(file)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	migrations = all
+	for range 2 {
+		_, err = OpenAsItIs(file)
+		require.ErrorContains(t, err, "version", "it stays old")
+	}
+	s, err = Open(file)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	s, err = OpenAsItIs(file)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
 }
 
 func TestTokensAreTheirOwnersOnly(t *testing.T) {

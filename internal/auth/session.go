@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/rs/zerolog"
 
 	"github.com/deweysasser/freecad-librarian/internal/store"
@@ -56,8 +55,8 @@ type Auth struct {
 
 	first sync.Mutex // held while a person may get an account
 
-	mu       sync.Mutex
-	provider *oidc.Provider
+	mu      sync.Mutex
+	started *fetch // of the provider's settings; nil before the first
 }
 
 // Who is the person a request is from, and what it may do for them.
@@ -86,6 +85,9 @@ func New(ctx context.Context, cfg Config, st *store.Store, log zerolog.Logger) (
 	}
 	a.cfg.PublicURL = public.Scheme + "://" + public.Host
 	a.secure = public.Scheme == "https"
+	if cfg.Group != "" && strings.TrimSpace(cfg.Group) == "" {
+		return nil, errors.New("--oidc-group is blank")
+	}
 	if a.seal, err = newSeal(); err != nil {
 		return nil, err
 	}
@@ -147,9 +149,23 @@ func (a *Auth) Identify(r *http.Request) (Who, bool) {
 	return who, true
 }
 
-// fromHere tells whether a request may be answered without a sign-in: its browser was told an
-// address of this machine, not a name that leads here, and no other site sent it.
+// fromHere tells whether a request may be answered without a sign-in. Its browser was told an
+// address of this machine, not a name that leads here; no proxy says that it passed it on; and it
+// is from our own pages, or a person went to the page, maybe by a link elsewhere. A proxy that
+// keeps silent and changes the Host header can't be noticed.
 func (a *Auth) fromHere(r *http.Request) bool {
+	for h := range r.Header {
+		if h == "Forwarded" || h == "Via" || h == "X-Real-Ip" || strings.HasPrefix(h, "X-Forwarded-") || strings.HasPrefix(h, "Tailscale-User-") {
+			return false
+		}
+	}
+	// Another port of this machine is the same site, but not us.
+	if from := r.Header.Get("Sec-Fetch-Site"); from == "cross-site" || from == "same-site" {
+		visit := r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document"
+		if !visit {
+			return false
+		}
+	}
 	host, _, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host = strings.Trim(r.Host, "[]")

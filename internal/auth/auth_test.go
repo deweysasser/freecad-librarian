@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,7 +31,10 @@ import (
 	"github.com/deweysasser/freecad-librarian/internal/store"
 )
 
-const day = 24 * time.Hour
+const (
+	day          = 24 * time.Hour
+	settingsPath = "/.well-known/openid-configuration"
+)
 
 // provider is an identity provider that signs everyone in as next.
 type provider struct {
@@ -41,6 +45,8 @@ type provider struct {
 	info   map[string]any // userinfo
 	change func(claims map[string]any)
 	asked  url.Values
+	broken map[string]http.HandlerFunc // instead of what is at a path
+	hits   atomic.Int32                // on the settings
 }
 
 func newKey(t *testing.T) *rsa.PrivateKey {
@@ -94,7 +100,16 @@ func newProvider(t *testing.T) *provider {
 		}
 		reply(w, map[string]any{"access_token": "acce55", "token_type": "Bearer", "id_token": token})
 	})
-	p.Server = httptest.NewServer(mux)
+	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == settingsPath {
+			p.hits.Add(1)
+		}
+		if h := p.broken[r.URL.Path]; h != nil {
+			h(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(p.Close)
 	return p
 }
@@ -484,6 +499,13 @@ func TestLinks(t *testing.T) {
 	assert.Equal(t, 403, status, "the folder is not there, so the disk may be missing or the name wrong")
 	assert.Equal(t, 1, s.accounts())
 	require.NoError(t, os.Symlink("ann", filepath.Join(s.library, "Bob")))
+	for _, dir := range []string{"Bob", "missing"} {
+		s.cfg.Links = []Link{link("ann", dir)}
+		assert.ErrorContains(t, s.restart(), "folder", "an account there is does not move to %s", dir)
+		assert.Equal(t, "ann", s.account("ann").Dir)
+	}
+	s.cfg.Links = []Link{link("bob", "Bob")}
+	require.NoError(t, s.restart())
 	_, status, _ = s.signIn("bob", "bob")
 	assert.Equal(t, 403, status, "a symlink to another's folder")
 
@@ -581,8 +603,11 @@ func TestTokens(t *testing.T) {
 		_, err = s.NewToken(t.Context(), id, name, false, time.Time{})
 		assert.ErrorIs(t, err, ErrInvalid, "%q", name)
 	}
-	_, err = s.NewToken(t.Context(), id, "x", false, s.now)
-	assert.ErrorIs(t, err, ErrInvalid)
+	for _, at := range []time.Time{s.now, s.now.AddDate(11, 0, 0), s.now.AddDate(500, 0, 0), s.now.AddDate(-500, 0, 0)} {
+		_, err = s.NewToken(t.Context(), id, "x", false, at)
+		assert.ErrorIs(t, err, ErrInvalid, at)
+	}
+	s.token("ann", false, s.now.AddDate(9, 0, 0))
 	_, err = s.NewToken(t.Context(), "nobody", "x", false, time.Time{})
 	assert.ErrorIs(t, err, store.ErrNotFound)
 }
@@ -685,7 +710,29 @@ func TestLocalUser(t *testing.T) {
 	for _, host := range []string{"evil.example:8080", "127.0.0.1.evil.example", "localhost.evil.example", "192.168.1.2:8080", "0.0.0.0:8080", "", ":8080"} {
 		assert.False(t, ask(host), host)
 	}
+	for _, h := range []string{"Forwarded", "Via", "X-Real-IP", "X-Forwarded-For", "X-Forwarded-Host", "x-forwarded-proto", "X-Forwarded-Server",
+		"Tailscale-User-Login", "Tailscale-User-Name"} {
+		assert.False(t, ask("127.0.0.1:8080", h, "127.0.0.1"), "%s: through a proxy", h)
+		assert.False(t, ask("127.0.0.1:8080", h, ""), "%s, empty", h)
+	}
 	assert.False(t, ask("127.0.0.1:8080", "Sec-Fetch-Site", "cross-site"), "a form on another site")
+	for _, x := range []struct {
+		method, site, mode, dest string
+		want                     bool
+	}{
+		{"GET", "same-origin", "cors", "empty", true}, {"GET", "none", "navigate", "document", true}, {"POST", "same-origin", "cors", "empty", true},
+		{"GET", "cross-site", "navigate", "document", true}, {"GET", "same-site", "navigate", "document", true},
+		{"GET", "cross-site", "no-cors", "image", false}, {"GET", "same-site", "cors", "empty", false}, {"GET", "same-site", "no-cors", "script", false},
+		{"GET", "cross-site", "navigate", "iframe", false}, {"POST", "cross-site", "navigate", "document", false}, {"POST", "same-site", "navigate", "document", false},
+	} {
+		r := httptest.NewRequest(x.method, "/x", nil)
+		r.Host = "127.0.0.1:8080"
+		r.Header.Set("Sec-Fetch-Site", x.site)
+		r.Header.Set("Sec-Fetch-Mode", x.mode)
+		r.Header.Set("Sec-Fetch-Dest", x.dest)
+		_, ok := s.Identify(r)
+		assert.Equal(t, x.want, ok, "%+v", x)
+	}
 	assert.False(t, ask("127.0.0.1:8080", "Origin", "https://evil.example"))
 
 	require.NoError(t, s.st.SetDisabled(t.Context(), all[0].ID, true))
@@ -710,6 +757,7 @@ func TestConfig(t *testing.T) {
 		"nothing":        func(c *Config) { *c = Config{Library: c.Library} },
 		"no client":      func(c *Config) { c.ClientID = "" },
 		"no secret":      func(c *Config) { c.ClientSecret = "" },
+		"blank group":    func(c *Config) { c.Group = " \t" },
 		"no claim":       func(c *Config) { c.GroupsClaim = "" },
 		"no public URL":  func(c *Config) { c.PublicURL = "" },
 		"path":           func(c *Config) { c.PublicURL = "https://x.example/a" },
@@ -740,6 +788,8 @@ func TestConfig(t *testing.T) {
 		"links":         func(c *Config) { c.Links = []Link{{"i", "s", "d", false}} },
 		"unsafe name":   func(c *Config) { c.LocalUser = "../ann" },
 		"upper case":    func(c *Config) { c.LocalUser = "Ann" },
+		"localhost":     func(c *Config) { c.Listen = "localhost:8080" },
+		"LOCALHOST":     func(c *Config) { c.Listen = "LOCALHOST:8080" },
 	} {
 		s.cfg = localConfig(s)
 		change(&s.cfg)
@@ -749,6 +799,188 @@ func TestConfig(t *testing.T) {
 	s.cfg = localConfig(s)
 	s.cfg.Listen = "[::1]:0"
 	assert.NoError(t, s.restart())
+}
+
+// Many who come while the provider fails cost it, and the log, one attempt.
+func TestProviderFails(t *testing.T) {
+	s := newSite(t)
+	for name, x := range map[string]struct {
+		h    http.HandlerFunc
+		want string
+	}{
+		"status":    {func(w http.ResponseWriter, _ *http.Request) { http.Error(w, strings.Repeat("LEAK", 10000), 502) }, "status 502"},
+		"not there": {func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "LEAK", 404) }, "status 404"},
+		"nonsense":  {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("LEAK")) }, "not usable"},
+		"large": {func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"issuer":"LEAK` + strings.Repeat(" ", 2<<20) + `"}`))
+		}, "too large"},
+		"cut off": {func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, "connection"},
+	} {
+		s.p.broken = map[string]http.HandlerFunc{settingsPath: x.h}
+		s.log.Reset()
+		s.p.hits.Store(0)
+		for range 10 {
+			status, body := s.get(s.browser(), "/login")
+			assert.Equal(t, 503, status, name)
+			assert.NotContains(t, body, "LEAK")
+		}
+		assert.LessOrEqual(t, s.p.hits.Load(), int32(2), "%s: a client may try a cut connection twice", name)
+		assert.Equal(t, 1, strings.Count(s.log.String(), "\n"), name)
+		assert.Contains(t, s.log.String(), x.want, name)
+		assert.NotContains(t, s.log.String(), "LEAK")
+		s.now = s.now.Add(6 * time.Second)
+	}
+	s.p.broken = nil
+	_, status, _ := s.signIn("ann", "ann")
+	assert.Equal(t, 200, status, "it is back")
+}
+
+func TestSlowProvider(t *testing.T) {
+	s := newSite(t)
+	begun, release := make(chan struct{}), make(chan struct{})
+	s.p.broken = map[string]http.HandlerFunc{settingsPath: func(w http.ResponseWriter, _ *http.Request) {
+		close(begun)
+		<-release
+		w.WriteHeader(500)
+	}}
+	results := make(chan error, 5)
+	for range cap(results) {
+		go func() {
+			_, _, err := s.connect(context.Background())
+			results <- err
+		}()
+	}
+	<-begun
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := s.connect(gone)
+	assert.ErrorIs(t, err, context.Canceled, "nobody has to wait for the others")
+	close(release)
+	for range cap(results) {
+		assert.Error(t, <-results)
+	}
+	assert.EqualValues(t, 1, s.p.hits.Load())
+}
+
+// Only a person who may not come in gets 403. Our own trouble says so, there and in the log.
+func TestWhatFailsAtTheEnd(t *testing.T) {
+	s := newSite(t)
+	say := func(status int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	for _, x := range []struct {
+		path string
+		h    http.HandlerFunc
+		want int
+	}{
+		{"/token", say(400, `{"error":"invalid_grant","error_description":"LEAK"}`), 403},
+		{"/token", say(400, `{"error":"invalid_client","error_description":"LEAK"}`), 500},
+		{"/token", say(401, `{"error":"LEAK"}`), 500},
+		{"/token", say(502, "LEAK"), 503},
+		{"/token", say(200, `{"access_token":"LEAK","token_type":"Bearer"}`), 403},
+		{"/keys", say(500, "LEAK"), 503},
+		{"/keys", say(200, `{"keys":[],"x":"`+strings.Repeat("LEAK", 1<<19)+`"}`), 503},
+		{"/userinfo", say(503, "LEAK"), 503},
+		{"/userinfo", say(401, "LEAK"), 500},
+	} {
+		s.p.broken = map[string]http.HandlerFunc{x.path: x.h}
+		s.p.next = map[string]any{"sub": "ann", "preferred_username": "ann"}
+		s.log.Reset()
+		status, body := s.get(s.browser(), "/login")
+		assert.Equal(t, x.want, status, "%s %s", x.path, s.log)
+		assert.NotContains(t, body+s.log.String(), "LEAK")
+		level := `"level":"error"`
+		if x.want == 403 {
+			level = `"level":"warn"`
+		}
+		assert.Contains(t, s.log.String(), level)
+	}
+	s.p.broken = nil
+	require.NoError(t, os.Remove(s.library))
+	_, status, _ := s.signIn("ann", "ann")
+	assert.Equal(t, 500, status, "no library")
+	require.NoError(t, s.st.Close())
+	_, status, _ = s.signIn("ann", "ann")
+	assert.Equal(t, 500, status, "no database")
+}
+
+func TestLongNextFitsInACookie(t *testing.T) {
+	s := newSite(t)
+	s.p.next = map[string]any{"sub": "ann", "preferred_username": "ann", "groups": []string{"makers"}}
+	next := func(n string) string {
+		w := httptest.NewRecorder()
+		s.Login(w, httptest.NewRequest("GET", "/login?next="+url.QueryEscape(n), nil))
+		c := w.Result().Cookies()[0]
+		assert.Less(t, len(c.Name)+len(c.Value), 4000)
+		l, ok := s.openLogin(c.Value)
+		assert.True(t, ok)
+		return l.Next
+	}
+	assert.Equal(t, "/", next("/x?"+strings.Repeat("&", 1900)), "JSON makes six bytes of each")
+	long := "/x?" + strings.Repeat("a", 1900)
+	assert.Equal(t, long, next(long))
+}
+
+// A sign-in while the clock was wrong must not make tokens last for years.
+func TestSignInFromTheFuture(t *testing.T) {
+	s := newSite(t)
+	right := s.now
+	s.now = right.AddDate(5, 0, 0)
+	c, _, _ := s.signIn("ann", "ann")
+	secret := s.token("ann", true, time.Time{})
+	s.now = right
+	status, _ := s.bearer(secret)
+	assert.Equal(t, 401, status)
+	status, _ = s.get(c, "/x")
+	assert.Equal(t, 401, status)
+	s.signIn("ann", "ann")
+	status, _ = s.bearer(secret)
+	assert.Equal(t, 200, status)
+	s.now = right.Add(-time.Minute)
+	status, _ = s.bearer(secret)
+	assert.Equal(t, 200, status, "clocks are set back a little")
+}
+
+func TestLinksApplyTogether(t *testing.T) {
+	s := newSite(t)
+	for _, n := range []string{"ann", "bob"} {
+		s.signIn(n, n)
+	}
+	require.NoError(t, os.Mkdir(filepath.Join(s.library, "third"), 0o700))
+	link := func(sub, dir string) Link { return Link{Issuer: s.p.URL, Subject: sub, Dir: dir} }
+	for name, x := range map[string]struct {
+		links []Link
+		ann   string
+	}{
+		"swap":  {[]Link{link("ann", "bob"), link("bob", "ann")}, "bob"},
+		"chain": {[]Link{link("ann", "ann"), link("bob", "third")}, "ann"},
+	} {
+		s.cfg.Links = x.links
+		require.NoError(t, s.restart(), name)
+		assert.Equal(t, x.ann, s.account("ann").Dir, name)
+		s.cfg.Links = []Link{link("bob", "bob"), link("ann", "ann")}
+		require.NoError(t, s.restart(), name)
+	}
+	s.cfg.Links = []Link{link("ann", "third"), link("eve", "bob")}
+	assert.ErrorContains(t, s.restart(), "entry 2")
+	assert.Equal(t, "ann", s.account("ann").Dir, "a refused file changes nothing")
+
+	// The provider has a new address, so ann is a new person who can't have the folder yet.
+	old := s.p.URL
+	s.cfg.Issuer = "https://new.example"
+	s.cfg.Links = []Link{{Issuer: s.cfg.Issuer, Subject: "ann", Dir: "ann"}}
+	err := s.restart()
+	assert.ErrorContains(t, err, "another issuer")
+	assert.ErrorContains(t, err, "account list")
+	assert.NotContains(t, err.Error(), old)
+	// What the error says to do.
+	s.cfg.Links = append(s.cfg.Links, Link{Issuer: old, Subject: "ann", Dir: "third"})
+	require.NoError(t, s.restart())
+	assert.Equal(t, "third", s.account("ann").Dir)
 }
 
 func TestProviderIsAway(t *testing.T) {
