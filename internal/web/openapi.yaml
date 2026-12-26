@@ -1,0 +1,478 @@
+openapi: 3.1.0
+info:
+  title: freecad-librarian
+  version: "1"
+  description: |
+    A library of FreeCAD designs. A design is all files in one folder whose names differ only in the version:
+    `Jar v1.FCStd` and `Jar v2.FCStd`. People see their own designs, and those that others have tagged `public`.
+
+    **Signing in.** Programs send `Authorization: Bearer fcl_...` with a token that a person made in the browser. A token
+    either only reads, or reads and writes. Browsers use their session. An ended session or a bad token gives 401.
+
+    **Errors** are JSON: `{"error": "a code for programs", "message": "a sentence for people"}`. What a person may not see
+    gives the same 404 as what does not exist.
+
+    **Lists** come in pages. `next` is the `cursor` for the next page, and is empty on the last one.
+
+    **Uploading.** A new file is there at once, but it takes some seconds until it is in the lists: `/events` says when.
+    To save a new state of a design, either use `as=next-version`, or replace the file by sending `If-Match` with
+    the `ETag` that the last download or upload gave.
+
+    **Sharing.** Before adding the tag `public`, ask for `/designs/{id}/sharing` and show its owner what others will see.
+    That changes nothing. Adding the tag answers with the same list as it then is. A file that comes to
+    a public design from elsewhere in the library is not shared by itself: its `shared` and `shareable` are false,
+    until the owner removes `public` and adds it again. Only owners get these two values.
+servers:
+  - url: /
+security:
+  - token: []
+  - session: []
+paths:
+  /healthz:
+    get:
+      summary: Whether the server works
+      description: It gives 503 without its database. `problem` says why no design is converted at present, or is empty.
+      security: []
+      responses:
+        "200": {description: "It works"}
+        "503": {$ref: "#/components/responses/Error"}
+  /login:
+    get:
+      summary: Sign in with a browser
+      security: []
+      parameters:
+        - {name: next, in: query, description: Path on this server to go to afterwards, schema: {type: string}}
+      responses:
+        "303": {description: On to the identity provider}
+        "503": {description: The identity provider can't be reached. Plain text}
+  /oidc/callback:
+    get:
+      summary: Where the identity provider sends the browser back to
+      security: []
+      responses:
+        "303": {description: Signed in}
+        "400": {description: This sign-in has expired. Plain text}
+        "403": {description: Refused. Plain text}
+  /logout:
+    post:
+      summary: End the browser's session
+      security: []
+      responses:
+        "303": {description: On to the start page}
+  /api/v1/openapi.yaml:
+    get:
+      summary: This document
+      security: []
+      responses:
+        "200": {description: OpenAPI, content: {application/yaml: {}}}
+  /api/v1/me:
+    get:
+      summary: Who is asking, and what they can do
+      responses:
+        "200":
+          description: The person
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: {type: string}
+                  folder: {type: string, description: Their folder's name in the library}
+                  read_only: {type: boolean, description: Nothing can be uploaded}
+                  local: {type: boolean, description: "The server runs for one person, without a sign-in"}
+                  token: {type: boolean, description: The request came with a token}
+                  write: {type: boolean, description: False for a token that may only read}
+                  problem: {type: string, description: "Why their list is not up to date or lacks files, or empty"}
+                  server_problem: {type: string, description: "Why no design is converted at present, or empty"}
+                  max_upload: {type: integer, description: Bytes in one file}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/designs:
+    get:
+      summary: Search designs
+      parameters:
+        - {name: q, in: query, schema: {type: string}, description: "Up to 20 words. Each must be in the name, a file's name, a note or a tag"}
+        - {name: tag, in: query, schema: {type: array, items: {type: string}}, explode: true, description: "The design must have all of these. An empty one means: without any tag"}
+        - {name: folder, in: query, schema: {type: string}, description: "Exactly this folder; `.` is the top one"}
+        - {$ref: "#/components/parameters/scope"}
+        - {name: sort, in: query, schema: {type: string, enum: [recent, name], default: recent}}
+        - {$ref: "#/components/parameters/cursor"}
+        - {$ref: "#/components/parameters/limit"}
+      responses:
+        "200":
+          description: A page of designs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  designs:
+                    type: array
+                    items:
+                      allOf:
+                        - {$ref: "#/components/schemas/Card"}
+                        - {type: object, properties: {versions: {type: integer, description: How many there are}}}
+                  total: {type: integer, description: Designs on all pages}
+                  next: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/designs/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: One design with its files
+      responses:
+        "200":
+          description: The design
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Design"}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/designs/{id}/sharing:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: What others see of a design, or would see if it became public now
+      description: For its owner only. This changes nothing.
+      responses:
+        "200":
+          description: The files
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sharing"}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/designs/{id}/tags/{tag}:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+      - name: tag
+        in: path
+        required: true
+        description: "1 to 50 letters a-z, digits and `- _ . : /`. Capital letters become small. Escape `/` as `%2F` and `.` as `%2E`."
+        schema: {type: string}
+    put:
+      summary: Add a tag to an own design
+      description: The tag `public` shares the design with everybody who can sign in.
+      responses:
+        "200":
+          description: The design has the tag
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tags: {type: array, items: {type: string}, description: All that it has now}
+                  sharing: {$ref: "#/components/schemas/Sharing", description: Only after adding `public`}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      summary: Remove a tag from an own design
+      responses:
+        "200":
+          description: The design does not have the tag
+          content:
+            application/json:
+              schema: {type: object, properties: {tags: {type: array, items: {type: string}}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/tags:
+    get:
+      summary: Tags, and how many designs have each
+      parameters:
+        - {$ref: "#/components/parameters/scope"}
+        - {$ref: "#/components/parameters/cursor"}
+        - {$ref: "#/components/parameters/limit"}
+      responses:
+        "200":
+          description: A page of tags. The empty tag, which comes first, counts the designs without any
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tags: {type: array, items: {type: object, properties: {tag: {type: string}, count: {type: integer}}}}
+                  next: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/tags/export:
+    get:
+      summary: All tags of the person's own designs, to take elsewhere
+      responses:
+        "200":
+          description: Every design that has tags
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  designs:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        folder: {type: string}
+                        name: {type: string}
+                        tags: {type: array, items: {type: string}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/folders:
+    get:
+      summary: Folders, and how many designs are right in each
+      parameters:
+        - {$ref: "#/components/parameters/scope"}
+        - {$ref: "#/components/parameters/cursor"}
+        - {$ref: "#/components/parameters/limit"}
+      responses:
+        "200":
+          description: A page of folders
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  folders: {type: array, items: {type: object, properties: {folder: {type: string}, count: {type: integer}}}}
+                  next: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/events:
+    get:
+      summary: Be told when to ask again
+      description: |
+        Server-sent events, all named `changed`. The data is `{"scope": "mine"}` when something of the person's own designs has
+        changed, and `{"scope": "shared"}` when something that they see of other people's has. Ask for the lists after the
+        connection is open, so that nothing falls in between. It ends when the session or token does.
+      responses:
+        "200": {description: A stream without end, content: {text/event-stream: {}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/files:
+    put:
+      summary: Upload a file
+      description: |
+        Nothing is overwritten silently. If the path is taken the answer is 409 `exists`, unless `If-Match` names the
+        content to replace. If the file has other content by then, it is 412 `changed`. A replaced file is kept for 30 days: see
+        `/replaced`. Folders are made as needed. At most 3 uploads at once.
+      parameters:
+        - {name: path, in: query, required: true, schema: {type: string}, description: "In the person's folder, such as `kitchen/Jar v3.FCStd`. FCStd, 3mf, stl, step, stp or md"}
+        - {name: as, in: query, schema: {type: string, enum: [next-version]}, description: "Save it under the version after the highest one there. Not with `If-Match`"}
+        - {name: If-Match, in: header, schema: {type: string}, description: "The `ETag` of the content to replace"}
+      requestBody:
+        required: true
+        description: The file itself, up to 200 MB
+        content: {application/octet-stream: {}}
+      responses:
+        "200":
+          description: Replaced
+          content: {application/json: {schema: {$ref: "#/components/schemas/Saved"}}}
+        "201":
+          description: Saved as a new file
+          content: {application/json: {schema: {$ref: "#/components/schemas/Saved"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/files/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: Download a file
+      description: The `ETag` is the file's SHA-256 in quotes. A file that has changed since it was indexed gives its owner 409 `changed`.
+      responses:
+        "200": {description: The file, content: {application/octet-stream: {}}}
+        "304": {description: It is what `If-None-Match` names}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/files/{id}/mesh:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: The 3D preview of a version
+      description: Always compressed, as `Content-Encoding` says. It gives 409 `not_ready` unless the conversion's status is `ready`.
+      responses:
+        "200": {description: The mesh in the viewer's own format, content: {application/octet-stream: {}}}
+        "304": {description: It is what `If-None-Match` names}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/files/{id}/thumbnail:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: The picture of a version
+      description: It gives 409 `not_ready` unless the conversion's status is `ready`.
+      responses:
+        "200": {description: 400 by 400 pixels, content: {image/png: {}}}
+        "304": {description: It is what `If-None-Match` names}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/files/{id}/retry:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    post:
+      summary: Convert an own version again if that failed
+      responses:
+        "204": {description: Noted}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/replaced:
+    get:
+      summary: The person's own files that uploads have replaced in the last 30 days, the newest first
+      parameters:
+        - {$ref: "#/components/parameters/cursor"}
+        - {$ref: "#/components/parameters/limit"}
+      responses:
+        "200":
+          description: A page of files
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  files:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: {type: string}
+                        path: {type: string, description: Where it was}
+                        sha256: {type: string}
+                        size: {type: integer}
+                        time: {type: string, format: date-time, description: When it was replaced}
+                  next: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/replaced/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: Download a replaced file
+      responses:
+        "200": {description: The file, content: {application/octet-stream: {}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/tokens:
+    get:
+      summary: The person's tokens, the newest first
+      security: [{session: []}]
+      parameters:
+        - {$ref: "#/components/parameters/cursor"}
+        - {$ref: "#/components/parameters/limit"}
+      responses:
+        "200":
+          description: A page of tokens, without their secrets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokens:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: {type: string}
+                        name: {type: string}
+                        write: {type: boolean}
+                        created: {type: string, format: date-time}
+                        expires: {type: string, format: date-time, description: Absent for never}
+                        used: {type: string, format: date-time, description: Absent for never}
+                  next: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+    post:
+      summary: Make a token
+      security: [{session: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: {type: string, maxLength: 100}
+                write: {type: boolean, default: false}
+                expires: {type: string, format: date-time, description: "Within 10 years, or never if absent"}
+      responses:
+        "201":
+          description: The secret, which can't be read again
+          content:
+            application/json:
+              schema: {type: object, properties: {token: {type: string}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/tokens/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    delete:
+      summary: Delete a token
+      security: [{session: []}]
+      responses:
+        "204": {description: It no longer works}
+        default: {$ref: "#/components/responses/Error"}
+components:
+  securitySchemes:
+    token: {type: http, scheme: bearer}
+    session: {type: apiKey, in: cookie, name: __Host-freecad-librarian}
+  parameters:
+    id: {name: id, in: path, required: true, schema: {type: string}}
+    scope: {name: scope, in: query, schema: {type: string, enum: [mine, shared, "mine,shared"], default: "mine,shared"}, description: "Own designs, or public ones of others"}
+    cursor: {name: cursor, in: query, schema: {type: string}, description: "`next` of the page before"}
+    limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+  responses:
+    Error:
+      description: What went wrong
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: {type: string, description: For programs}
+              message: {type: string, description: For people}
+  schemas:
+    Saved:
+      type: object
+      properties:
+        path: {type: string, description: "The path it has, which differs with `as=next-version`"}
+        sha256: {type: string}
+    Card:
+      type: object
+      properties:
+        id: {type: string}
+        owner: {type: string, description: Name for show}
+        mine: {type: boolean}
+        folder: {type: string}
+        name: {type: string, description: Empty for a file called just `v2.FCStd`}
+        tags: {type: array, items: {type: string}}
+        modified: {type: string, format: date-time, description: When any version was last saved}
+        stale: {type: boolean, description: An older version was saved after the current one}
+        current: {$ref: "#/components/schemas/File"}
+    Design:
+      allOf:
+        - {$ref: "#/components/schemas/Card"}
+        - type: object
+          properties:
+            versions: {type: array, items: {$ref: "#/components/schemas/File"}, description: The highest first}
+            exports: {type: array, items: {$ref: "#/components/schemas/File"}}
+            loose_exports: {type: array, items: {$ref: "#/components/schemas/File"}, description: Of a version that is gone}
+            notes: {type: array, items: {$ref: "#/components/schemas/File"}}
+            conflicts: {type: array, items: {$ref: "#/components/schemas/File"}, description: "Copies that Syncthing made. For the owner only"}
+            old_tags: {type: array, items: {type: string}, description: "Tags of a vanished design that had one of these files. For the owner only"}
+    File:
+      type: object
+      properties:
+        id: {type: string}
+        design: {type: string}
+        path: {type: string, description: In its owner's folder}
+        kind: {type: string, enum: [design, export, note, conflict]}
+        size: {type: integer}
+        modified: {type: string, format: date-time}
+        sha256: {type: string}
+        version: {type: string, description: "Such as `v5`"}
+        current: {type: boolean, description: The highest version}
+        from: {type: string, description: ID of the version that an export or note belongs to}
+        shared: {type: boolean, description: "Others see it now. For the owner only, within a design"}
+        shareable: {type: boolean, description: "Others would see it if the owner added `public` now. For the owner only, within a design"}
+        conversion:
+          type: object
+          description: Of a version
+          properties:
+            status: {type: string, enum: [waiting, running, ready, empty, failed]}
+            reason: {type: string}
+            detail: {type: string, description: "What the converter said, and links that lead nowhere. For the owner only"}
+            bodies:
+              type: array
+              items:
+                type: object
+                properties:
+                  name: {type: string}
+                  label: {type: string}
+                  kind: {type: string, enum: [body, link, solid]}
+                  visible: {type: boolean}
+    Sharing:
+      type: object
+      properties:
+        public: {type: boolean}
+        files: {type: array, items: {$ref: "#/components/schemas/File"}, description: "What others can see and download, now or once it is public"}
+        linked: {type: array, items: {type: string}, description: "Paths of other files that show as parts of this design, in 3D and in a 3MF. Others can't download them"}
+        complete: {type: boolean, description: "False if `linked` may lack some, as finding them took too long"}

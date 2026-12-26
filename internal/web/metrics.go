@@ -1,0 +1,80 @@
+package web
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/deweysasser/freecad-librarian/internal/work"
+)
+
+// Metrics gives numbers about the whole library, for Prometheus. It asks nobody who they are, so
+// serve it only where the operator looks.
+func (s *Server) Metrics() http.Handler {
+	var mu sync.Mutex
+	var text string
+	var made time.Time
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if time.Since(made) > 15*time.Second { // it reads a small file for each version
+			fresh, err := s.metrics(r.Context())
+			if err != nil {
+				s.log.Err(err).Msg("Can't make the metrics")
+				http.Error(w, "the metrics can't be made", http.StatusInternalServerError)
+				return
+			}
+			text, made = fresh, time.Now()
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = w.Write([]byte(text))
+	})
+	return mux
+}
+
+func (s *Server) metrics(ctx context.Context) (string, error) {
+	// Versions asks nobody's permission: only numbers may come of it.
+	versions, err := s.st.Versions(ctx)
+	if err != nil {
+		return "", err
+	}
+	designs, states := 0, map[string]int{}
+	for _, f := range versions {
+		if f.Current {
+			designs++
+		}
+		states[s.queue.State(f).Status]++
+	}
+	stopped := 0
+	if s.queue.Problem() != "" {
+		stopped = 1
+	}
+	var b strings.Builder
+	metric := func(name, help string) {
+		fmt.Fprintf(&b, "# HELP freecad_librarian_%s %s\n# TYPE freecad_librarian_%s gauge\n", name, help, name)
+	}
+	metric("designs", "Designs of all accounts that are not disabled.")
+	fmt.Fprintf(&b, "freecad_librarian_designs %d\n", designs)
+	metric("versions", "Their versions by the state of the conversion. The queue is those waiting and running.")
+	for _, state := range []string{work.Waiting, work.Running, work.Ready, work.Empty, work.Failed} {
+		fmt.Fprintf(&b, "freecad_librarian_versions{conversion=%q} %d\n", state, states[state])
+	}
+	metric("conversion_stopped", "1 while nothing is converted, as results can't be saved.")
+	fmt.Fprintf(&b, "freecad_librarian_conversion_stopped %d\n", stopped)
+	metric("last_scan_timestamp_seconds", "When the last complete scan of an account's folder was, or 0 for none since the start.")
+	scans := s.lib.Scanned()
+	for _, id := range slices.Sorted(maps.Keys(scans)) {
+		at := int64(0)
+		if !scans[id].IsZero() {
+			at = scans[id].Unix()
+		}
+		fmt.Fprintf(&b, "freecad_librarian_last_scan_timestamp_seconds{account=%q} %d\n", id, at)
+	}
+	return b.String(), nil
+}
