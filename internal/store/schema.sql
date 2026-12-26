@@ -46,9 +46,15 @@ CREATE TABLE files (
 	design      TEXT,             -- NULL when it matches none
 	made_from   TEXT REFERENCES files (id) ON DELETE SET NULL, -- the version of an export or note
 	current     INTEGER NOT NULL, -- the design's highest version
-	home        TEXT NOT NULL,    -- the first design an export or note was on, as folder/key, or ''
-	doubtful    INTEGER NOT NULL, -- its name has fitted another design as well; this never goes away
-	owner_only  INTEGER NOT NULL, -- never shared: doubtful, or not on its first design
+
+	-- Two reasons to hide an export or note from others. Only the names as they are now decide
+	-- the first. The second is because matching anew must not share a file by itself, and holds
+	-- until the owner publishes the design it is on.
+	names_private   INTEGER NOT NULL, -- its name fits another design as well
+	history_private INTEGER NOT NULL, -- doubted, or not on the design that is its home
+
+	home        TEXT NOT NULL,    -- the first design it was on, or was published with, as folder/key, or ''
+	doubted     INTEGER NOT NULL, -- names_private was once true, or copies of it had other homes
 	UNIQUE (account, path),
 	FOREIGN KEY (account, design) REFERENCES designs (account, id)
 ) STRICT;
@@ -62,7 +68,7 @@ CREATE TABLE vanished_files (
 	path     TEXT NOT NULL,
 	sha256   TEXT NOT NULL,
 	home     TEXT NOT NULL,
-	doubtful INTEGER NOT NULL,
+	doubted  INTEGER NOT NULL,
 	vanished INTEGER NOT NULL,
 	PRIMARY KEY (account, path, sha256)
 ) STRICT, WITHOUT ROWID;

@@ -108,7 +108,8 @@ design does, **except `public`**, which its owner must add again. Otherwise an
 unrelated file reusing an old name would be shared. The same goes when new files
 replace all of a design's versions at once. Files that vanish, move or return never
 widen sharing: an export or note that could once have belonged to another design, or
-that is no longer listed on its first one, stays its owner's until they rename it.
+that is no longer listed on its first one, stays its owner's until they rename it or
+add `public` to the design it is on now, which lists the files that this shares.
 If a new design contains a file with the same SHA-256 as a vanished
 one, the owner is offered the old tags. They are not moved automatically.
 

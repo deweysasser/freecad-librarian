@@ -29,12 +29,12 @@ const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag =
 
 // visibleFile is the same rule for a file f of design d.
 const visibleFile = `(` + visible + ` AND f.design = d.id
-	AND (d.account = :viewer OR ` + shareable + `))`
+	AND (d.account = :viewer OR ` + publishable + ` AND f.history_private = 0))`
 
-// shareable is which files f of a public design d others see. Exports and notes are matched
-// to designs by name, so it is only those in the design's own folder that can belong to no
-// other design.
-const shareable = `(f.folder = d.folder AND f.owner_only = 0
+// publishable is which files f others see from the moment their design d is published. Exports
+// and notes are matched to designs by name, so it is only those in the design's own folder
+// that can belong to no other design. Those that come later may have a past that hides them.
+const publishable = `(f.folder = d.folder AND f.names_private = 0
 	AND f.kind IN ('` + KindDesign + `', '` + KindExport + `', '` + KindNote + `'))`
 
 // Scopes for Query and the counts. An empty scope is both.
@@ -121,7 +121,7 @@ type File struct {
 
 	// Only in a Design, and only for its owner; nil otherwise.
 	Shared    *bool `json:",omitempty"` // others see it now
-	Shareable *bool `json:",omitempty"` // others see it when the design is public
+	Shareable *bool `json:",omitempty"` // others would see it if the owner added Public now
 }
 
 const fileColumns = `f.id, f.account, f.design, f.path, f.kind, f.size, f.modified, f.sha256, f.current, ifnull(f.made_from, '')`
@@ -313,8 +313,8 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		d.Card = cards[0].Card
 
 		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns+`,
-			CASE WHEN d.account = :viewer THEN `+shareable+` AND `+isPublic+` END,
-			CASE WHEN d.account = :viewer THEN `+shareable+` END
+			CASE WHEN d.account = :viewer THEN `+isPublic+` AND `+publishable+` AND f.history_private = 0 END,
+			CASE WHEN d.account = :viewer THEN `+publishable+` AND (f.history_private = 0 OR NOT `+isPublic+`) END
 			FROM designs d JOIN files f ON `+visibleFile+f.where+` ORDER BY f.path`, f.args...)
 		files, err := collect(rows, err, func(rows *sql.Rows) (f File, err error) {
 			dest, done := f.into()

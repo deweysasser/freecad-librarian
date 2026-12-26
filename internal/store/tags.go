@@ -36,11 +36,22 @@ func NormalTag(tag string) (string, error) {
 	return lower, nil
 }
 
-// AddTag tags one of account's own designs. Adding a tag it has does nothing.
+// AddTag tags one of account's own designs. Adding a tag it has does nothing. Adding Public
+// is the owner agreeing to share the files that Design calls Shareable.
 func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
 	return s.changeTag(ctx, account, design, tag, func(tx *sql.Tx, tag string) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO tags (design, tag) VALUES (?, ?) ON CONFLICT DO NOTHING`, design, tag); err != nil {
+		result, err := tx.ExecContext(ctx, `INSERT INTO tags (design, tag) VALUES (?, ?) ON CONFLICT DO NOTHING`, design, tag)
+		if err != nil {
 			return err
+		}
+		added, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if tag == Public && added > 0 {
+			if err := forgive(ctx, tx, design); err != nil {
+				return err
+			}
 		}
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM tags WHERE design = ?`, design).Scan(&n); err != nil {
@@ -51,6 +62,24 @@ func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
 		}
 		return nil
 	})
+}
+
+// forgive lets go of the past of the files that are being published with a design. The design
+// is their home from now on, also for copies of them that have vanished and may return.
+func forgive(ctx context.Context, tx *sql.Tx, design string) error {
+	const files = ` FROM files f JOIN designs d ON d.id = f.design
+		WHERE d.id = :design AND f.history_private = 1 AND ` + publishable
+	const home = `(SELECT folder || '/' || key FROM designs WHERE id = :design)`
+	for _, query := range []string{
+		`UPDATE vanished_files SET home = ` + home + `, doubted = 0
+			WHERE account = (SELECT account FROM designs WHERE id = :design) AND sha256 IN (SELECT f.sha256` + files + `)`,
+		`UPDATE files SET home = ` + home + `, doubted = 0, history_private = 0 WHERE id IN (SELECT f.id` + files + `)`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, sql.Named("design", design)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RemoveTag takes a tag off one of account's own designs. Removing one it lacks does nothing.

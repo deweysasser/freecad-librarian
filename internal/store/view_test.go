@@ -381,7 +381,8 @@ func TestAtOnce(t *testing.T) {
 
 // An export that may belong to another design is its owner's alone, even beside a public one.
 func TestOwnerOnlyExport(t *testing.T) {
-	for _, loose := range []bool{false, true} {
+	for i := range 4 {
+		loose, reason := i%2 == 1, i/2
 		l := newLib(t)
 		l.replace(l.ann, entries("Jar v1.FCStd", "Jar v1-Lid.stl", "Jar v7-Rim.stl")...)
 		id := l.find(l.ann, "", "Jar")
@@ -393,7 +394,7 @@ func TestOwnerOnlyExport(t *testing.T) {
 		files := list(l.design(l.bob, id))
 		require.Len(t, files, 1)
 
-		_, err := l.db.Exec(`UPDATE files SET owner_only = 1 WHERE id = ?`, files[0].ID)
+		_, err := l.db.Exec(`UPDATE files SET names_private = ?1, history_private = 1 - ?1 WHERE id = ?2`, reason, files[0].ID)
 		require.NoError(t, err)
 		assert.Empty(t, list(l.design(l.bob, id)))
 		_, err = l.File(ctx, Viewer{l.bob}, files[0].ID)

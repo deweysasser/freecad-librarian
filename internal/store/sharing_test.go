@@ -2,8 +2,10 @@ package store
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // names decides which exports may belong to another design, and Replace has to store that.
@@ -58,11 +60,14 @@ func TestSharingNeverWidensByMatching(t *testing.T) {
 
 	// Back with its first design, it is shared as any other.
 	l := newLib(t)
-	l.replace(l.ann, jar, big, lid)
-	l.replace(l.ann, jar, lid)
-	l.replace(l.ann, jar, big, lid)
+	otherBig := entry("other/Jar-Big v1.FCStd")
+	l.replace(l.ann, big, otherBig, lid)
 	id := l.find(l.ann, ".", "Jar-Big")
 	l.tag(l.ann, id, "public")
+	l.tag(l.ann, l.find(l.ann, "other", "Jar-Big"), "public")
+	l.replace(l.ann, big, otherBig, moved)
+	assert.Empty(t, l.found(l.bob, Query{Words: []string{"lid"}}))
+	l.replace(l.ann, big, otherBig, lid)
 	assert.Len(t, l.design(l.bob, id).Exports, 1)
 
 	// It had no design when it was first seen.
@@ -212,4 +217,117 @@ func TestDesignMovedOverAPublicOne(t *testing.T) {
 			}
 		})
 	}
+}
+
+// flagged is the paths of the files that the owner is told others see, and would see.
+func (l *lib) flagged(account, id string) (shared, shareable []string) {
+	l.t.Helper()
+	for _, f := range allFiles(l.design(account, id)) {
+		if *f.Shared {
+			shared = append(shared, f.Path)
+		}
+		if *f.Shareable {
+			shareable = append(shareable, f.Path)
+		}
+	}
+	return shared, shareable
+}
+
+// Publishing a design is agreeing to share the files it has, whatever their past.
+func TestPublishAfterFolderRename(t *testing.T) {
+	l := newLib(t)
+	names := []string{"Jar v1.FCStd", "Jar v1-Lid.stl", "Jar v1.md"}
+	in := func(folder string) (es []Entry, ps []string) {
+		for _, n := range names {
+			e := entry(folder + "/" + n)
+			e.SHA256 = "content of " + n
+			es, ps = append(es, e), append(ps, e.Path)
+		}
+		return es, ps
+	}
+	box, _ := in("box")
+	l.replace(l.ann, box...)
+	l.tag(l.ann, l.find(l.ann, "", "Jar"), "public")
+	crate, all := in("crate")
+	l.replace(l.ann, crate...)
+	id := l.find(l.ann, "crate", "Jar")
+	shared, shareable := l.flagged(l.ann, id)
+	assert.Empty(t, shared)
+	assert.Equal(t, all, shareable)
+
+	l.tag(l.ann, id, "public")
+	check := func() {
+		t.Helper()
+		assert.Equal(t, all, paths(allFiles(l.design(l.bob, id))))
+		shared, shareable = l.flagged(l.ann, id)
+		assert.Equal(t, all, shared)
+		assert.Equal(t, all, shareable)
+	}
+	check()
+	l.replace(l.ann, append(crate, entry("Unrelated.stl"))...)
+	check()
+	l.replace(l.ann, crate[0])
+	l.replace(l.ann, crate...)
+	check() // the files it was published with, back after a while
+}
+
+func TestPublishAgain(t *testing.T) {
+	l := newLib(t)
+	jar, big, lid, away := entry("Jar.FCStd"), entry("Jar-Big v1.FCStd"), entry("Jar-Big v1-Lid.stl"), entry("away/Jar.stl")
+	l.replace(l.ann, jar, big, lid, away)
+	id := l.find(l.ann, ".", "Jar")
+	l.tag(l.ann, id, "public")
+
+	l.replace(l.ann, jar, lid, away)
+	for range 2 {
+		assert.Equal(t, []string{"Jar.FCStd"}, paths(allFiles(l.design(l.bob, id))))
+		shared, shareable := l.flagged(l.ann, id)
+		assert.Equal(t, []string{"Jar.FCStd"}, shared)
+		assert.Equal(t, shared, shareable, "nothing more to be had by adding a tag it has")
+		l.tag(l.ann, id, "public")
+	}
+
+	require.NoError(t, l.RemoveTag(ctx, l.ann, id, "public"))
+	shared, shareable := l.flagged(l.ann, id)
+	assert.Empty(t, shared)
+	assert.Equal(t, []string{"Jar.FCStd", "Jar-Big v1-Lid.stl"}, shareable, "not the one in another folder")
+	l.tag(l.ann, id, "kitchen")
+	l.tag(l.ann, id, "public")
+	assert.Equal(t, shareable, paths(allFiles(l.design(l.bob, id))))
+
+	// What the names say now is never cleared, and is history once they stop saying it.
+	l = newLib(t)
+	v5, b, part := entry("Jar v5.FCStd"), entry("Jar-Big v1.FCStd"), entry("Jar v5-Big.stl")
+	l.replace(l.ann, v5, b, part)
+	id = l.find(l.ann, ".", "Jar")
+	l.tag(l.ann, id, "public")
+	assert.Empty(t, l.design(l.bob, id).Exports)
+	_, shareable = l.flagged(l.ann, id)
+	assert.NotContains(t, shareable, part.Path)
+	l.replace(l.ann, v5, part)
+	assert.Empty(t, l.design(l.bob, id).Exports)
+	require.NoError(t, l.RemoveTag(ctx, l.ann, id, "public"))
+	l.tag(l.ann, id, "public")
+	assert.Equal(t, []string{part.Path}, paths(l.design(l.bob, id).Exports))
+}
+
+// The owner publishes while a Replace is on its way. A file that was not on the design then
+// is shared only if its past allows it.
+func TestPublishDuringReplace(t *testing.T) {
+	l := newLib(t)
+	jar, big, lid, fresh := entry("Jar.FCStd"), entry("Jar-Big v1.FCStd"), entry("Jar-Big v1-Lid.stl"), entry("Jar-Rim.stl")
+	l.replace(l.ann, jar, big, lid)
+	id := l.find(l.ann, ".", "Jar")
+	published := false
+	l.Now = func() time.Time { // called between matching the files and writing them
+		if !published {
+			published = true
+			l.tag(l.ann, id, "public")
+		}
+		return l.now
+	}
+	l.replace(l.ann, jar, lid, fresh)
+	require.True(t, published)
+	assert.Equal(t, []string{"Jar-Big v1-Lid.stl", "Jar-Rim.stl"}, paths(l.design(l.ann, id).Exports))
+	assert.Equal(t, []string{"Jar-Rim.stl"}, paths(l.design(l.bob, id).Exports))
 }

@@ -39,9 +39,9 @@ type Entry struct {
 
 // place is where a file belongs.
 type place struct {
-	design   *group // nil if nowhere
-	from     string // path of the version an export or note belongs to
-	doubtful bool   // the name fits another design as well
+	design       *group // nil if nowhere
+	from         string // path of the version an export or note belongs to
+	namesPrivate bool   // the name fits another design as well
 }
 
 // group is a design as its files describe it.
@@ -82,8 +82,9 @@ func (s *Store) Replace(ctx context.Context, account string, entries []Entry) (c
 	if err != nil {
 		return false, err
 	}
+	now := s.Now()
 	err = s.write(ctx, func(tx *sql.Tx) error {
-		return replace(ctx, tx, s.Now(), account, entries, groups, places)
+		return replace(ctx, tx, now, account, entries, groups, places)
 	})
 	if err != nil {
 		return false, err
@@ -100,17 +101,18 @@ type indexed struct {
 }
 
 // past is what matching an export or note must not forget: visibility may only narrow when
-// the files around it change. See the columns of the same names.
+// the files around it change, until the owner publishes the design it is on. See the columns
+// of the same names.
 type past struct {
-	home     string
-	doubtful bool
+	home    string
+	doubted bool
 }
 
 // and joins what is remembered of one file in several places.
 func (p past) and(q past) past {
 	return past{
-		home:     cmp.Or(p.home, q.home),
-		doubtful: p.doubtful || q.doubtful || p.home != "" && q.home != "" && p.home != q.home,
+		home:    cmp.Or(p.home, q.home),
+		doubted: p.doubted || q.doubted || p.home != "" && q.home != "" && p.home != q.home,
 	}
 }
 
@@ -123,9 +125,9 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 	if known == 0 {
 		return nil, ErrNotFound
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, path, kind, sha256, ifnull(design, ''), size, modified, home, doubtful FROM files WHERE account = ?`, account)
+	rows, err := tx.QueryContext(ctx, `SELECT id, path, kind, sha256, ifnull(design, ''), size, modified, home, doubted FROM files WHERE account = ?`, account)
 	files, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
-		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.design, &f.size, &f.modified, &f.home, &f.doubtful)
+		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.design, &f.size, &f.modified, &f.home, &f.doubted)
 		return f, err
 	})
 	had := map[string]indexed{}
@@ -151,9 +153,9 @@ func pastOf(ctx context.Context, tx *sql.Tx, account string, had map[string]inde
 	for _, f := range had {
 		remember(f)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT path, sha256, home, doubtful FROM vanished_files WHERE account = ?`, account)
+	rows, err := tx.QueryContext(ctx, `SELECT path, sha256, home, doubted FROM vanished_files WHERE account = ?`, account)
 	gone, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
-		err = rows.Scan(&f.path, &f.sha256, &f.home, &f.doubtful)
+		err = rows.Scan(&f.path, &f.sha256, &f.home, &f.doubted)
 		return f, err
 	})
 	for _, f := range gone {
@@ -236,7 +238,7 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 		if !ok {
 			continue
 		}
-		p := place{doubtful: m.OwnerOnly}
+		p := place{namesPrivate: m.OwnerOnly}
 		if m.DesignStem != nil {
 			p.design, p.from = places[m.DesignStem.ID].design, m.DesignStem.ID
 		} else {
@@ -362,10 +364,10 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 				return err
 			}
 		}
-		if f.home != "" || f.doubtful {
-			if err := exec(`INSERT INTO vanished_files (account, path, sha256, home, doubtful, vanished) VALUES (?, ?, ?, ?, ?, ?)
-				ON CONFLICT DO UPDATE SET home = excluded.home, doubtful = excluded.doubtful, vanished = excluded.vanished`,
-				account, f.path, f.sha256, f.home, f.doubtful, nanos(now)); err != nil {
+		if f.home != "" || f.doubted {
+			if err := exec(`INSERT INTO vanished_files (account, path, sha256, home, doubted, vanished) VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT DO UPDATE SET home = excluded.home, doubted = excluded.doubted, vanished = excluded.vanished`,
+				account, f.path, f.sha256, f.home, f.doubted, nanos(now)); err != nil {
 				return err
 			}
 		}
@@ -378,12 +380,13 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 	}
 
 	put, err := tx.PrepareContext(ctx, `
-		INSERT INTO files (id, account, path, folder, kind, size, modified, sha256, search, design, made_from, current, home, doubtful, owner_only)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, ''), nullif(?, ''), ?, ?, ?, ?)
+		INSERT INTO files (id, account, path, folder, kind, size, modified, sha256, search, design, made_from, current, names_private, history_private, home, doubted)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, ''), nullif(?, ''), ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE
 		SET kind = excluded.kind, size = excluded.size, modified = excluded.modified, sha256 = excluded.sha256, search = excluded.search,
 			design = excluded.design, made_from = excluded.made_from, current = excluded.current,
-			home = excluded.home, doubtful = excluded.doubtful, owner_only = excluded.owner_only`)
+			names_private = excluded.names_private, history_private = excluded.history_private,
+			home = excluded.home, doubted = excluded.doubted`)
 	if err != nil {
 		return err
 	}
@@ -403,7 +406,7 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 				search += "\n" + names.Key(strings.ToValidUTF8(e.Text[:min(len(e.Text), maxText)], "\uFFFD"))
 			}
 			var known past
-			ownerOnly := false
+			historyPrivate := false
 			if e.Kind == KindExport || e.Kind == KindNote {
 				here := ""
 				if p.design != nil {
@@ -411,11 +414,11 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 				}
 				known = remembered(e)
 				known.home = cmp.Or(known.home, here)
-				known.doubtful = known.doubtful || p.doubtful
-				ownerOnly = known.doubtful || known.home != here
+				known.doubted = known.doubted || p.namesPrivate
+				historyPrivate = known.doubted || known.home != here
 			}
 			if _, err := put.ExecContext(ctx, ids[e.Path], account, e.Path, path.Dir(e.Path), e.Kind, e.Size, nanos(e.ModTime), e.SHA256,
-				search, design, ids[p.from], current, known.home, known.doubtful, ownerOnly); err != nil {
+				search, design, ids[p.from], current, p.namesPrivate, historyPrivate, known.home, known.doubted); err != nil {
 				return err
 			}
 		}

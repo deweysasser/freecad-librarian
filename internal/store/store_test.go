@@ -124,7 +124,7 @@ func TestReplaceAfterRestart(t *testing.T) {
 	es := entries("Jar v5.FCStd", "Jar-Big v1.FCStd", "Jar v5-Big.stl")
 	l.replace(l.ann, es...)
 	l.tag(l.ann, l.find(l.ann, "", "Jar"), "public")
-	_, err := l.db.Exec(`UPDATE files SET owner_only = 0`)
+	_, err := l.db.Exec(`UPDATE files SET names_private = 0, history_private = 0`)
 	require.NoError(t, err)
 	assert.Len(t, l.found(l.bob, Query{Words: []string{"v5-big"}}), 1)
 
