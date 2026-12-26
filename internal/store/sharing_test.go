@@ -284,14 +284,13 @@ func TestPublishAgain(t *testing.T) {
 		shared, shareable := l.flagged(l.ann, id)
 		assert.Equal(t, []string{"Jar.FCStd"}, shared)
 		assert.Equal(t, shared, shareable, "nothing more to be had by adding a tag it has")
-		l.tag(l.ann, id, "public")
+		l.tag(l.ann, id, "public", "kitchen")
 	}
 
 	require.NoError(t, l.RemoveTag(ctx, l.ann, id, "public"))
 	shared, shareable := l.flagged(l.ann, id)
 	assert.Empty(t, shared)
 	assert.Equal(t, []string{"Jar.FCStd", "Jar-Big v1-Lid.stl"}, shareable, "not the one in another folder")
-	l.tag(l.ann, id, "kitchen")
 	l.tag(l.ann, id, "public")
 	assert.Equal(t, shareable, paths(allFiles(l.design(l.bob, id))))
 
