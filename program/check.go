@@ -26,8 +26,6 @@ import (
 // allowedFailures is how many designs of the baseline may fail before the converter is not good enough.
 const allowedFailures = 6
 
-const batchSize = 20
-
 // CheckConverter converts a whole library and compares the outer dimensions with recorded ones.
 type CheckConverter struct {
 	Library  string `required:"" type:"existingdir" help:"Folder of designs; it is only read"`
@@ -82,7 +80,7 @@ func (c *CheckConverter) Run(ctx context.Context) error {
 		})
 	}
 	go func() {
-		for batch := range slices.Chunk(designs, batchSize) {
+		for batch := range slices.Chunk(designs, convert.MaxBatch) {
 			batches <- batch
 		}
 		close(batches)

@@ -2,8 +2,12 @@ package program
 
 import (
 	"encoding/binary"
+	"fmt"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/deweysasser/freecad-librarian/internal/convert"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,4 +48,62 @@ func TestMeshSize(t *testing.T) {
 	assert.Error(t, err)
 	_, err = meshSize(nil)
 	assert.Error(t, err)
+}
+
+// box is the raw mesh of nothing, with the given size.
+func box(t *testing.T, x, y, z float32) []byte {
+	t.Helper()
+	b, err := binary.Append(make([]byte, 8), binary.LittleEndian, []float32{x, y, z, max(x, y, z)}) // 0 vertices, 0 triangles
+	require.NoError(t, err)
+	return b
+}
+
+func TestReport(t *testing.T) {
+	baseline := map[string][3]float64{}
+	for i := range 10 {
+		baseline[fmt.Sprint("known", i)] = [3]float64{10, 20, 30}
+	}
+	good := convert.Reply{Data: box(t, 10, 20, 30)}
+	failed := convert.Reply{Reason: "failed"}
+	// designs returns the ten of the baseline, the first few with another reply.
+	designs := func(n int, instead convert.Reply) []checked {
+		var out []checked
+		for i := range 10 {
+			d := checked{hash: fmt.Sprint("known", i), reply: good}
+			if i < n {
+				d.reply = instead
+			}
+			out = append(out, d)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name    string
+		designs []checked
+		pass    bool
+	}{
+		{"all good", designs(0, failed), true},
+		{"6 failed", designs(6, failed), true},
+		{"7 failed", designs(7, failed), false},
+		{"7 timed out", designs(7, convert.Reply{Reason: "timeout"}), false},
+		{"7 empty", designs(7, convert.Reply{Reason: "empty"}), false},
+		{"7 with a bad mesh", designs(7, convert.Reply{Data: []byte("junk")}), false},
+		{"1 with another size", designs(1, convert.Reply{Data: box(t, 10, 20, 31)}), false},
+		{"6 not in the library", designs(0, failed)[6:], true},
+		{"7 not in the library", designs(0, failed)[7:], false},
+		{"3 failed and 4 not in the library", designs(3, failed)[:6], false},
+		{"others may fail", append(designs(0, failed), slices.Repeat([]checked{{hash: "other", reply: failed}}, 9)...), true},
+		{"others may have any size", append(designs(0, failed), checked{hash: "other", reply: convert.Reply{Data: box(t, 1, 1, 1)}}), true},
+		{"empty library", nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			results := make(chan checked, len(c.designs))
+			for _, d := range c.designs {
+				results <- d
+			}
+			close(results)
+			err := report(results, baseline, time.Now())
+			assert.Equal(t, c.pass, err == nil)
+		})
+	}
 }
