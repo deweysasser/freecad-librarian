@@ -286,21 +286,30 @@ func (s *Server) exportTags(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusOK, map[string]any{"designs": list})
 }
 
-// sharing is what others see of a design, or would see if its owner added "public" now.
+// sharing is what others see of a design, or would see if its owner added "public" now. It is for
+// the owner only.
 type sharing struct {
-	Public bool   `json:"public"`
-	Files  []file `json:"files"`
-	// Files that the versions link to. Others see them as parts of this design, in 3D and in a 3MF,
-	// but can't download them.
-	Linked   []string `json:"linked"`
-	Complete bool     `json:"complete"` // Linked has all
+	Public bool         `json:"public"`
+	Files  []sharedFile `json:"files"`
+	// False if Linked and Missing may lack something, as finding all took too long.
+	Complete bool `json:"complete"`
+}
+
+// sharedFile is a file that others can see and download. For a version it has the paths of the files
+// that it links to, however indirectly. Others see those as parts of its preview and in a 3MF, but
+// can't download them. Nothing here tells others their paths, though those of direct links are in the
+// version itself, which they can download. Whatever turns up later at a missing one will show too.
+type sharedFile struct {
+	file
+	Linked  []string `json:"linked,omitempty"`
+	Missing []string `json:"missing,omitempty"`
 }
 
 // lookingAtLinks is how long an answer may take to find out what a design links to.
 const lookingAtLinks = 10 * time.Second
 
 func (s *Server) sharingOf(ctx context.Context, owner store.Account, d store.Design) (sharing, error) {
-	out := sharing{Public: slices.Contains(d.Tags, store.Public), Files: []file{}, Linked: []string{}, Complete: true}
+	out := sharing{Public: slices.Contains(d.Tags, store.Public), Files: []sharedFile{}, Complete: true}
 	folder, err := s.lib.Folder(owner)
 	if err != nil {
 		return out, err
@@ -308,29 +317,23 @@ func (s *Server) sharingOf(ctx context.Context, owner store.Account, d store.Des
 	defer folder.Close()
 	ctx, cancel := context.WithTimeout(ctx, lookingAtLinks)
 	defer cancel()
-	known := map[string]bool{}
-	var linked []string
 	for _, f := range slices.Concat(d.Versions, d.Exports, d.LooseExports, d.Notes) {
 		if f.Shareable == nil || !*f.Shareable {
 			continue
 		}
-		out.Files = append(out.Files, s.file(f, true))
-		known[f.Path] = true
+		shared := sharedFile{file: s.file(f, true)}
 		if f.Kind == store.KindDesign {
-			paths, _, err := fcstd.Closure(ctx, folder, f.Path)
-			if err != nil && ctx.Err() != nil {
+			paths, missing, err := fcstd.Closure(ctx, folder, f.Path)
+			switch {
+			case err == nil:
+				shared.Linked, shared.Missing = paths[1:], missing // the first is the version itself
+			case ctx.Err() != nil:
 				out.Complete = false
 			}
-			linked = append(linked, paths...) // none of a file that can't be read, which has no preview either
+			// Any other file that can't be read has no preview that could show parts.
 		}
+		out.Files = append(out.Files, shared)
 	}
-	for _, p := range linked {
-		if !known[p] {
-			known[p] = true
-			out.Linked = append(out.Linked, p)
-		}
-	}
-	slices.Sort(out.Linked)
 	return out, nil
 }
 

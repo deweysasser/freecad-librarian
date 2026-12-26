@@ -209,6 +209,35 @@ func TestDetailIsForTheOwner(t *testing.T) {
 	assert.NotContains(t, theirs.body, "SECRET")
 }
 
+// A public assembly shows a private part. Others get that picture, and nothing else of the part.
+func TestPrivatePartOfAPublicAssembly(t *testing.T) {
+	f := newFixture(t)
+	f.put(f.ann, "Rack.FCStd", freecad(t, "hidden/Foot.FCStd", "hidden/Gone.FCStd"))
+	f.put(f.ann, "hidden/Foot.FCStd", freecad(t))
+	f.index(f.ann)
+	f.publish(f.ann, "Rack")
+	f.convert()
+	rack, foot := f.design(f.ann, "Rack"), f.design(f.ann, "Foot")
+	require.Eventually(t, func() bool { return f.queue.State(rack.Current).Status == "ready" }, 20*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return f.queue.State(foot.Current).Status == "ready" }, 20*time.Second, 5*time.Millisecond)
+
+	mine := f.as(f.ann, "GET", "/api/v1/designs/"+rack.ID, "")
+	assert.Contains(t, mine.body, "Gone", "the owner is told what is missing")
+	for _, target := range []string{"/mesh", "/thumbnail", ""} {
+		assert.Equal(t, 200, f.as(f.bob, "GET", "/api/v1/files/"+rack.Current.ID+target, "").StatusCode, target)
+		assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/files/"+foot.Current.ID+target, "").StatusCode, target)
+	}
+	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/designs/"+foot.ID, "").StatusCode)
+	for _, target := range []string{"/api/v1/designs", "/api/v1/designs?q=foot", "/api/v1/designs/" + rack.ID, "/api/v1/designs/" + rack.ID + "/sharing",
+		"/api/v1/files/" + rack.Current.ID + "/mesh", "/api/v1/files/" + rack.Current.ID + "/thumbnail", "/api/v1/folders", "/api/v1/tags"} {
+		r := f.as(f.bob, "GET", target, "")
+		all := r.body + fmt.Sprint(r.Header)
+		for _, private := range []string{"Foot", "Gone", "hidden", foot.ID, foot.Current.ID, foot.Current.SHA256} {
+			assert.NotContains(t, all, private, target)
+		}
+	}
+}
+
 // The index is behind the folder for some seconds. What is private and moved over a shared path
 // must not go out in that time.
 func TestPrivateFileOverASharedPath(t *testing.T) {

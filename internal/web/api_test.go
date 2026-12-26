@@ -268,9 +268,11 @@ func TestTagsAndFolders(t *testing.T) {
 }
 
 type sharingJSON struct {
-	Public   bool
-	Files    []struct{ Path string }
-	Linked   []string
+	Public bool
+	Files  []struct {
+		Path            string
+		Linked, Missing []string
+	}
 	Complete bool
 }
 
@@ -292,12 +294,28 @@ func TestSharing(t *testing.T) {
 	f.index(f.ann)
 	id := f.design(f.ann, "Rack").ID
 	want := []string{"rack/Rack v2.FCStd", "rack/Rack v1.FCStd", "rack/Rack v2.stl"}
-	linked := []string{"parts/Foot.FCStd", "parts/Screw.FCStd"}
+	parts := func(s sharingJSON) {
+		t.Helper()
+		assert.True(t, s.Complete)
+		assert.ElementsMatch(t, want, s.paths())
+		for _, f := range s.Files {
+			switch f.Path {
+			case want[0]:
+				assert.ElementsMatch(t, []string{"parts/Foot.FCStd", "parts/Screw.FCStd", "rack/Rack v1.FCStd"}, f.Linked)
+				assert.Equal(t, []string{"rack/gone.FCStd"}, f.Missing)
+			case want[1]:
+				assert.ElementsMatch(t, []string{"parts/Foot.FCStd", "parts/Screw.FCStd"}, f.Linked)
+				assert.Empty(t, f.Missing)
+			default:
+				assert.Empty(t, append(f.Linked, f.Missing...))
+			}
+		}
+	}
 
 	var before sharingJSON
 	f.as(f.ann, "GET", "/api/v1/designs/"+id+"/sharing", "").json(t, 200, &before)
-	assert.Equal(t, sharingJSON{Files: before.Files, Linked: linked, Complete: true}, before)
-	assert.ElementsMatch(t, want, before.paths())
+	assert.False(t, before.Public)
+	parts(before)
 	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/designs/"+id, "").StatusCode, "asking changes nothing")
 
 	var after struct {
@@ -307,8 +325,7 @@ func TestSharing(t *testing.T) {
 	f.as(f.ann, "PUT", "/api/v1/designs/"+id+"/tags/Public", "").json(t, 200, &after)
 	assert.Equal(t, []string{"public"}, after.Tags)
 	assert.True(t, after.Sharing.Public)
-	assert.ElementsMatch(t, want, after.Sharing.paths())
-	assert.Equal(t, linked, after.Sharing.Linked)
+	parts(after.Sharing)
 
 	// What moves there later is not shared by itself, and the list says so.
 	f.put(f.ann, "rack/Rack v3.FCStd", freecad(t, "Screw.FCStd"))

@@ -19,7 +19,8 @@ info:
     the `ETag` that the last download or upload gave.
 
     **Sharing.** Before adding the tag `public`, ask for `/designs/{id}/sharing` and show its owner what others will see.
-    That changes nothing. Adding the tag answers with the same list as it then is. A file that comes to
+    That changes nothing. It also lists the files that each version links to: others see those as parts of the preview,
+    even if they are private. Adding the tag answers with the same list as it then is. A file that comes to
     a public design from elsewhere in the library is not shared by itself: its `shared` and `shareable` are false,
     until the owner removes `public` and adds it again. Only owners get these two values.
 servers:
@@ -471,8 +472,26 @@ components:
                   visible: {type: boolean}
     Sharing:
       type: object
+      description: For the design's owner only
       properties:
         public: {type: boolean}
-        files: {type: array, items: {$ref: "#/components/schemas/File"}, description: "What others can see and download, now or once it is public"}
-        linked: {type: array, items: {type: string}, description: "Paths of other files that show as parts of this design, in 3D and in a 3MF. Others can't download them"}
-        complete: {type: boolean, description: "False if `linked` may lack some, as finding them took too long"}
+        files:
+          type: array
+          description: What others can see and download, now or once the design is public
+          items:
+            allOf:
+              - {$ref: "#/components/schemas/File"}
+              - type: object
+                properties:
+                  linked:
+                    type: array
+                    items: {type: string}
+                    description: |
+                      Of a version: paths of all files that it links to, directly or not. Others see them as parts of its preview
+                      and in a 3MF, even if those files are private. They can't download them. This API does not tell others the paths, but
+                      FreeCAD writes those of direct links into the version's own file, which others can download.
+                  missing:
+                    type: array
+                    items: {type: string}
+                    description: "Of a version: links that lead to nothing now. A file that turns up there later will show as well"
+        complete: {type: boolean, description: "False if `linked` and `missing` may lack something, as finding all took over 10 seconds"}
