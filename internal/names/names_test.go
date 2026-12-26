@@ -25,6 +25,9 @@ func TestSplit(t *testing.T) {
 		{"Valve", "Valve", ""},
 		{" Valve ", "Valve", ""},
 		{"Lid v2xy", "Lid v2xy", ""},
+		// Unlike the prototype: trailing separators are not part of a name.
+		{"Hook-", "Hook", ""},
+		{"Hook_ - ", "Hook", ""},
 		// The prototype's regexp backs off to a shorter version that ends at a separator.
 		{"Lid v4_1xy", "Lid_1xy", "v4"},
 		// Only the first version counts.
@@ -74,8 +77,12 @@ func TestNext(t *testing.T) {
 		"Jar-v5":           "Jar-v6",
 		"Lid v0_4_1":       "Lid v0_4_2",
 		"Balm v4b":         "Balm v5",
+		"Balm v4b_2":       "Balm v5b_2", // "v5_2" would be another design
+		"Balm v4b_x":       "Balm v5_x",
 		"Rack-v4-Assembly": "Rack-v5-Assembly",
 		"Hook":             "Hook v2",
+		"Hook-":            "Hook v2",
+		"Hook_ - ":         "Hook v2",
 		"Hook V9":          "Hook V10",
 		"Hook v009":        "Hook v010",
 		"Lid v1.9":         "Lid v1.10",
@@ -91,7 +98,7 @@ func TestKeyUnicode(t *testing.T) {
 	assert.NotEqual(t, Key("Jar\xff"), Key("Jar\xfe"), "names that are not UTF-8 stay apart")
 }
 
-func TestSameVersionTwice(t *testing.T) {
+func TestSeparatorStyleKeepsNameAndVersion(t *testing.T) {
 	designs := map[string][]Version{}
 	for _, stem := range []string{"Jar v5", "Jar-v5"} {
 		name, v := Split(stem)
@@ -103,13 +110,14 @@ func TestSameVersionTwice(t *testing.T) {
 }
 
 func FuzzNames(f *testing.F) {
-	for _, s := range []string{"", "v", "v1", "Jar v4_1xy", "Jar v99999999999999999999b", "\xff v1-", "-v.1._"} {
+	for _, s := range []string{"", "v", "v1", "Jar v4_1xy", "Jar v99999999999999999999b", "\xff v1-", "-v.1._", "Hook-", "Jar v1\t-", "v0A_00"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
 		name, v := Split(s)
 		_ = Key(name)
-		_, next := Split(Next(s))
+		nextName, next := Split(Next(s))
+		assert.Equal(t, Key(name), Key(nextName), "%q is followed by %q, the same design", s, Next(s))
 		if v.Label != "" && v.Nums[len(v.Nums)-1] < math.MaxInt {
 			assert.Equal(t, 1, Compare(next, v), "after %q comes %q", s, Next(s))
 		}
