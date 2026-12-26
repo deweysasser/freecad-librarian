@@ -1,12 +1,20 @@
 package store
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// as is a file with some content.
+func as(p, content string) Entry {
+	e := entry(p)
+	e.SHA256 = content
+	return e
+}
 
 // names decides which exports may belong to another design, and Replace has to store that.
 func TestOwnerOnlyFromNames(t *testing.T) {
@@ -20,11 +28,9 @@ func TestOwnerOnlyFromNames(t *testing.T) {
 	// The other design goes, and it stays hidden.
 	l.replace(l.ann, entries("Jar v5.FCStd", "Jar v5-Big.stl", "Jar v5-Lid.stl")...)
 	assert.Equal(t, []string{"Jar v5-Lid.stl"}, paths(l.design(l.bob, id).Exports))
-	// Under a new name it is a new file.
-	renamed := entry("Jar v5-Huge.stl")
-	renamed.SHA256 = entry("Jar v5-Big.stl").SHA256
-	l.replace(l.ann, entry("Jar v5.FCStd"), renamed)
-	assert.Equal(t, []string{"Jar v5-Huge.stl"}, paths(l.design(l.bob, id).Exports))
+	// A new name does not make it other content.
+	l.replace(l.ann, entry("Jar v5.FCStd"), as("Jar v5-Huge.stl", entry("Jar v5-Big.stl").SHA256))
+	assert.Empty(t, l.design(l.bob, id).Exports)
 }
 
 // Files that vanish, move or return must never show another user more than before.
@@ -36,14 +42,12 @@ func TestSharingNeverWidensByMatching(t *testing.T) {
 	jar, big, lid := entry("Jar.FCStd"), entry("Jar-Big v1.FCStd"), entry("Jar-Big v1-Lid.stl")
 	otherJar := entry("other/Jar.FCStd")
 	for name, steps := range map[string][][]Entry{
-		"stays":                   {{jar, otherJar, lid}},
-		"saved again":             {{jar, otherJar, saved}},
-		"away for a while":        {{jar, otherJar}, {jar, otherJar, lid}},
-		"away, then another file": {{jar, otherJar}, {jar, otherJar, saved}},
-		"moved":                   {{jar, otherJar, moved}},
-		"copied, then deleted":    {{jar, otherJar, lid, moved}, {jar, otherJar, moved}},
-		"deleted, then moved":     {{jar, otherJar}, {jar, otherJar, moved}},
-		"moved, then back":        {{jar, otherJar, moved}, {jar, otherJar, lid}},
+		"stays":                {{jar, otherJar, lid}},
+		"away for a while":     {{jar, otherJar}, {jar, otherJar, lid}},
+		"moved":                {{jar, otherJar, moved}},
+		"copied, then deleted": {{jar, otherJar, lid, moved}, {jar, otherJar, moved}},
+		"deleted, then moved":  {{jar, otherJar}, {jar, otherJar, moved}},
+		"moved, then back":     {{jar, otherJar, moved}, {jar, otherJar, lid}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := newLib(t)
@@ -58,8 +62,15 @@ func TestSharingNeverWidensByMatching(t *testing.T) {
 		})
 	}
 
-	// Back with its first design, it is shared as any other.
+	// Content that was never anywhere is Jar's, by all that the names say.
 	l := newLib(t)
+	l.replace(l.ann, jar, big, lid)
+	l.tag(l.ann, l.find(l.ann, ".", "Jar"), "public")
+	l.replace(l.ann, jar, saved)
+	assert.Len(t, l.found(l.bob, Query{Words: []string{"lid"}}), 1)
+
+	// Back with its first design, it is shared as any other.
+	l = newLib(t)
 	otherBig := entry("other/Jar-Big v1.FCStd")
 	l.replace(l.ann, big, otherBig, lid)
 	id := l.find(l.ann, ".", "Jar-Big")
@@ -110,39 +121,8 @@ func TestReplacedDesignIsNoLongerPublic(t *testing.T) {
 	}
 }
 
-// Copies with different pasts: nothing says which one a new copy is, so it stays hidden, even
-// on a design that one of them came from and after the others are forgotten.
-func TestCopiesWithDifferentPasts(t *testing.T) {
-	copyIn := func(folder string) Entry {
-		e := entry(folder + "/Jar v1.stl")
-		e.SHA256 = "one content"
-		return e
-	}
-	l := newLib(t)
-	jars := entries("a/Jar v1.FCStd", "b/Jar v1.FCStd")
-	l.replace(l.ann, append(jars, copyIn("a"), copyIn("b"))...)
-	l.tag(l.ann, l.find(l.ann, "a", "Jar"), "public")
-	l.replace(l.ann, jars...)
-	for range 2 {
-		l.replace(l.ann, append(jars, copyIn("a"))...)
-		assert.Empty(t, l.found(l.bob, Query{Words: []string{".stl"}}))
-		l.now = l.now.Add(91 * day)
-	}
-
-	// What has been gone for over 90 days is forgotten.
-	l.replace(l.ann, jars...)
-	l.now = l.now.Add(91 * day)
-	l.replace(l.ann, append(jars, copyIn("a"))...)
-	assert.Len(t, l.found(l.bob, Query{Words: []string{".stl"}}), 1)
-}
-
 // One file takes the place of another: the path is known, and the content has its own past.
 func TestExportMovedOverAnother(t *testing.T) {
-	as := func(p, content string) Entry {
-		e := entry(p)
-		e.SHA256 = content
-		return e
-	}
 	designs := entries("open/Jar v1.FCStd", "shut/Jar v1.FCStd", "shut/Pot v1.FCStd")
 	const open, shut, pot = "open/Jar v1.stl", "shut/Jar v1.stl", "shut/Pot v1.stl"
 	for name, c := range map[string]struct {
@@ -183,11 +163,6 @@ func TestExportMovedOverAnother(t *testing.T) {
 }
 
 func TestDesignMovedOverAPublicOne(t *testing.T) {
-	as := func(p, content string) Entry {
-		e := entry(p)
-		e.SHA256 = content
-		return e
-	}
 	const jar, pot = "Jar.FCStd", "Pot.FCStd"
 	for name, c := range map[string]struct {
 		steps  [][]Entry
@@ -329,4 +304,168 @@ func TestPublishDuringReplace(t *testing.T) {
 	require.True(t, published)
 	assert.Equal(t, []string{"Jar-Big v1-Lid.stl", "Jar-Rim.stl"}, paths(l.design(l.ann, id).Exports))
 	assert.Equal(t, []string{"Jar-Rim.stl"}, paths(l.design(l.bob, id).Exports))
+}
+
+// Each case starts with open/Jar public and shut/Pot private, and says what Bob sees last.
+func TestContentIsSharedNotPaths(t *testing.T) {
+	const jar, lid, pot, rim = "open/Jar v1.FCStd", "open/Jar v1-Lid.stl", "shut/Pot v1.FCStd", "shut/Pot v1-Rim.stl"
+	const conflict = ".sync-conflict-20260101-120000-ABCDEFG"
+	type files map[string]string
+	start := files{jar: "J", lid: "L", pot: "P", rim: "R"}
+	copied := files{jar: "J", lid: "L", "shut/Jar v1.FCStd": "J", "shut/Jar v1-Lid.stl": "L"}
+	worked := files{jar: "J", lid: "L", "shut/Jar v1.FCStd": "J2", "shut/Jar v1-Lid.stl": "L2"}
+	for name, c := range map[string]struct {
+		steps []files
+		want  files
+	}{
+		// Ordinary work on a public design.
+		"export again":              {[]files{{jar: "J", lid: "L2", pot: "P"}}, files{jar: "J", lid: "L2"}},
+		"export again, in two":      {[]files{{jar: "J"}, {jar: "J", lid: "L2"}}, files{jar: "J", lid: "L2"}},
+		"new version and export":    {[]files{{jar: "J", "open/Jar v2.FCStd": "J2", "open/Jar v2.stl": "L2"}}, files{jar: "J", "open/Jar v2.FCStd": "J2", "open/Jar v2.stl": "L2"}},
+		"back after a while":        {[]files{{jar: "J"}, {jar: "J", lid: "L"}}, files{jar: "J", lid: "L"}},
+		"renamed inside":            {[]files{{"open/Jar v3.FCStd": "J", "open/Jar v3-Top.stl": "L"}}, files{"open/Jar v3.FCStd": "J", "open/Jar v3-Top.stl": "L"}},
+		"its own conflict restored": {[]files{{jar: "J", lid: "L", "open/Jar v1" + conflict + ".FCStd": "C"}, {jar: "C", lid: "L"}}, files{jar: "C", lid: "L"}},
+		"copied elsewhere":          {[]files{copied}, files{jar: "J", lid: "L"}},
+
+		// Work in a private copy, and bring it back.
+		"copy, moved back":           {[]files{copied, worked, {jar: "J", lid: "L2", "shut/Jar v1.FCStd": "J2"}}, files{jar: "J"}},
+		"copy, swapped":              {[]files{copied, worked, {jar: "J", lid: "L2", "shut/Jar v1.FCStd": "J2", "shut/Jar v1-Lid.stl": "L"}}, files{jar: "J"}},
+		"copy, copied back":          {[]files{copied, worked, {jar: "J", lid: "L2", "shut/Jar v1.FCStd": "J2", "shut/Jar v1-Lid.stl": "L2"}}, files{jar: "J"}},
+		"copy, design moved back":    {[]files{copied, worked, {jar: "J2"}}, nil},
+		"copy, back as next version": {[]files{copied, worked, {jar: "J", "open/Jar v2.FCStd": "J2"}}, files{jar: "J"}},
+
+		// Private content under a name that was shared.
+		"onto a path that was free":    {[]files{{jar: "J", pot: "P", rim: "R"}, {jar: "J", pot: "P", lid: "R"}}, files{jar: "J"}},
+		"private conflicts moved over": {[]files{{jar: "J", lid: "L", pot: "P", "shut/Pot v1" + conflict + ".FCStd": "PC", "shut/Pot v1" + conflict + ".stl": "RC"}, {jar: "J", "open/Jar v2.FCStd": "PC", lid: "RC", pot: "P"}}, files{jar: "J"}},
+		"a file that fitted nothing":   {[]files{{jar: "J", "Stray.stl": "S"}, {jar: "J", lid: "S"}}, files{jar: "J"}},
+		"by way of a conflict copy":    {[]files{{jar: "J", "open/Jar v1" + conflict + ".FCStd": "P"}, {jar: "J", "open/Jar v2.FCStd": "P"}}, files{jar: "J"}},
+		"a conflict, copied first":     {[]files{{jar: "J", "open/Jar v1" + conflict + ".FCStd": "C"}, {jar: "J", "open/Jar v1" + conflict + ".FCStd": "C", "shut/Pot v2.FCStd": "C"}, {jar: "J", "open/Jar v2.FCStd": "C"}}, files{jar: "J"}},
+		"from another folder":          {[]files{{jar: "J", "out/Jar v1-Lid.stl": "O"}, {jar: "J", lid: "O"}}, files{jar: "J"}},
+		"private, and a new version":   {[]files{{jar: "P", "open/Jar v2.FCStd": "new"}}, nil},
+		"as another design's part":     {[]files{{jar: "J", "open/Jar-Big v1.FCStd": "B", "open/Jar v1-Big.stl": "BL"}, {jar: "J", "open/Jar v1-Big.stl": "BL"}}, files{jar: "J"}},
+		"in two places at once":        {[]files{{jar: "J", lid: "new", "Stray.stl": "new"}}, files{jar: "J"}},
+		"as the only version left":     {[]files{{jar: "J", "open/Jar v2.FCStd": "P"}, {"open/Jar v2.FCStd": "P"}}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLib(t)
+			put := func(fs files) {
+				var es []Entry
+				for p, content := range fs {
+					es = append(es, as(p, content))
+				}
+				l.replace(l.ann, es...)
+			}
+			put(start)
+			id := l.find(l.ann, "open", "Jar")
+			l.tag(l.ann, id, "public")
+			for _, step := range c.steps {
+				put(step)
+			}
+			for range 2 { // and it stays so
+				got := files(nil)
+				if d, err := l.Design(ctx, Viewer{l.bob}, id); err == nil {
+					got = files{}
+					for _, f := range allFiles(d) {
+						got[f.Path] = f.SHA256
+					}
+				}
+				assert.Equal(t, c.want, got)
+				assert.Equal(t, c.want != nil, slices.Contains(l.design(l.ann, id).Tags, Public))
+				last := files{"Unrelated.stl": "U"}
+				for p, content := range c.steps[len(c.steps)-1] {
+					last[p] = content
+				}
+				l.now = l.now.Add(91 * day)
+				put(last)
+			}
+			// Publishing again shares all that is there now, but for conflicts.
+			require.NoError(t, l.RemoveTag(ctx, l.ann, id, "public"))
+			l.tag(l.ann, id, "public")
+			mine, bobs := l.design(l.ann, id), l.design(l.bob, id)
+			mine.Conflicts = nil
+			assert.Equal(t, paths(allFiles(mine)), paths(allFiles(bobs)))
+		})
+	}
+}
+
+// A hidden version must not show in anything that is worked out from the versions.
+func TestHiddenVersion(t *testing.T) {
+	l := newLib(t)
+	v1, v2 := as("Jar v1.FCStd", "J"), as("JAR v2.FCStd", "P")
+	v2.ModTime = noon.Add(time.Hour)
+	lid := as("Jar v2-Lid.stl", "L")
+	l.replace(l.ann, v1, as("Pot.FCStd", "P"))
+	id := l.find(l.ann, ".", "Jar")
+	l.tag(l.ann, id, "public")
+	before := l.design(l.bob, id)
+	l.replace(l.ann, v1, v2)
+	assert.Equal(t, before, l.design(l.bob, id))
+	p, err := l.Search(ctx, Viewer{l.bob}, Query{})
+	require.NoError(t, err)
+	assert.Equal(t, []Card{before.Card}, p.Designs)
+	assert.Empty(t, l.found(l.bob, Query{Words: []string{"v2"}}))
+	mine := l.design(l.ann, id)
+	assert.Equal(t, "JAR", mine.Name)
+	assert.Len(t, mine.Versions, 2)
+	_, err = l.File(ctx, Viewer{l.bob}, mine.Versions[0].ID)
+	assert.Equal(t, ErrNotFound, err)
+	f, err := l.File(ctx, Viewer{l.bob}, mine.Versions[1].ID)
+	require.NoError(t, err)
+	assert.True(t, f.Current, "as far as Bob can tell")
+
+	// An export of the hidden version is new, and does not name it.
+	l.replace(l.ann, v1, v2, lid)
+	d := l.design(l.bob, id)
+	assert.Equal(t, []string{lid.Path}, paths(d.LooseExports))
+	assert.Empty(t, d.LooseExports[0].From)
+	f, err = l.File(ctx, Viewer{l.bob}, d.LooseExports[0].ID)
+	require.NoError(t, err)
+	assert.Empty(t, f.From)
+}
+
+func TestSameContentPublishedTwice(t *testing.T) {
+	l := newLib(t)
+	l.replace(l.ann, as("a/Jar.FCStd", "J"), as("a/Jar.stl", "L"), as("b/Jar.FCStd", "J"), as("b/Jar.stl", "L"))
+	a, b := l.find(l.ann, "a", "Jar"), l.find(l.ann, "b", "Jar")
+	l.tag(l.ann, a, "public")
+	_, err := l.Design(ctx, Viewer{l.bob}, b)
+	assert.Equal(t, ErrNotFound, err)
+	l.tag(l.ann, b, "public")
+	assert.Len(t, allFiles(l.design(l.bob, a)), 2)
+	assert.Len(t, allFiles(l.design(l.bob, b)), 2)
+	require.NoError(t, l.RemoveTag(ctx, l.ann, a, "public"))
+	assert.Len(t, allFiles(l.design(l.bob, b)), 2)
+}
+
+// Taking public off ends all that was shared, also what is not there at the time.
+func TestUnpublishForgetsWhatWasShared(t *testing.T) {
+	l := newLib(t)
+	jar, lid, pot := as("Jar.FCStd", "J"), as("Jar.stl", "L"), as("Pot.FCStd", "P")
+	l.replace(l.ann, jar, lid, pot)
+	id := l.find(l.ann, ".", "Jar")
+	l.tag(l.ann, id, "public")
+	l.replace(l.ann, jar, pot, as("Pot.stl", "L"))
+	require.NoError(t, l.RemoveTag(ctx, l.ann, id, "public"))
+	l.tag(l.ann, id, "public")
+	l.replace(l.ann, jar, pot, lid)
+	assert.Empty(t, l.design(l.bob, id).Exports)
+}
+
+// Content is remembered for as long as it is anywhere in the library, and 90 days more.
+func TestContentIsForgotten(t *testing.T) {
+	l := newLib(t)
+	jar, lid := as("Jar.FCStd", "J"), as("Jar.stl", "R")
+	l.replace(l.ann, jar, as("Pot.FCStd", "P"), as("Pot.stl", "R"))
+	id := l.find(l.ann, ".", "Jar")
+	l.tag(l.ann, id, "public")
+	for range 3 {
+		l.replace(l.ann, jar, lid)
+		assert.Empty(t, l.design(l.bob, id).Exports)
+		l.now = l.now.Add(200 * day) // nothing changes meanwhile
+		l.replace(l.ann, jar)
+		l.now = l.now.Add(90 * day)
+	}
+	l.now = l.now.Add(time.Second)
+	l.replace(l.ann, jar, lid)
+	assert.Len(t, l.design(l.bob, id).Exports, 1)
 }

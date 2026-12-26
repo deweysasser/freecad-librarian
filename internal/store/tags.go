@@ -49,7 +49,7 @@ func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
 			return err
 		}
 		if tag == Public && added > 0 {
-			if err := forgive(ctx, tx, design); err != nil {
+			if err := grantAll(ctx, tx, design); err != nil {
 				return err
 			}
 		}
@@ -64,30 +64,32 @@ func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
 	})
 }
 
-// forgive lets go of the past of the files that are being published with a design. The design
-// is their home from now on, also for copies of them that have vanished and may return.
-func forgive(ctx context.Context, tx *sql.Tx, design string) error {
-	const files = ` FROM files f JOIN designs d ON d.id = f.design
-		WHERE d.id = :design AND f.history_private = 1 AND ` + publishable
-	const home = `(SELECT folder || '/' || key FROM designs WHERE id = :design)`
-	for _, query := range []string{
-		`UPDATE vanished_files SET home = ` + home + `, doubted = 0
-			WHERE account = (SELECT account FROM designs WHERE id = :design) AND sha256 IN (SELECT f.sha256` + files + `)`,
-		`UPDATE files SET home = ` + home + `, doubted = 0, history_private = 0 WHERE id IN (SELECT f.id` + files + `)`,
-	} {
-		if _, err := tx.ExecContext(ctx, query, sql.Named("design", design)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // RemoveTag takes a tag off one of account's own designs. Removing one it lacks does nothing.
 func (s *Store) RemoveTag(ctx context.Context, account, design, tag string) error {
 	return s.changeTag(ctx, account, design, tag, func(tx *sql.Tx, tag string) error {
+		if tag == Public {
+			return unpublish(ctx, tx, design)
+		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE design = ? AND tag = ?`, design, tag)
 		return err
 	})
+}
+
+// grantAll shares what a design has now.
+func grantAll(ctx context.Context, tx *sql.Tx, design string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256)
+		SELECT d.id, f.sha256 FROM files f JOIN designs d ON d.id = f.design
+		WHERE d.id = ? AND `+publishable("f")+` ON CONFLICT DO NOTHING`, design)
+	return err
+}
+
+// unpublish takes Public off a design, and with it all that was shared.
+func unpublish(ctx context.Context, tx *sql.Tx, design string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE design = ?`, design); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE design = ? AND tag = ?`, design, Public)
+	return err
 }
 
 func (s *Store) changeTag(ctx context.Context, account, design, tag string, change func(*sql.Tx, string) error) error {

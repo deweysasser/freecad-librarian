@@ -110,12 +110,15 @@ beside a design `Jar Lid`.
 design's files vanish, its tags are kept, hidden, for 90 days, and return if the
 design does, **except `public`**, which its owner must add again. Otherwise an
 unrelated file reusing an old name would be shared. The same goes when new files
-replace all of a design's versions at once. Files that vanish, move or return never
-widen sharing: an export or note that could once have belonged to another design, or
-that is no longer listed on its first one, stays its owner's until they rename it or
-add `public` to the design it is on now, which lists the files that this shares.
-If a new design contains a file with the same SHA-256 as a vanished
-one, the owner is offered the old tags. They are not moved automatically.
+replace all of a design's versions at once. If a new
+design contains a file with the same SHA-256 as a vanished one, the owner is offered the old tags. They are not moved automatically.
+
+**Sharing is by content.** Adding `public` shares what the design has at that moment.
+While it is public, content that appears on it and was never seen anywhere else in the
+user's library is shared too. Content that is or was elsewhere, up to 90 days after it was
+last seen, is not: a file moved or copied there from elsewhere never shares itself.
+The owner sees which files others see, and shares the rest by removing `public` and
+adding it again.
 
 **Conflicts.** `.sync-conflict-` copies are not versions. They are shown on the
 design as a warning, with a download link.

@@ -394,7 +394,8 @@ func TestOwnerOnlyExport(t *testing.T) {
 		files := list(l.design(l.bob, id))
 		require.Len(t, files, 1)
 
-		_, err := l.db.Exec(`UPDATE files SET names_private = ?1, history_private = 1 - ?1 WHERE id = ?2`, reason, files[0].ID)
+		_, err := l.db.Exec([]string{`UPDATE files SET names_private = 1 WHERE id = ?`,
+			`DELETE FROM grants WHERE sha256 = (SELECT sha256 FROM files WHERE id = ?)`}[reason], files[0].ID)
 		require.NoError(t, err)
 		assert.Empty(t, list(l.design(l.bob, id)))
 		_, err = l.File(ctx, Viewer{l.bob}, files[0].ID)

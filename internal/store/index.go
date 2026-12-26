@@ -95,25 +95,9 @@ func (s *Store) Replace(ctx context.Context, account string, entries []Entry) (c
 
 // indexed is a file that the index has.
 type indexed struct {
-	id, path, kind, sha256, design string
-	size, modified                 int64
-	past
-}
-
-// past is what matching an export or note must not forget: visibility may only narrow when
-// the files around it change, until the owner publishes the design it is on. See the columns
-// of the same names.
-type past struct {
-	home    string
-	doubted bool
-}
-
-// and joins what is remembered of one file in several places.
-func (p past) and(q past) past {
-	return past{
-		home:    cmp.Or(p.home, q.home),
-		doubted: p.doubted || q.doubted || p.home != "" && q.home != "" && p.home != q.home,
-	}
+	id, path, kind, sha256 string
+	design                 string // its place; see sureOf
+	size, modified         int64
 }
 
 // indexOf is an account's files by path.
@@ -125,9 +109,11 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 	if known == 0 {
 		return nil, ErrNotFound
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, path, kind, sha256, ifnull(design, ''), size, modified, home, doubted FROM files WHERE account = ?`, account)
+	rows, err := tx.QueryContext(ctx, `SELECT f.id, f.path, f.kind, f.sha256, f.size, f.modified,
+			CASE WHEN f.folder = d.folder AND f.names_private = 0 THEN d.id ELSE '' END
+		FROM files f LEFT JOIN designs d ON d.id = f.design WHERE f.account = ?`, account)
 	files, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
-		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.design, &f.size, &f.modified, &f.home, &f.doubted)
+		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.size, &f.modified, &f.design)
 		return f, err
 	})
 	had := map[string]indexed{}
@@ -137,40 +123,20 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 	return had, err
 }
 
-// pastOf finds what is remembered of a file. For one that is new to the index, that is of a
-// file that was at its path, or one of the same name and content that is or was in any folder:
-// an owner who renames a file starts it afresh. For one whose content changed, it is its own
-// past and that of the new content under any name, as another file may have replaced it.
-func pastOf(ctx context.Context, tx *sql.Tx, account string, had map[string]indexed) (func(Entry) past, error) {
-	type content struct{ name, sha256 string }
-	contentOf := func(p, sha256 string) content { return content{names.Key(path.Base(p)), sha256} }
-	byPath, byContent, bySHA256 := map[string]past{}, map[content]past{}, map[string]past{}
-	remember := func(f indexed) {
-		c := contentOf(f.path, f.sha256)
-		byContent[c] = byContent[c].and(f.past)
-		bySHA256[f.sha256] = bySHA256[f.sha256].and(f.past)
+// whereabouts is the designs that content is or was on, by SHA-256. One of them is "" if it
+// was anywhere that is not surely a design's.
+type whereabouts map[string]map[string]bool
+
+func (w whereabouts) add(sha256, design string) {
+	if w[sha256] == nil {
+		w[sha256] = map[string]bool{}
 	}
-	for _, f := range had {
-		remember(f)
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT path, sha256, home, doubted FROM vanished_files WHERE account = ?`, account)
-	gone, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
-		err = rows.Scan(&f.path, &f.sha256, &f.home, &f.doubted)
-		return f, err
-	})
-	for _, f := range gone {
-		remember(f)
-		byPath[f.path] = byPath[f.path].and(f.past)
-	}
-	return func(e Entry) past {
-		if f, ok := had[e.Path]; ok {
-			if f.sha256 == e.SHA256 {
-				return f.past
-			}
-			return f.past.and(bySHA256[e.SHA256])
-		}
-		return byPath[e.Path].and(byContent[contentOf(e.Path, e.SHA256)])
-	}, err
+	w[sha256][design] = true
+}
+
+// only reports whether content is known on this design and nowhere else.
+func (w whereabouts) only(sha256, design string) bool {
+	return len(w[sha256]) == 1 && w[sha256][design]
 }
 
 func same(had map[string]indexed, entries []Entry) bool {
@@ -250,9 +216,6 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 	return groups, places, nil
 }
 
-// home names a design in the way files.home does. A key has no slash.
-func (g *group) home() string { return g.folder + "/" + g.key }
-
 // newestFirst orders versions of one design: the highest first, then the last saved.
 func newestFirst(stemA, stemB string, savedA, savedB time.Time) int {
 	_, a := names.Split(stemA)
@@ -260,168 +223,79 @@ func newestFirst(stemA, stemB string, savedA, savedB time.Time) int {
 	return cmp.Or(names.Compare(b, a), savedB.Compare(savedA))
 }
 
-func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, entries []Entry, groups []*group, places map[string]place) error {
-	had, err := indexOf(ctx, tx, account)
-	if err != nil {
-		return err
+// sureOf is the design that a file surely belongs to, or "". An export that was only matched
+// by name, from another folder or with another design as likely, may be a private one's.
+func (p place) sureOf(e Entry) string {
+	if p.design == nil || p.design.folder != path.Dir(e.Path) || p.namesPrivate {
+		return ""
 	}
+	return p.design.id
+}
+
+func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, entries []Entry, groups []*group, places map[string]place) error {
 	exec := func(query string, args ...any) error {
 		_, err := tx.ExecContext(ctx, query, args...)
 		return err
 	}
 
-	// Forget what has been gone too long, before a design can find its old tags again.
+	// Forget what has been gone too long, before anything can be known by it.
 	limit := nanos(now.Add(-keep))
+	if err := exec(`UPDATE past_places SET seen = ?1 WHERE account = ?2
+			AND sha256 IN (SELECT sha256 FROM files WHERE account = ?2)`, nanos(now), account); err != nil {
+		return err
+	}
+	if err := exec(`DELETE FROM past_places WHERE account = ? AND seen < ?`, account, limit); err != nil {
+		return err
+	}
 	if err := exec(`DELETE FROM designs WHERE account = ? AND vanished < ?`, account, limit); err != nil {
 		return err
 	}
-	if err := exec(`DELETE FROM vanished_versions WHERE vanished < ? AND design IN (SELECT id FROM designs WHERE account = ?)`, limit, account); err != nil {
-		return err
-	}
 
-	if err := exec(`DELETE FROM vanished_files WHERE account = ? AND vanished < ?`, account, limit); err != nil {
-		return err
-	}
-	remembered, err := pastOf(ctx, tx, account, had)
+	had, err := indexOf(ctx, tx, account)
 	if err != nil {
 		return err
 	}
+	for _, g := range groups {
+		// A design that returns finds its ID and tags again.
+		err := tx.QueryRowContext(ctx, `INSERT INTO designs (id, account, folder, key) VALUES (?, ?, ?, ?)
+			ON CONFLICT (account, folder, key) DO UPDATE SET vanished = NULL RETURNING id`,
+			rand.Text(), account, g.folder, g.key).Scan(&g.id)
+		if err != nil {
+			return err
+		}
+	}
+	if err := putFiles(ctx, tx, account, entries, places, had); err != nil {
+		return err
+	}
 
-	rows, err := tx.QueryContext(ctx, `SELECT design, sha256 FROM vanished_versions WHERE design IN (SELECT id FROM designs WHERE account = ?)`, account)
-	versions, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
-		err = rows.Scan(&f.design, &f.sha256)
+	// Where all content is, and where it was: what is no longer in a place goes to past_places.
+	is, known := whereabouts{}, whereabouts{}
+	for _, e := range entries {
+		is.add(e.SHA256, places[e.Path].sureOf(e))
+		known.add(e.SHA256, places[e.Path].sureOf(e))
+	}
+	for _, f := range had {
+		if is[f.sha256][f.design] {
+			continue
+		}
+		if err := exec(`INSERT INTO past_places (account, sha256, design, seen) VALUES (?, ?, ?, ?)
+			ON CONFLICT DO UPDATE SET seen = excluded.seen`, account, f.sha256, f.design, nanos(now)); err != nil {
+			return err
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT sha256, design FROM past_places WHERE account = ?`, account)
+	past, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
+		err = rows.Scan(&f.sha256, &f.design)
 		return f, err
 	})
 	if err != nil {
 		return err
 	}
-	earlier := map[string][]indexed{} // versions by design ID
-	for _, f := range had {
-		if f.kind == KindDesign {
-			earlier[f.design] = append(earlier[f.design], f)
-			versions = append(versions, f)
-		}
+	for _, f := range past {
+		known.add(f.sha256, f.design)
 	}
-	designsOf := map[string][]string{} // IDs of the designs that have or had a content
-	for _, v := range versions {
-		designsOf[v.sha256] = append(designsOf[v.sha256], v.design)
-	}
-	ids := map[string]string{} // file IDs by path
-	for _, e := range entries {
-		ids[e.Path] = cmp.Or(had[e.Path].id, rand.Text())
-	}
-
-	for _, g := range groups {
-		current := g.versions[0]
-		name, _ := names.Split(stem(current.Path))
-		last := current.ModTime
-		for _, v := range g.versions {
-			if v.ModTime.After(last) {
-				last = v.ModTime
-			}
-		}
-		// A design that returns finds its ID and tags again.
-		err := tx.QueryRowContext(ctx, `
-			INSERT INTO designs (id, account, folder, key, name, modified, stale) VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (account, folder, key) DO UPDATE
-			SET name = excluded.name, modified = excluded.modified, stale = excluded.stale, vanished = NULL
-			RETURNING id`,
-			rand.Text(), account, g.folder, g.key, name, nanos(last), last.After(current.ModTime)).Scan(&g.id)
-		if err != nil {
-			return err
-		}
-		// When not one version is left of those it had, these may be other files that took its
-		// name, and nobody has agreed to share them. One that was saved again is left, unless
-		// its new content is another design's.
-		foreign := func(v Entry) bool {
-			return slices.ContainsFunc(designsOf[v.SHA256], func(id string) bool { return id != g.id })
-		}
-		stays := func(old indexed) bool {
-			return slices.ContainsFunc(g.versions, func(v Entry) bool {
-				return v.SHA256 == old.sha256 || v.Path == old.path && !foreign(v)
-			})
-		}
-		if old := earlier[g.id]; len(old) > 0 && !slices.ContainsFunc(old, stays) {
-			if err := exec(`DELETE FROM tags WHERE design = ? AND tag = ?`, g.id, Public); err != nil {
-				return err
-			}
-		}
-	}
-
-	contents := map[string]string{} // content by path
-	for _, e := range entries {
-		contents[e.Path] = e.SHA256
-	}
-	for _, f := range had {
-		content, stays := contents[f.path]
-		if stays && content == f.sha256 {
-			continue
-		}
-		// This content is gone from here. It may turn up somewhere else.
-		if f.kind == KindDesign {
-			if err := exec(`INSERT INTO vanished_versions (design, sha256, vanished) VALUES (?, ?, ?)
-				ON CONFLICT DO UPDATE SET vanished = excluded.vanished`, f.design, f.sha256, nanos(now)); err != nil {
-				return err
-			}
-		}
-		if f.home != "" || f.doubted {
-			if err := exec(`INSERT INTO vanished_files (account, path, sha256, home, doubted, vanished) VALUES (?, ?, ?, ?, ?, ?)
-				ON CONFLICT DO UPDATE SET home = excluded.home, doubted = excluded.doubted, vanished = excluded.vanished`,
-				account, f.path, f.sha256, f.home, f.doubted, nanos(now)); err != nil {
-				return err
-			}
-		}
-		if stays {
-			continue
-		}
-		if err := exec(`DELETE FROM files WHERE id = ?`, f.id); err != nil {
-			return err
-		}
-	}
-
-	put, err := tx.PrepareContext(ctx, `
-		INSERT INTO files (id, account, path, folder, kind, size, modified, sha256, search, design, made_from, current, names_private, history_private, home, doubted)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, ''), nullif(?, ''), ?, ?, ?, ?, ?)
-		ON CONFLICT (id) DO UPDATE
-		SET kind = excluded.kind, size = excluded.size, modified = excluded.modified, sha256 = excluded.sha256, search = excluded.search,
-			design = excluded.design, made_from = excluded.made_from, current = excluded.current,
-			names_private = excluded.names_private, history_private = excluded.history_private,
-			home = excluded.home, doubted = excluded.doubted`)
-	if err != nil {
+	if err := share(ctx, tx, account, entries, groups, places, had, known); err != nil {
 		return err
-	}
-	defer put.Close()
-	for _, versions := range []bool{true, false} { // versions first: the others refer to them
-		for _, e := range entries {
-			if (e.Kind == KindDesign) != versions {
-				continue
-			}
-			p, design := places[e.Path], ""
-			if p.design != nil {
-				design = p.design.id
-			}
-			current := versions && p.design.versions[0].Path == e.Path
-			search := names.Key(path.Base(e.Path))
-			if e.Kind == KindNote {
-				search += "\n" + names.Key(strings.ToValidUTF8(e.Text[:min(len(e.Text), maxText)], "\uFFFD"))
-			}
-			var known past
-			historyPrivate := false
-			if e.Kind == KindExport || e.Kind == KindNote {
-				here := ""
-				if p.design != nil {
-					here = p.design.home()
-				}
-				known = remembered(e)
-				known.home = cmp.Or(known.home, here)
-				known.doubted = known.doubted || p.namesPrivate
-				historyPrivate = known.doubted || known.home != here
-			}
-			if _, err := put.ExecContext(ctx, ids[e.Path], account, e.Path, path.Dir(e.Path), e.Kind, e.Size, nanos(e.ModTime), e.SHA256,
-				search, design, ids[p.from], current, p.namesPrivate, historyPrivate, known.home, known.doubted); err != nil {
-				return err
-			}
-		}
 	}
 
 	// A design with no version left is hidden, and is no longer public if it returns: another
@@ -431,4 +305,114 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 		return err
 	}
 	return exec(`UPDATE designs SET vanished = ? WHERE`+empty, nanos(now), account)
+}
+
+// putFiles makes the files of an account those in entries.
+func putFiles(ctx context.Context, tx *sql.Tx, account string, entries []Entry, places map[string]place, had map[string]indexed) error {
+	ids := map[string]string{} // by path
+	for _, e := range entries {
+		ids[e.Path] = cmp.Or(had[e.Path].id, rand.Text())
+	}
+	for _, f := range had {
+		if ids[f.path] == "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE id = ?`, f.id); err != nil {
+				return err
+			}
+		}
+	}
+	put, err := tx.PrepareContext(ctx, `
+		INSERT INTO files (id, account, path, folder, kind, size, modified, sha256, search, design, made_from, rank, names_private)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, ''), nullif(?, ''), ?, ?)
+		ON CONFLICT (id) DO UPDATE
+		SET kind = excluded.kind, size = excluded.size, modified = excluded.modified, sha256 = excluded.sha256, search = excluded.search,
+			design = excluded.design, made_from = excluded.made_from, rank = excluded.rank, names_private = excluded.names_private`)
+	if err != nil {
+		return err
+	}
+	defer put.Close()
+	for _, versions := range []bool{true, false} { // versions first: the others refer to them
+		for _, e := range entries {
+			if (e.Kind == KindDesign) != versions {
+				continue
+			}
+			p, design, rank := places[e.Path], "", 0
+			if p.design != nil {
+				design = p.design.id
+			}
+			if versions {
+				rank = slices.IndexFunc(p.design.versions, func(v Entry) bool { return v.Path == e.Path })
+			}
+			search := names.Key(path.Base(e.Path))
+			if e.Kind == KindNote {
+				search += "\n" + names.Key(strings.ToValidUTF8(e.Text[:min(len(e.Text), maxText)], "\uFFFD"))
+			}
+			if _, err := put.ExecContext(ctx, ids[e.Path], account, e.Path, path.Dir(e.Path), e.Kind, e.Size, nanos(e.ModTime), e.SHA256,
+				search, design, ids[p.from], rank, p.namesPrivate); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// share decides what a change in the files means for the public designs. Content that is new
+// is shared with its design, as the owner expects of a design they work on. Content that is or
+// was anywhere else is not: a file that is moved, copied or matched anew never shares itself.
+func share(ctx context.Context, tx *sql.Tx, account string, entries []Entry, groups []*group, places map[string]place, had map[string]indexed, known whereabouts) error {
+	rows, err := tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND `+isPublic, account)
+	ids, err := collect(rows, err, scanString)
+	if err != nil {
+		return err
+	}
+	public := map[string]bool{}
+	for _, id := range ids {
+		public[id] = true
+	}
+
+	earlier := map[string][]indexed{} // versions by design
+	for _, f := range had {
+		if f.kind == KindDesign {
+			earlier[f.design] = append(earlier[f.design], f)
+		}
+	}
+	for _, g := range groups {
+		// When not one version is left of those it had, these may be other files that took its
+		// name. One that was saved again is left, unless its new content is from elsewhere.
+		stays := func(old indexed) bool {
+			return slices.ContainsFunc(g.versions, func(v Entry) bool {
+				return v.SHA256 == old.sha256 || v.Path == old.path && known.only(v.SHA256, g.id)
+			})
+		}
+		if public[g.id] && !slices.ContainsFunc(earlier[g.id], stays) {
+			public[g.id] = false
+			if err := unpublish(ctx, tx, g.id); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, e := range entries {
+		design := places[e.Path].sureOf(e)
+		if e.Kind == KindConflict || !public[design] || !known.only(e.SHA256, design) {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256) VALUES (?, ?) ON CONFLICT DO NOTHING`, design, e.SHA256); err != nil {
+			return err
+		}
+	}
+
+	// A public design has a version that others see. The last such one may have just gone.
+	rows, err = tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND `+isPublic+`
+		AND EXISTS (SELECT 1 FROM files f WHERE f.design = d.id)
+		AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = d.id AND f.kind = '`+KindDesign+`' AND `+granted("f")+`)`, account)
+	bare, err := collect(rows, err, scanString)
+	if err != nil {
+		return err
+	}
+	for _, id := range bare {
+		if err := unpublish(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
