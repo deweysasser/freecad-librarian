@@ -16,12 +16,23 @@ var exitFunc = os.Exit
 
 // Options is the structure of program options
 type Options struct {
-	Version bool `help:"Show program version"`
-	// VersionCmd VersionCmd `name:"version" cmd:"" help:"show program version"`
+	Version versionFlag `help:"Show program version"`
+
+	CheckConverter CheckConverter `cmd:"" help:"Convert a whole library and compare it with a baseline"`
 
 	Debug        bool   `group:"Info" help:"Show debugging information"`
 	OutputFormat string `group:"Info" enum:"auto,jsonl,terminal" default:"auto" help:"How to show program output (auto|terminal|jsonl)"`
 	Quiet        bool   `group:"Info" help:"Be less verbose than usual"`
+}
+
+// versionFlag acts before kong asks for a command.
+type versionFlag bool
+
+// BeforeReset shows the version and exits
+func (versionFlag) BeforeReset() error {
+	fmt.Println(Version)
+	exitFunc(0)
+	return nil
 }
 
 // Parse calls the CLI parsing routines
@@ -39,12 +50,6 @@ func (program *Options) Parse(args []string) (*kong.Context, error) {
 	return parser.Parse(args)
 }
 
-// Run runs the program.  Note that you can specify any argument types as long as they're bound.
-// Useful arguments might be context.Context, log.Logger, Options
-func (program *Options) Run() error {
-	return nil
-}
-
 // AfterApply runs after the options are parsed but before anything runs
 func (program *Options) AfterApply() error {
 	program.initLogging()
@@ -52,11 +57,6 @@ func (program *Options) AfterApply() error {
 }
 
 func (program *Options) initLogging() {
-	if program.Version {
-		fmt.Println(Version)
-		exitFunc(0)
-	}
-
 	switch {
 	case program.Debug:
 		zerolog.SetGlobalLevel(zerolog.DebugLevel)

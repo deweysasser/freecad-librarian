@@ -18,12 +18,8 @@ func TestOptions_Run(t *testing.T) {
 	defer func() { exitFunc = os.Exit }()
 
 	out := capturer.CaptureStdout(func() {
-
-		_, err := program.Parse([]string{"--version"})
-
-		assert.NoError(t, err)
-
-		// version output is done as part of parsing, so we don't need to run the program
+		// The version is shown while parsing. The real program has exited before the error for the missing command.
+		_, _ = program.Parse([]string{"--version"})
 	})
 
 	assert.Equal(t, exitValue, 0)
