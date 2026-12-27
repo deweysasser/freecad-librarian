@@ -728,7 +728,8 @@ function tests() {
     await page.fill('#u-folder', 'kitchen');
     await choose(['alone.STL', 'two']);
     await page.click('#u-start');
-    await sees('#u-list', 'kitchen/Alone.stl');
+    await page.getByRole('button', {name: 'Replace the file there'}).waitFor(); // the answer is there
+    await sees('#u-list', /“kitchen\/Alone\.stl”/);
     put('ann/kitchen/Alone.stl', 'three'); // and what is there now has not been seen
     await page.getByRole('button', {name: 'Replace the file there'}).click();
     await sees('#u-list', 'no longer the one to be replaced');
