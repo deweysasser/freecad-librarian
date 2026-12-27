@@ -28,7 +28,7 @@ jobs:
         run: make vet
 
       - name: Test
-        run: go test -race ./...
+        run: go test -race -timeout=30m ./... # some search at random, and take minutes this way
 
       - name: Build
         run: make
