@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/deweysasser/freecad-librarian/internal/convert"
+	"github.com/deweysasser/freecad-librarian/internal/fcstd"
 	"github.com/deweysasser/freecad-librarian/internal/library"
 	"github.com/deweysasser/freecad-librarian/internal/store"
 )
@@ -273,7 +274,12 @@ func (f *fixture) index(a store.Account) {
 		info, err := d.Info()
 		require.NoError(f.t, err)
 		name, _ := filepath.Rel(dir, p)
-		entries = append(entries, store.Entry{Path: name, Size: info.Size(), ModTime: info.ModTime(), SHA256: hashOf(string(b)), Kind: store.KindDesign})
+		file, err := os.Open(p)
+		require.NoError(f.t, err)
+		defer file.Close()
+		links, err := fcstd.Links(f.t.Context(), file, name)
+		require.NoError(f.t, err)
+		entries = append(entries, store.Entry{Path: name, Size: info.Size(), ModTime: info.ModTime(), SHA256: hashOf(string(b)), Kind: store.KindDesign, Links: links})
 		return nil
 	}))
 	_, err := f.st.Replace(f.t.Context(), a.ID, entries)
@@ -475,7 +481,7 @@ func TestLinkedFileChanges(t *testing.T) {
 	f.start()
 	f.idle()
 	require.Equal(t, []string{"Jar.FCStd", "Mid.FCStd", "Hook.FCStd", "Lid.FCStd"}, f.c.got())
-	assert.Equal(t, []string{"Jar.FCStd", "Mid.FCStd", "Lid.FCStd"}, f.c.requests()[0][0].paths())
+	assert.Equal(t, []string{"Jar.FCStd", "Lid.FCStd", "Mid.FCStd"}, f.c.requests()[0][0].paths())
 
 	f.write(f.ann, "Lid.FCStd", saved("lid, saved again"))
 	f.index(f.ann)
@@ -537,16 +543,27 @@ func TestFailureStaysUntilAsked(t *testing.T) {
 	f.restart()
 	f.replan(f.ann)
 	assert.Equal(t, Failed, f.state(f.ann, "Jar.FCStd").Status)
-	f.start()
+	stop = f.start()
 	f.idle()
 	assert.Len(t, f.c.got(), 1)
+	stop()
+
+	// After the operator's command it is tried once more.
+	n, err := ForgetFailures(f.dir)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	f.restart()
+	f.start()
+	f.becomes(f.ann, "Jar.FCStd", Failed)
+	f.idle()
+	assert.Len(t, f.c.got(), 2)
 
 	f.c.answer = nil
 	f.Retry(f.file(f.ann, "Jar.FCStd"))
 	f.becomes(f.ann, "Jar.FCStd", Ready)
 	f.Retry(f.file(f.ann, "Jar.FCStd"))
 	f.idle()
-	assert.Len(t, f.c.got(), 2, "only a failure is tried again")
+	assert.Len(t, f.c.got(), 3, "only a failure is tried again")
 }
 
 func TestReasons(t *testing.T) {
@@ -1205,19 +1222,16 @@ func TestExamineWaitsForTheIndex(t *testing.T) {
 	folder, err := f.lib.Folder(f.ann)
 	require.NoError(t, err)
 	defer folder.Close()
-	d, err := examine(t.Context(), folder, jar, entries)
-	require.NoError(t, err)
+	d := examine(folder, jar, entries)
 	assert.Equal(t, []string{"Lid.FCStd"}, d.missing)
 
 	older := jar
 	older.SHA256 = hashOf("before")
-	d, err = examine(t.Context(), folder, older, entries)
-	require.NoError(t, err)
+	d = examine(folder, older, entries)
 	assert.Nil(t, d)
 
 	entries["Lid.FCStd"] = store.Entry{Path: "Lid.FCStd"} // listed, but just removed
-	d, err = examine(t.Context(), folder, jar, entries)
-	require.NoError(t, err)
+	d = examine(folder, jar, entries)
 	assert.Nil(t, d)
 }
 
@@ -1354,6 +1368,8 @@ func TestExportForOthersIsAlone(t *testing.T) {
 	f.index(f.ann)
 	f.index(f.bob)
 	jar, hook := f.file(f.ann, "Jar0.FCStd"), f.file(f.bob, "Hook0.FCStd")
+	require.NoError(t, f.st.AddTag(t.Context(), f.ann.ID, jar.Design, store.Public))
+	require.NoError(t, f.st.AddTag(t.Context(), f.bob.ID, hook.Design, store.Public))
 	f.start()
 	<-arrived // the others wait now
 	var asking sync.WaitGroup
@@ -1385,6 +1401,33 @@ func TestExportForOthersIsAlone(t *testing.T) {
 	}
 	assert.Equal(t, 4, foreign)
 	assert.Positive(t, shared, "the owners' own jobs still share")
+}
+
+// The picture of a shared design is for others too, so it is not made where a private one is.
+func TestSharedAndPrivateDesignsNeverMeet(t *testing.T) {
+	f := newFixture(t)
+	for i := range 12 {
+		f.write(f.ann, fmt.Sprintf("%c/Jar.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+	}
+	f.index(f.ann)
+	public := map[string]bool{}
+	for _, i := range []int{1, 2, 3, 7} {
+		jar := f.file(f.ann, fmt.Sprintf("%c/Jar.FCStd", 'a'+i))
+		require.NoError(t, f.st.AddTag(t.Context(), f.ann.ID, jar.Design, store.Public))
+		public[jar.Path] = true
+	}
+	f.replan(f.ann)
+	f.start()
+	f.idle()
+	assert.Len(t, f.c.got(), 12)
+	longest := 0
+	for _, batch := range f.c.requests() {
+		longest = max(longest, len(batch))
+		for _, r := range batch {
+			assert.Equal(t, public[batch[0].Main], public[r.Main], "%s with %s", r.Main, batch[0].Main)
+		}
+	}
+	assert.Greater(t, longest, 2)
 }
 
 func TestIs3MF(t *testing.T) {
@@ -1504,7 +1547,8 @@ func TestTooLargeToSend(t *testing.T) {
 	f := newFixture(t)
 	jar := saved("jar", "0.FCStd", "1.FCStd", "2.FCStd")
 	f.write(f.ann, "Jar.FCStd", jar)
-	entries := []store.Entry{{Path: "Jar.FCStd", Size: int64(len(jar)), ModTime: f.clock, SHA256: hashOf(jar), Kind: store.KindDesign}}
+	entries := []store.Entry{{Path: "Jar.FCStd", Size: int64(len(jar)), ModTime: f.clock, SHA256: hashOf(jar), Kind: store.KindDesign,
+		Links: []string{"0.FCStd", "1.FCStd", "2.FCStd"}}}
 	for i := range 3 {
 		name := fmt.Sprintf("%d.FCStd", i)
 		p := filepath.Join(f.root, "ann", name)

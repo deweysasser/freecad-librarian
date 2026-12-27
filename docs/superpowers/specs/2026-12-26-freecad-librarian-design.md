@@ -177,14 +177,19 @@ account to an existing directory, and mark a directory read-only to the app
 | Push to Bambuddy | yes, own key | yes, own key | no |
 | Tag, upload, replace | yes | no | no |
 
-`public` covers every version of a design, including later ones, and the exports
+`public` covers every version of a design, including later ones that link to
+nothing new, and the exports
 and notes **in the design's own folder**. Exports matched from other folders stay
 visible to the owner only: matching is by name, so sharing them could publish a
 file from a private folder. Others can make a 3MF of the design instead.
 
 A public assembly shows the parts it links to, in 3D and in its 3MF, even if
 those designs are not `public`. Their FreeCAD files are not downloadable. Adding
-`public` lists these parts and explains all of this first.
+`public` lists these parts and explains all of this first, and that is the owner's
+agreement to share them. A version that links to anything else, directly or
+through a part, or whose links can't be read, is hidden from everybody else until
+the owner removes `public` and adds it again: code in a design made by somebody
+else could otherwise fetch a private file into a picture that others see.
 
 **Losing access.** Sessions last 7 days, and signing in checks the group again.
 Tokens stop working when their owner has not signed in for 90 days. An operator

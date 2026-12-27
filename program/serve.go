@@ -170,6 +170,9 @@ func (s *Serve) export() (web.Export, error) {
 		if to.Bambuddy, err = bambuddy.Parse(at); err != nil {
 			return to, fmt.Errorf("--bambuddy-url: %w", err)
 		}
+		if !to.Bambuddy.Private() {
+			log.Warn().Msg("--bambuddy-url begins with http, so people's Bambuddy keys go over the network as plain text")
+		}
 	}
 	if key := given(os.Getenv("LIBRARIAN_KEY")); key != "" {
 		if to.Keys, err = store.NewSealer(key); err != nil {

@@ -226,3 +226,30 @@ func TestFolderSwappedForSymlink(t *testing.T) {
 	require.NoError(t, os.Symlink("../bob", filepath.Join(l.dir, "a")))
 	l.eventually("only the hook", func() bool { p := l.paths(); return len(p) == 1 && p[0] == "Hook.FCStd" })
 }
+
+// The operator's commands change only the database.
+func TestDisablingIsNoticed(t *testing.T) {
+	l := newLib(t)
+	l.pace = usual
+	l.pace.accounts = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error)
+	go func() { done <- l.Run(ctx) }()
+	defer func() { cancel(); assert.NoError(t, <-done) }()
+	for _, disabled := range []bool{true, false} {
+		for quiet := false; !quiet; { // what the start had to say
+			select {
+			case <-l.Changed():
+			case <-time.After(300 * time.Millisecond):
+				quiet = true
+			}
+		}
+		require.NoError(t, l.st.SetDisabled(t.Context(), l.ann.ID, disabled))
+		select {
+		case id := <-l.Changed():
+			assert.Equal(t, l.ann.ID, id)
+		case <-time.After(10 * time.Second):
+			t.Fatal("nobody was told")
+		}
+	}
+}

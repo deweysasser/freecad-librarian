@@ -427,9 +427,3 @@ func (s *slots) free(account string) {
 		delete(s.used, account)
 	}
 }
-
-func (s *slots) count(account string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.used[account]
-}

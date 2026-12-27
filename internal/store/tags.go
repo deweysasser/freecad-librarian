@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -40,29 +40,21 @@ func NormalTag(tag string) (string, error) {
 }
 
 // AddTag tags one of account's own designs. Adding a tag it has does nothing. Adding Public
-// is the owner agreeing to share the files that Design calls Shareable.
+// is the owner agreeing to share the files that Design calls Shareable, and what their Links lead to.
 func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
 	return s.addTag(ctx, account, design, tag, func(*sql.Tx) error { return nil })
 }
 
-// Publish adds Public if that shares just the files listed: the SHA-256 of each, by its ID. Otherwise
-// it changes nothing and gives ErrOutOfDate. For a design that is public it does nothing.
-func (s *Store) Publish(ctx context.Context, account, design string, listed map[string]string) error {
+// Publish adds Public if that shares just the files listed, with just their links. Otherwise it changes nothing and gives ErrOutOfDate. For a design that is public it does nothing.
+func (s *Store) Publish(ctx context.Context, account, design string, listed []File) error {
 	return s.addTag(ctx, account, design, Public, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT f.id, f.sha256 FROM files f JOIN designs d ON d.id = f.design
+		rows, err := tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `''`)+` FROM files f JOIN designs d ON d.id = f.design
 			WHERE d.id = ? AND `+publishable("f"), design)
-		files, err := collect(rows, err, func(rows *sql.Rows) (f File, err error) {
-			err = rows.Scan(&f.ID, &f.SHA256)
-			return f, err
-		})
+		now, err := collect(rows, err, scanFile)
 		if err != nil {
 			return err
 		}
-		now := map[string]string{}
-		for _, f := range files {
-			now[f.ID] = f.SHA256
-		}
-		if !maps.Equal(now, listed) {
+		if len(now) != len(listed) || slices.ContainsFunc(now, func(f File) bool { return !slices.ContainsFunc(listed, f.Same) }) {
 			return ErrOutOfDate
 		}
 		return nil
@@ -110,9 +102,14 @@ func (s *Store) RemoveTag(ctx context.Context, account, design, tag string) erro
 	})
 }
 
-// grantAll shares what a design has now, and nothing else.
+// grantAll shares what a design has now, and agrees to what that links to, and nothing else.
 func grantAll(ctx context.Context, tx *sql.Tx, design string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE design = ?`, design); err != nil {
+	if err := revoke(ctx, tx, design); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO agreed (design, path)
+		SELECT DISTINCT d.id, l.path FROM links l JOIN files f ON f.id = l.file JOIN designs d ON d.id = f.design
+		WHERE d.id = ? AND `+publishable("f"), design); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256)
@@ -122,12 +119,20 @@ func grantAll(ctx context.Context, tx *sql.Tx, design string) error {
 }
 
 // unpublish takes Public off a design, and with it all that was shared. Nothing else may take
-// it off: a design that is not public has no grants.
+// it off: a design that is not public has no grants, and nothing is agreed to.
 func unpublish(ctx context.Context, tx *sql.Tx, design string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE design = ?`, design); err != nil {
+	if err := revoke(ctx, tx, design); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE design = ? AND tag = ?`, design, Public)
+	return err
+}
+
+func revoke(ctx context.Context, tx *sql.Tx, design string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE design = ?`, design); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM agreed WHERE design = ?`, design)
 	return err
 }
 

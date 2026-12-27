@@ -58,11 +58,20 @@ func TestEachMetric(t *testing.T) {
 	go func() { done <- f.lib.Run(ctx) }()
 	defer func() { cancel(); assert.NoError(t, <-done) }()
 	of := func(name string, a store.Account) string { return name + `{account="` + a.ID + `"}` }
+	problem := func(a store.Account, reason string) string {
+		return `librarian_library_problem{account="` + a.ID + `",reason="` + reason + `"}`
+	}
 	assert.Eventually(t, func() bool {
 		got = metrics(t, f)
-		return got[of("librarian_library_problem", f.bob.Account)] == 1 && got[of("librarian_last_scan_timestamp_seconds", f.ann.Account)] >= begin
+		return got[problem(f.bob.Account, "missing")] == 1 && got[of("librarian_last_scan_timestamp_seconds", f.ann.Account)] >= begin
 	}, 20*time.Second, 10*time.Millisecond)
 	assert.EqualValues(t, 0, got[of("librarian_last_scan_timestamp_seconds", f.bob.Account)])
-	assert.Contains(t, got, of("librarian_library_problem", f.ann.Account))
-	assert.EqualValues(t, 0, got[of("librarian_library_problem", f.ann.Account)])
+	assert.Contains(t, got, problem(f.ann.Account, ""))
+	assert.EqualValues(t, 0, got[problem(f.ann.Account, "")])
+
+	// The folder of somebody who may not come in is nobody's problem.
+	require.NoError(t, f.st.SetDisabled(t.Context(), f.bob.ID, true))
+	for name := range metrics(t, f) {
+		assert.NotContains(t, name, f.bob.ID)
+	}
 }

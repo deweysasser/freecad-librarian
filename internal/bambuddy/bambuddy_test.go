@@ -256,3 +256,14 @@ func TestCheckKey(t *testing.T) {
 		assert.Error(t, CheckKey(bad), bad)
 	}
 }
+
+func TestPrivate(t *testing.T) {
+	for address, want := range map[string]bool{
+		"https://print.example.org": true, "http://localhost:8000": true, "http://127.0.0.1:8000": true, "http://[::1]:8000": true,
+		"http://print.example.org": false, "http://192.168.1.4:8000": false, "http://localhost.example.org": false,
+	} {
+		c, err := Parse(address)
+		require.NoError(t, err)
+		assert.Equal(t, want, c.Private(), address)
+	}
+}

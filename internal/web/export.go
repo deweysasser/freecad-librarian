@@ -71,7 +71,7 @@ type job struct {
 
 	account   string // who asked
 	mine      bool   // the design is the person's own
-	exported  string // the SHA-256 of the design
+	exported  store.File
 	sha256    string // of the 3MF
 	kept      int64  // bytes on the disk
 	forgetter *time.Timer
@@ -356,7 +356,7 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 	}
 	name := path.Base(a.file.Path)
 	x := &job{ID: rand.Text(), File: a.file.ID, To: in.To, Name: strings.TrimSuffix(name, path.Ext(name)) + ".3mf", State: making,
-		account: account, mine: a.mine, exported: a.file.SHA256}
+		account: account, mine: a.mine, exported: *a.file}
 	now := s.jobs.add(x)
 	file := *a.file
 	s.jobs.running.Go(func() {
@@ -460,7 +460,7 @@ func (s *Server) stillShown(ctx context.Context, x job) error {
 		return nil
 	}
 	f, err := s.st.File(ctx, store.Viewer{Account: x.account}, x.File)
-	if err == nil && f.SHA256 != x.exported {
+	if err == nil && !f.Same(x.exported) {
 		err = store.ErrNotFound
 	}
 	return err

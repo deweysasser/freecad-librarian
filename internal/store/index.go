@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/deweysasser/freecad-librarian/internal/fcstd"
 	"github.com/deweysasser/freecad-librarian/internal/names"
 )
 
@@ -39,6 +40,9 @@ type Entry struct {
 	// The note's text could not be read just now. The index keeps the text that it has for this
 	// path and content, if any, and takes the text when a later Replace has it.
 	TextUnknown bool
+
+	// Links is what a FreeCAD file itself links to, from fcstd.Links. Replace finds the rest.
+	Links []string
 }
 
 // place is where a file belongs.
@@ -104,6 +108,7 @@ type indexed struct {
 	design                 string // its place; see sureOf
 	size, modified         int64
 	textUnknown            bool
+	linksUnknown           bool
 }
 
 // indexOf is an account's files by path.
@@ -116,10 +121,11 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 		return nil, ErrNotFound
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT f.id, f.path, f.kind, f.sha256, f.size, f.modified, f.text_unknown,
-			CASE WHEN f.folder = d.folder AND f.names_private = 0 THEN d.id ELSE '' END
-		FROM files f LEFT JOIN designs d ON d.id = f.design WHERE f.account = ?`, account)
+			CASE WHEN f.folder = d.folder AND f.names_private = 0 THEN d.id ELSE '' END,
+			EXISTS (SELECT 1 FROM links l WHERE l.file = f.id AND l.direct AND l.path = ?)
+		FROM files f LEFT JOIN designs d ON d.id = f.design WHERE f.account = ?`, fcstd.Unknown, account)
 	files, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
-		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.size, &f.modified, &f.textUnknown, &f.design)
+		err = rows.Scan(&f.id, &f.path, &f.kind, &f.sha256, &f.size, &f.modified, &f.textUnknown, &f.design, &f.linksUnknown)
 		return f, err
 	})
 	had := map[string]indexed{}
@@ -149,7 +155,7 @@ func same(had map[string]indexed, entries []Entry) bool {
 	return len(had) == len(entries) && !slices.ContainsFunc(entries, func(e Entry) bool {
 		f, ok := had[e.Path]
 		return !ok || f.kind != e.Kind || f.sha256 != e.SHA256 || f.size != e.Size || f.modified != nanos(e.ModTime) ||
-			f.textUnknown && !e.TextUnknown
+			f.textUnknown && !e.TextUnknown || f.linksUnknown && !slices.Contains(e.Links, fcstd.Unknown)
 	})
 }
 
@@ -337,6 +343,15 @@ func putFiles(ctx context.Context, tx *sql.Tx, account string, entries []Entry, 
 		return err
 	}
 	defer put.Close()
+	link, err := tx.PrepareContext(ctx, `INSERT INTO links (file, path, direct) VALUES (?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer link.Close()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM links WHERE file IN (SELECT id FROM files WHERE account = ?)`, account); err != nil {
+		return err
+	}
+	links := closures(entries)
 	for _, versions := range []bool{true, false} { // versions first: the others refer to them
 		for _, e := range entries {
 			if (e.Kind == KindDesign) != versions {
@@ -354,9 +369,60 @@ func putFiles(ctx context.Context, tx *sql.Tx, account string, entries []Entry, 
 				search, design, ids[p.from], p.rank, p.namesPrivate, e.Kind == KindNote && e.TextUnknown); err != nil {
 				return err
 			}
+			for _, l := range links[e.Path] {
+				if _, err := link.ExecContext(ctx, ids[e.Path], l, slices.Contains(e.Links, l)); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
+}
+
+// maxFollowed is how much work the links of one account may make, in links and bytes of them. That
+// is 20,000 files with 50 links each; 344 real ones have some 100 links in all.
+const maxFollowed = 64 << 20
+
+// closures finds all that each file links to, directly or not, by its path. It has the file's direct links
+// in any case, and fcstd.TooMuch if it lacks others.
+func closures(entries []Entry) map[string][]string {
+	direct := map[string][]string{}
+	for _, e := range entries {
+		if len(e.Links) > 0 {
+			direct[e.Path] = e.Links
+		}
+	}
+	all, left := map[string][]string{}, maxFollowed
+	for _, e := range entries {
+		from, links := e.Path, e.Links
+		known := map[string]bool{from: true}
+		var found []string
+		add := func(l string) {
+			if !known[l] {
+				known[l] = true
+				found = append(found, l)
+			}
+		}
+		for _, l := range links {
+			add(l)
+		}
+		for i := 0; i < len(found); i++ {
+			for _, l := range direct[found[i]] {
+				if left -= 64 + len(l); left < 0 || len(known) >= fcstd.MaxLinks && !known[l] {
+					add(fcstd.TooMuch)
+					break
+				}
+				add(l)
+			}
+			if known[fcstd.TooMuch] {
+				break
+			}
+		}
+		if len(found) > 0 {
+			all[from] = found
+		}
+	}
+	return all
 }
 
 // share decides what a change in the files means for the public designs. Content that is new

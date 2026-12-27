@@ -79,8 +79,8 @@ const (
 	linksGone  = "Linked files are missing."
 )
 
-// Queue converts designs. Its methods ask nobody's permission: give them only a file that the
-// store has shown to the person who asks, unaltered. Its Account is the owner's, never the
+// Queue converts designs. Its methods, but for Export, ask nobody's permission: give them only a file that
+// the store has shown to the person who asks, unaltered. Its Account is the owner's, never the
 // viewer's, as results are kept for each owner apart.
 type Queue struct {
 	client *convert.Client
@@ -316,8 +316,7 @@ func (q *Queue) replan(ctx context.Context, running *sync.WaitGroup, account str
 	})
 }
 
-// plan brings the designs of an account in step with the index. Only for a design that is new,
-// or depends on something that has changed, are the links read.
+// plan brings the designs of an account in step with the index.
 func (q *Queue) plan(ctx context.Context, account string) error {
 	a, err := q.st.Account(ctx, account)
 	if err != nil {
@@ -372,10 +371,10 @@ func (q *Queue) plan(ctx context.Context, account string) error {
 	defer folder.Close()
 	var unread error
 	for _, d := range unknown { // in the order of Versions, so the most wanted first
-		known, err := examine(ctx, folder, d.file, entries)
-		if err != nil {
-			return err
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		known := examine(folder, d.file, entries)
 		if known == nil {
 			continue
 		}
@@ -398,47 +397,37 @@ func (q *Queue) plan(ctx context.Context, account string) error {
 
 // holds tells whether what is known of a design is still true for f and the index it is from.
 func (d *design) holds(f store.File, entries map[string]store.Entry) bool {
-	return d.item != nil && d.file.Path == f.Path && d.file.SHA256 == f.SHA256 &&
+	return d.item != nil && d.file.Path == f.Path && d.file.Same(f) &&
 		!slices.ContainsFunc(d.parts, func(p part) bool { return entries[p.path].SHA256 != p.sha256 }) &&
 		!slices.ContainsFunc(d.missing, func(p string) bool { return entries[p].Path != "" })
 }
 
-// examine finds what a design depends on. It returns nil while the folder is not as the index
-// has it, because the links would belong to other content than the hashes. The index follows, or
-// the next recheck comes. A linked file that the index lacks counts as missing.
-func examine(ctx context.Context, folder *os.Root, f store.File, entries map[string]store.Entry) (*design, error) {
+// examine finds what a design depends on: only its Links, as the store decides by those who may have
+// the result. It returns nil while the folder is not as the index has it. The index follows, or the next
+// recheck comes. A linked file that the index lacks counts as missing.
+func examine(folder *os.Root, f store.File, entries map[string]store.Entry) *design {
 	d := &design{file: f}
-	paths, missing, err := fcstd.Closure(ctx, folder, f.Path)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if errors.Is(err, fcstd.ErrTooMuch) {
-		d.item = &item{account: f.Account, status: Failed, reason: tooMuch}
-	}
-	if err != nil {
-		paths, missing = []string{f.Path}, nil // FreeCAD decides what is wrong with it
-	}
-	for _, p := range missing {
-		if entries[p].Path != "" {
-			return nil, nil
-		}
-	}
-	d.missing = missing
-	for i, p := range paths {
-		e := entries[p]
-		if i == 0 && e.SHA256 != f.SHA256 {
-			return nil, nil
-		}
-		if e.Path == "" {
+	for i, p := range append([]string{f.Path}, f.Links...) {
+		e, listed := entries[p]
+		switch {
+		case p == fcstd.TooMuch:
+			d.item = &item{account: f.Account, status: Failed, reason: tooMuch}
+			d.parts, d.missing = nil, nil
+			return d
+		case i > 0 && !fcstd.IsPath(p): // FreeCAD decides what is wrong with it, without any more files
+			continue
+		case i == 0 && e.SHA256 != f.SHA256:
+			return nil
+		case !listed:
 			d.missing = append(d.missing, p)
 			continue
 		}
 		if info, err := fcstd.Lstat(folder, p); err != nil || info.Size() != e.Size || !sameTime(info.ModTime(), e.ModTime) {
-			return nil, nil
+			return nil
 		}
 		d.parts = append(d.parts, part{p, e.SHA256, e.Size})
 	}
-	return d, nil
+	return d
 }
 
 // sameTime compares a file's time with the store's, which has no time for the start of 1970.
@@ -529,6 +518,15 @@ func (q *Queue) waiting() map[string]job {
 // design that has taken its converter over could put into the answer whatever it finds there.
 func (j job) foreign() bool { return j.export != nil && j.export.viewer != j.file.Account }
 
+// mayMeet tells whether two jobs of an owner may share a connection. What others see of a design is no less
+// an answer to them, so a private design and a shared one may not either.
+func (j job) mayMeet(k job) bool {
+	return !j.foreign() && !k.foreign() && j.shared() == k.shared()
+}
+
+// shared is as of the last plan.
+func (d *design) shared() bool { return d.file.Shared != nil && *d.file.Shared }
+
 // before puts what broke a connection behind the others, so that it can't stop them.
 func (j job) before(b job) bool {
 	return cmp.Or(cmp.Compare(j.class, b.class), cmp.Compare(j.item.drops, b.item.drops),
@@ -583,14 +581,15 @@ func (q *Queue) take(ctx context.Context) (first job, ok bool) {
 }
 
 // next gives another job for the batch that first began, of the same account. The batch ends early when
-// another account has something more urgent, or something as urgent and this one has had its turn.
+// the two may not meet, or when another account has something more urgent, or something as urgent and this
+// one has had its turn.
 func (q *Queue) next(first job, started time.Time, n int) (job, bool) {
 	account := first.file.Account
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	waiting := q.waiting()
 	mine := waiting[account]
-	if mine.design == nil || n == convert.MaxBatch || first.foreign() || mine.foreign() {
+	if mine.design == nil || n == convert.MaxBatch || !first.mayMeet(mine) {
 		return job{}, false
 	}
 	for other, j := range waiting {
@@ -697,6 +696,15 @@ func (q *Queue) open(ctx context.Context, j job) (req convert.Request, files []*
 	if a.Disabled {
 		return req, nil, errDisabled
 	}
+	if j.foreign() { // it may have waited long
+		now, err := q.st.File(ctx, store.Viewer{Account: j.export.viewer}, j.file.ID)
+		if err != nil {
+			return req, nil, err
+		}
+		if !now.Same(j.file) {
+			return req, nil, ErrChanged
+		}
+	}
 	folder, err := q.lib.Folder(a)
 	if err != nil {
 		return req, nil, err
@@ -793,6 +801,10 @@ func (q *Queue) hold(j job, err error) {
 		}
 		return
 	}
+	if errors.Is(err, store.ErrNotFound) && j.foreign() {
+		j.export.done <- result{err: store.ErrNotFound}
+		return
+	}
 	q.log.Warn().AnErr("cause", pathless(err)).Str("account", j.file.Account).Str("file", j.file.ID).
 		Msg("A design changed, or can't be read, so it is not converted now")
 	if j.export != nil {
@@ -868,10 +880,11 @@ func (q *Queue) disconnected(ctx context.Context, account string, j *job, sendin
 	q.note(it.account)
 }
 
-// find gives what is known of exactly this content of a file. The caller has the lock.
+// find gives what is known of exactly this content of a file, with exactly these links: a result of others is
+// not what the store has let its viewer see. The caller has the lock.
 func (q *Queue) find(file store.File) *design {
 	d := q.designs[file.Account][file.ID]
-	if d == nil || d.item == nil || d.file.SHA256 != file.SHA256 {
+	if d == nil || d.item == nil || !d.file.Same(file) {
 		return nil
 	}
 	return d
@@ -939,7 +952,8 @@ func (q *Queue) Retry(file store.File) {
 
 // Export makes a 3MF of some bodies of a file, named as in State. It has their labels, which for a link
 // is often the name of the part it leads to, unless bodies has others. viewer is the account that asks.
-// The result can be hundreds of megabytes, and is not kept. An error is ctx's, one of those above, or an *ExportError. Account is
+// The result can be hundreds of megabytes, and is not kept. An error is ctx's, one of those above, store.ErrNotFound if
+// viewer may no longer have it, or an *ExportError. Account is
 // the owner's here too, so ErrBusy counts the exports of everyone who asks for that owner's files.
 func (q *Queue) Export(ctx context.Context, viewer string, file store.File, bodies []convert.Chosen) ([]byte, error) {
 	if len(bodies) == 0 {
@@ -982,8 +996,12 @@ func (q *Queue) Export(ctx context.Context, viewer string, file store.File, bodi
 }
 
 // Note tells every reader of Watch of a change to an account's designs that is none of files, such as
-// a tag.
+// a tag. The queue looks again too at what of them is shared.
 func (q *Queue) Note(account string) {
+	select {
+	case q.look <- account:
+	default: // the next recheck finds it
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.note(account)

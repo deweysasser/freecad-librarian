@@ -323,6 +323,7 @@ func (u *upload) create(target *os.Root, name string) error {
 		return nil
 	})
 	if err == nil {
+		u.l.swap("create")
 		err = u.rename(target, name, unix.RENAME_NOREPLACE)
 	}
 	if err != nil {

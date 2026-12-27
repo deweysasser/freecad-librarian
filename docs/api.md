@@ -93,7 +93,9 @@ api -X DELETE "$LIBRARIAN/api/v1/designs/$design/tags/kitchen" | jq -c .tags
 ```
 
 The tag `public` shares the design with everybody who can sign in. Show the owner first what that is, and send the
-`ETag` of what they saw. If anything has changed since then, the answer is 412 `changed` and nothing is shared.
+`ETag` of what they saw. If anything has changed since then, the answer is 412 `changed` and nothing is shared. The list also has all that the
+versions link to. A later version that links to anything else is not shared until its owner removes `public` and adds it
+again: `hidden` in the design says so.
 
 ```sh
 seen=$(api -o sharing.json -w '%header{etag}' "$LIBRARIAN/api/v1/designs/$design/sharing")
@@ -171,7 +173,7 @@ done
 api -o "$(jq -r .name job.json)" "$LIBRARIAN$(jq -r .result job.json)"
 ```
 
-A program should give up after a while: a conversion may take 2 minutes, and may have to wait for others. The result
+A program should give up after a while: a 3MF may take 5 minutes, and may have to wait for others. The result
 is there for an hour at most. With `"to": "bambuddy"` the server sends the file to Bambuddy, with the key that the
 person has saved on the web page, and there is no `result`.
 

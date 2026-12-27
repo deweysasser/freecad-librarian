@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -31,6 +32,8 @@ const (
 	problemEmpty   = "Your folder is empty. The list is kept as it was, in case the files are only missing for now. If you removed them all, ask the operator to accept that."
 	problemMany    = "Your folder has too many files. The list is kept as it was."
 	problemIndex   = "The list could not be brought up to date. This is tried again every minute."
+
+	unreadWords = "of your files or folders can't be read."
 )
 
 var (
@@ -66,7 +69,8 @@ func (s stat) same(t stat) bool {
 type file struct {
 	store.Entry      // without a note's text once the store has it
 	stat        stat // as it was read
-	reread      bool // it is a note from an earlier run, which may have failed to store its text
+	// It is from an earlier run, which may have failed to store a note's text, or did not know the links.
+	reread bool
 }
 
 // follower keeps one account's index in step with its folder. Only run uses it, except for the
@@ -119,6 +123,9 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 	s, err := f.look(ctx, folder)
 	f.looked = time.Since(start)
 	if errors.Is(err, errTooMany) {
+		for _, p := range s.uploads { // or what a crash has left there would never go
+			f.l.sweep(ctx, f.account, folder, p, now)
+		}
 		return f.hold(ctx, problemMany, err)
 	}
 	if err != nil {
@@ -180,7 +187,7 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 	}
 	var problems []string
 	if unread += len(s.unread); unread > 0 {
-		problems = append(problems, fmt.Sprintf("%d of your files or folders can't be read. What was known of them is kept.", unread))
+		problems = append(problems, fmt.Sprintf("%d "+unreadWords+" What was known of them is kept.", unread))
 	}
 	if s.large > 0 {
 		problems = append(problems, fmt.Sprintf("%d of your files are larger than %d MB and are not listed.", s.large, fcstd.MaxFile>>20))
@@ -210,7 +217,7 @@ func (f *follower) load(ctx context.Context) error {
 		}
 		note := e.Kind == store.KindNote
 		e.TextUnknown = note
-		f.known[e.Path] = file{Entry: e, stat: s, reread: note}
+		f.known[e.Path] = file{Entry: e, stat: s, reread: note || slices.Contains(e.Links, fcstd.Unknown)}
 		f.seen[e.Path] = s
 	}
 	return nil
@@ -225,7 +232,7 @@ type sighting struct {
 	watched map[string]bool
 }
 
-// look finds every file that belongs in the index, without reading any.
+// look finds every file that belongs in the index, without reading any. With errTooMany it gives what it has found.
 func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error) {
 	s := &sighting{files: map[string]stat{}, unread: map[string]bool{}, watched: map[string]bool{}}
 	names := 0
@@ -273,7 +280,7 @@ func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error)
 		switch {
 		case err == nil:
 		case dir == "." || errors.Is(err, errTooMany) || ctx.Err() != nil:
-			return nil, err
+			return s, err
 		case !errors.Is(err, fs.ErrNotExist):
 			s.unread[dir] = true
 		}
@@ -456,7 +463,13 @@ func (f *follower) readFile(ctx context.Context, folder *os.Root, p string, seen
 	if err != nil {
 		return store.Entry{}, err
 	}
-	info, err := r.Stat()
+	var links []string
+	if strings.EqualFold(path.Ext(p), ".fcstd") {
+		if links, err = fcstd.Links(ctx, r, p); err != nil {
+			return store.Entry{}, err
+		}
+	}
+	info, err := r.Stat() // last, so that the hash and the links are of the same content
 	if err != nil {
 		return store.Entry{}, err
 	}
@@ -464,7 +477,7 @@ func (f *follower) readFile(ctx context.Context, folder *os.Root, p string, seen
 		return store.Entry{}, errMoving
 	}
 	return store.Entry{
-		Path: p, Size: n, ModTime: info.ModTime(), SHA256: hex.EncodeToString(hash.Sum(nil)), Kind: kind, Text: text.String(),
+		Path: p, Size: n, ModTime: info.ModTime(), SHA256: hex.EncodeToString(hash.Sum(nil)), Kind: kind, Text: text.String(), Links: links,
 	}, nil
 }
 

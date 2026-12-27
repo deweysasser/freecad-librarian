@@ -22,7 +22,13 @@ info:
     **Sharing.** Before adding the tag `public`, ask for `/designs/{id}/sharing` and show its owner what others will see.
     That changes nothing. It also lists the files that each version links to: others see those as parts of the preview,
     even if they are private. Send the list's `ETag` as `If-Match` when you add the tag, and nothing but that list is
-    shared: if it is out of date, the answer is 412 and nothing has happened. Adding the tag answers with the same list as it then is. A file that comes to
+    shared: if it is out of date, the answer is 412 and nothing has happened. Adding the tag answers with the same list as it then is.
+
+    That is also the owner's agreement to share what the versions link to. A version that links to anything else, even
+    through another file, is not shared: nobody but the owner gets the file, its preview or a 3MF of it. `hidden` says why, until
+    the owner removes `public` and adds it again. Code in a design that somebody else made could give away the files it links to.
+
+    A file that comes to
     a public design from elsewhere in the library is not shared by itself: its `shared` and `shareable` are false,
     until the owner removes `public` and adds it again. Only owners get these two values.
 
@@ -300,7 +306,8 @@ paths:
         `/replaced`. Folders are made as needed. At most 3 uploads at once.
 
         A path is also taken if a file there differs only in case or in how Unicode writes the same letters, such as
-        `jar.FCStd` for `Jar.FCStd`. To replace a file, `path` must be exactly its own.
+        `jar.FCStd` for `Jar.FCStd`. To replace a file, its name must be exactly its own. Folders in `path` that differ only
+        like that from ones that are there mean those, and the `path` in the answer has their spelling.
       parameters:
         - {name: path, in: query, required: true, schema: {type: string}, description: "In the person's folder, such as `kitchen/Jar v3.FCStd`. FCStd, 3mf, stl, step, stp or md; at most 1,000 bytes"}
         - {name: as, in: query, schema: {type: string, enum: [next-version]}, description: "Save it under the version after the highest one there. Not with `If-Match`"}
@@ -662,6 +669,7 @@ components:
         from: {type: string, description: ID of the version that an export or note belongs to}
         shared: {type: boolean, description: "Others see it now. For the owner only, within a design"}
         shareable: {type: boolean, description: "Others would see it if the owner added `public` now. For the owner only, within a design"}
+        hidden: {type: string, description: "For people: why others don't see this version of a public design, if that is for what it links to. For the owner only, within a design"}
         conversion:
           type: object
           description: Of a version
@@ -705,5 +713,5 @@ components:
                   missing:
                     type: array
                     items: {type: string}
-                    description: "Of a version: links that lead to nothing now. A file that turns up there later will show as well"
-        complete: {type: boolean, description: "False if `linked` and `missing` may lack something, as one of the files can't be read, or finding all took over 10 seconds"}
+                    description: "Of a version: links that lead to nothing now. A file that turns up there later will show as well, unless it links to others"
+        complete: {type: boolean, description: "False if `linked` and `missing` may lack something, as the links of one of the files can't be read, or are too many"}

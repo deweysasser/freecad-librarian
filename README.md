@@ -51,7 +51,7 @@ if previews don't appear.
 
 ## What to know before you share
 
-**`public` shares a design with everybody who can sign in**: all versions, later ones too, and the exports and notes in
+**`public` shares a design with everybody who can sign in**: all versions, mostly later ones too, and the exports and notes in
 the same folder. The page lists what others will see before it adds the tag.
 
 - **Which exports and notes belong to a design is decided by their names, and names can mislead.** An export whose name
@@ -70,6 +70,11 @@ the same folder. The page lists what others will see before it adds the tag.
 - **A public assembly shows its linked parts**, in 3D and in 3MF files, even if they are private, and later changes to
   those parts show too. The parts' own files can't be downloaded. But the assembly's file can, and FreeCAD writes the
   paths of its linked parts into it.
+- **A design that somebody else made could give away the files it links to.** It can have code in it, which runs when
+  the server makes the preview, and that code can write what it reads into the picture or the 3MF that others get. The list
+  you see before sharing has all those files, also the missing ones. Share the design only if everybody may have them.
+- **A version that links to something you have not agreed to stays hidden from others**, also if it does so through a
+  part that you did agree to. The page says which file it is. Remove `public` and add it again to see the new list and share it.
 - **Names of linked parts are left out of what others see, but not those of parts that an add-on such as A2plus has
   imported.** They look like any other solid.
 - **Taking somebody out of the sign-in group ends their access only with their session (up to 7 days) and their tokens
@@ -78,8 +83,8 @@ the same folder. The page lists what others will see before it adds the tag.
 
 ## Other limits
 
-- A file can have 200 MB, a design with everything it links to 500 MB, and a person 20,000 files. A conversion ends after
-  2 minutes, or at 4 GB of memory.
+- A file can have 200 MB, a design with everything it links to 500 MB, and a person 20,000 files. A preview ends after
+  2 minutes, a 3MF after 5, and both at 4 GB of memory.
 - Links are followed within one person's folder only.
 - Replaced files are kept for 30 days without a limit on their size.
 - A new address of the identity provider means new accounts for everybody.

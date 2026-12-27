@@ -86,6 +86,15 @@ func (s *Server) metrics(ctx context.Context) (string, error) {
 	fmt.Fprintf(&b, "librarian_conversion_stopped %d\n", stopped)
 	metric("last_scan_timestamp_seconds", "When the last complete scan of an account's folder was, or 0 for none since the start.")
 	scans := s.lib.Scanned()
+	all, err := s.st.Accounts(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, a := range all {
+		if a.Disabled { // nobody waits for its folder, which may be gone on purpose
+			delete(scans, a.ID)
+		}
+	}
 	accounts := slices.Sorted(maps.Keys(scans))
 	for _, id := range accounts {
 		at := int64(0)
@@ -94,13 +103,13 @@ func (s *Server) metrics(ctx context.Context) (string, error) {
 		}
 		fmt.Fprintf(&b, "librarian_last_scan_timestamp_seconds{account=%q} %d\n", id, at)
 	}
-	metric("library_problem", "1 while an account's list of designs is not up to date, or lacks files.")
+	metric("library_problem", "1 while an account's list of designs is not up to date, or lacks files. The reason is one of missing, empty, many, index, unread and large.")
 	for _, id := range accounts {
-		problem := 0
-		if s.lib.Problem(id) != "" {
+		problem, reason := 0, s.lib.Kind(id)
+		if reason != "" {
 			problem = 1
 		}
-		fmt.Fprintf(&b, "librarian_library_problem{account=%q} %d\n", id, problem)
+		fmt.Fprintf(&b, "librarian_library_problem{account=%q,reason=%q} %d\n", id, reason, problem)
 	}
 	return b.String(), nil
 }

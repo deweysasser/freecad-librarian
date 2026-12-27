@@ -949,3 +949,16 @@ func TestUploadsMakeOneFolder(t *testing.T) {
 		assert.Len(t, l.files(), 2+4, l.files())
 	}
 }
+
+// Somebody saves a file there after the upload has looked whether the name is free.
+func TestNameTakenAtTheLastMoment(t *testing.T) {
+	l := newUploads(t)
+	l.swapping = func(moment string) {
+		assert.Equal(t, "create", moment)
+		l.write("Jar.FCStd", "theirs")
+	}
+	_, err := l.upload("Jar.FCStd", "mine", Condition{})
+	assert.ErrorIs(t, err, ErrExists)
+	assert.Equal(t, "theirs", l.content("Jar.FCStd"))
+	assert.Equal(t, []string{"Jar.FCStd"}, l.files())
+}

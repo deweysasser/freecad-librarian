@@ -31,6 +31,7 @@ import (
 	"github.com/deweysasser/freecad-librarian/internal/auth"
 	"github.com/deweysasser/freecad-librarian/internal/bambuddy"
 	"github.com/deweysasser/freecad-librarian/internal/convert"
+	"github.com/deweysasser/freecad-librarian/internal/fcstd"
 	"github.com/deweysasser/freecad-librarian/internal/library"
 	"github.com/deweysasser/freecad-librarian/internal/store"
 	"github.com/deweysasser/freecad-librarian/internal/work"
@@ -143,6 +144,13 @@ func (f *fixture) index(p *person) {
 			e.Kind = store.KindDesign
 		case path.Ext(name) == ".md":
 			e.Kind, e.Text = store.KindNote, string(b)
+		}
+		if path.Ext(name) == ".FCStd" {
+			file, err := os.Open(filepath.Join(f.root, p.Dir, name))
+			require.NoError(f.t, err)
+			defer file.Close()
+			e.Links, err = fcstd.Links(f.t.Context(), file, name)
+			require.NoError(f.t, err)
 		}
 		entries = append(entries, e)
 		return nil
@@ -337,4 +345,10 @@ func triangle() []byte {
 		b = binary.LittleEndian.AppendUint16(b, v)
 	}
 	return b
+}
+
+func (s *slots) count(account string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.used[account]
 }

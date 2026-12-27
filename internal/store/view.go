@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,13 +18,13 @@ import (
 )
 
 // visible is the rule for who may see what. It holds for a design d and the account :viewer:
-// their own designs, and those others have made public. A disabled account sees nothing and
-// shows nothing, and an unknown or empty one sees nothing.
-const visible = `(d.vanished IS NULL
+// their own designs, and those of others with a version that is shared. A disabled account sees
+// nothing and shows nothing, and an unknown or empty one sees nothing.
+var visible = `(d.vanished IS NULL
 	AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = :viewer AND a.disabled = 0)
 	AND (d.account = :viewer
-		OR ` + isPublic + `
-		AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = d.account AND a.disabled = 0)))`
+		OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = d.account AND a.disabled = 0)
+		AND EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND ` + shared("s") + `)))`
 
 const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag = '` + Public + `')`
 
@@ -31,7 +32,22 @@ const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag =
 // query. Others see only content that was shared under this very design.
 func visibleFile(f string) string {
 	return `(` + visible + ` AND ` + f + `.design = d.id
-		AND (d.account = :viewer OR ` + publishable(f) + ` AND ` + granted(f) + `))`
+		AND (d.account = :viewer OR ` + shared(f) + `))`
+}
+
+// shared is the one rule for whether others may have a file of design d, in any form: the file, a
+// preview or a 3MF. Nothing else decides that. It is about the file with the content and the links
+// that the index has; see File.Same.
+func shared(f string) string {
+	return `(` + isPublic + ` AND ` + publishable(f) + ` AND ` + granted(f) + ` AND NOT EXISTS (` + unagreed(f) + `))`
+}
+
+// unagreed is the links of a file, however indirect and also those that lead nowhere, that the owner
+// of design d has not agreed to share. A preview shows what is linked, and code in a design made by
+// somebody else can give it away.
+func unagreed(f string) string {
+	return `SELECT l.path FROM links l WHERE l.file = ` + f + `.id
+		AND NOT EXISTS (SELECT 1 FROM agreed y WHERE y.design = d.id AND y.path = l.path)`
 }
 
 // publishable is which files of design d others see from the moment it is published. Exports
@@ -47,7 +63,7 @@ func granted(f string) string {
 }
 
 // What depends on a design's versions is worked out from those that the viewer sees, so that
-// nothing tells of the others. A public design always has one that others see.
+// nothing tells of the others. A design that others see always has one that they see.
 var (
 	newestVersion = `(SELECT v.id FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + ` ORDER BY v.rank LIMIT 1)`
 	lastSaved     = `(SELECT max(v.modified) FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + `)`
@@ -140,21 +156,50 @@ type File struct {
 	Current bool   // it is the design's highest version, of those the viewer sees
 	From    string // ID of the version an export or note belongs to, if the viewer sees it
 
+	// Links is all that a version links to, as unagreed says: paths in the owner's directory, sorted, and
+	// what fcstd.IsPath tells from paths if there is more. They are not for others than the owner.
+	Links []string `json:"-"`
+
+	Shared *bool `json:",omitempty"` // others see it now; only from Versions, and as the next
+
 	// Only in a Design, and only for its owner; nil otherwise.
-	Shared    *bool `json:",omitempty"` // others see it now
-	Shareable *bool `json:",omitempty"` // others would see it if the owner added Public now
+	Shareable *bool    `json:",omitempty"` // others would see it if the owner added Public now
+	Unagreed  []string `json:"-"`          // of Links; why a version of a public design is not shared
+}
+
+// Same tells whether f and g are the same file with the same content and links, so that what the store
+// has decided about one holds for whatever was made of the other.
+func (f File) Same(g File) bool {
+	return f.ID == g.ID && f.Account == g.Account && f.SHA256 == g.SHA256 && slices.Equal(f.Links, g.Links)
+}
+
+// packed is SQL for a list of paths in one value, which unpack reads. A path can have any byte but 0.
+func packed(paths string) string {
+	return `(SELECT ifnull(group_concat(hex(path), ' '), '') FROM (` + paths + `))`
+}
+
+func unpack(list string) (paths []string) {
+	for _, p := range strings.Fields(list) {
+		b, _ := hex.DecodeString(p) // SQLite wrote it
+		paths = append(paths, string(b))
+	}
+	slices.Sort(paths)
+	return paths
 }
 
 // fileColumns are for a file f of design d, with the SQL for whether it is the newest version
 // and which one it was made from. What a viewer is told of those must depend on what they see.
 func fileColumns(current, from string) string {
-	return `f.id, f.account, f.design, f.path, f.kind, f.size, f.modified, f.sha256, ` + current + `, ` + from
+	return `f.id, f.account, f.design, f.path, f.kind, f.size, f.modified, f.sha256, ` + current + `, ` + from + `,
+		` + packed(`SELECT l.path FROM links l WHERE l.file = f.id`)
 }
 
 // into is where the values of fileColumns go. Call done after scanning.
 func (f *File) into() (dest []any, done func()) {
 	var modified int64
-	return []any{&f.ID, &f.Account, &f.Design, &f.Path, &f.Kind, &f.Size, &modified, &f.SHA256, &f.Current, &f.From}, func() {
+	var links string
+	return []any{&f.ID, &f.Account, &f.Design, &f.Path, &f.Kind, &f.Size, &modified, &f.SHA256, &f.Current, &f.From, &links}, func() {
+		f.Links = unpack(links)
 		f.ModTime = fromNanos(modified)
 		if f.Kind == KindDesign {
 			_, v := names.Split(stem(f.Path))
@@ -341,13 +386,16 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		// Current and From are left to the loop below. Here each would search all versions again
 		// for every file.
 		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `ifnull(f.made_from, '')`)+`,
-			CASE WHEN d.account = :viewer THEN `+isPublic+` AND `+publishable("f")+` AND `+granted("f")+` END,
-			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+granted("f")+` OR NOT `+isPublic+`) END
+			CASE WHEN d.account = :viewer THEN `+shared("f")+` END,
+			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+shared("f")+` OR NOT `+isPublic+`) END,
+			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("f"))+` ELSE '' END
 			FROM designs d JOIN files f ON `+visibleFile("f")+f.where+` ORDER BY f.rank, f.path`, f.args...)
 		files, err := collect(rows, err, func(rows *sql.Rows) (f File, err error) {
 			dest, done := f.into()
-			err = rows.Scan(append(dest, &f.Shared, &f.Shareable)...)
+			var unagreed string
+			err = rows.Scan(append(dest, &f.Shared, &f.Shareable, &unagreed)...)
 			done()
+			f.Unagreed = unpack(unagreed)
 			return f, err
 		})
 		if err != nil {
@@ -457,10 +505,15 @@ func (s *Store) Folders(ctx context.Context, v Viewer, scope string) ([]FolderCo
 // converter: current versions first, and the last saved first. It asks nobody's permission,
 // so nothing from it may go into an answer to a request.
 func (s *Store) Versions(ctx context.Context) ([]File, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns(`f.rank = 0`, `''`)+`
-		FROM files f JOIN accounts a ON a.id = f.account AND a.disabled = 0
+	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns(`f.rank = 0`, `''`)+`, `+shared("f")+`
+		FROM files f JOIN designs d ON d.id = f.design JOIN accounts a ON a.id = f.account AND a.disabled = 0
 		WHERE f.kind = '`+KindDesign+`' ORDER BY min(f.rank, 1), f.modified DESC, f.id`)
-	return collect(rows, err, scanFile)
+	return collect(rows, err, func(rows *sql.Rows) (f File, err error) {
+		dest, done := f.into()
+		err = rows.Scan(append(dest, &f.Shared)...)
+		done()
+		return f, err
+	})
 }
 
 // mustOwn is ErrNotFound unless account owns a design that it can see.

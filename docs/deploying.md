@@ -66,6 +66,12 @@ systemd), in a checkout of this repo.
        podman tag ghcr.io/OWNER/freecad-librarian:VERSION localhost/freecad-librarian
        podman tag ghcr.io/OWNER/freecad-librarian-converter:VERSION localhost/freecad-librarian-converter
 
+   See whether the converter works, before the server uses it, on a small folder of designs:
+
+       make
+       ./freecad-librarian check-converter --library ~/some/small/folder --exec \
+           'podman run --rm -i -a stdin -a stdout --pull=never --log-driver=none --network=none --read-only --tmpfs /tmp localhost/freecad-librarian-converter'
+
 2. Install the units:
 
        mkdir -p ~/.config/systemd/user ~/.config/containers/systemd ~/.config/freecad-librarian
@@ -172,7 +178,7 @@ subject to put in the accounts file:
 
 **An account is the issuer and the subject.** If the provider's address changes, everybody gets a new account, and the
 tags, tokens and Bambuddy keys stay with the old ones. To give a folder to the new account, first link the old one to
-another folder that exists.
+another folder that exists. Disable old accounts that nobody uses any more with `account disable`.
 
 The commands for accounts work while the server runs, and name an account by its folder:
 
@@ -183,6 +189,9 @@ The commands for accounts work while the server runs, and name an account by its
 until 90 days after the last sign-in. `account disable` ends both immediately. It also hides the designs that the
 person shares. `account enable` lets them sign in again, but they need new tokens.
 
+**If the library's disk is mounted after the server has started**, the container still has the empty folder below it.
+Restart the server then.
+
 If a folder is suddenly empty, the server keeps its list, as a disk may only be missing. If the files are gone on
 purpose, `account accept-empty ann` accepts that.
 
@@ -190,6 +199,10 @@ purpose, `account accept-empty ann` accepts that.
 
 The server needs to read everything in the library, and to write to every folder in it, as an upload is a new file
 that takes its place in one step. A file that an upload has written belongs to the server's user.
+
+**Give each person their folder before Syncthing gets it.** Either link the folder in `accounts.yaml`, or let them sign in
+once and see in `account list` which folder is theirs. Otherwise the designs can end up in a folder that belongs to nobody,
+or to somebody else with the same name.
 
 - **Simplest: Syncthing runs as the same user as the server.** Then there is nothing to do.
 - **Otherwise share a group.** Put both users in it, give the library to it with `chgrp -R`, and set
@@ -259,8 +272,8 @@ What designs or FreeCAD print is never in the journal, only messages from podman
 | `status=203/EXEC` | `until-hangup` is not in `/usr/local/lib/freecad-librarian`, not executable, or there is no `/usr/bin/python3` |
 | `status=125` | Podman could not start the container. The line before says why, such as `image not known` |
 | `status=1`, without a line before | The converter's own program failed. Go on with step 3 |
-| `stopped: the peer closed the connection` | The server hung up. That is normal when it is restarted, or gives up after 3 minutes |
-| `result 'timeout'` | It ran for 45 minutes |
+| `stopped: the peer closed the connection` | The server hung up. That is normal when it is restarted, or gives up: after 3 minutes, or 6 for a 3MF |
+| `result 'timeout'` | It ran for 105 minutes, longer than 20 conversions can take |
 | `Too many incoming connections` | More than 4 converters. Something else uses the socket, or containers hang: `podman ps` |
 
 **3. What does the converter say?** Run it by hand, where its messages go to your terminal:
@@ -279,6 +292,14 @@ design and every preview.
 The server tries again by itself, at the latest after 10 minutes. A single design that has "failed" is no sign of a
 broken converter: its owner sees the reason on the page and can try again there.
 
+**A broken converter can also say of every design that it "failed".** The server saves that, and does not try again
+after the converter is repaired. This makes it try all failures and timeouts once more. The server must be stopped:
+
+    systemctl --user stop freecad-librarian
+    podman run --rm --userns=keep-id --user $(id -u):$(id -g) --network=none --log-driver=none \
+        -v ~/freecad-librarian/data:/data localhost/freecad-librarian retry-failed
+    systemctl --user start freecad-librarian
+
 ## Metrics and logs
 
 `/metrics` has numbers only, no names of people or designs. `account` is an ID that `account list` shows too.
@@ -291,7 +312,7 @@ broken converter: its owner sees the reason on the page and can try again there.
 | `librarian_conversion_failures_total{cause}` | Since the start. `design`: FreeCAD could not convert one. `converter`: a connection failed or broke off |
 | `librarian_conversion_stopped` | 1 while results can't be saved |
 | `librarian_last_scan_timestamp_seconds{account}` | The last complete scan of a folder, or 0 for none since the start |
-| `librarian_library_problem{account}` | 1 while a list is out of date or lacks files. The log says why, and so does the person's page |
+| `librarian_library_problem{account,reason}` | 1 while a list is out of date or lacks files. The reason is `missing`, `empty`, `many`, `index`, `unread` or, if it is only that files are over 200 MB, `large`. Accounts that are disabled have neither this nor the one above |
 
 Worth an alert:
 
@@ -299,8 +320,10 @@ Worth an alert:
     increase(librarian_conversion_failures_total{cause="converter"}[30m]) > 5
     min_over_time(librarian_queue_length[3h]) > 0
     librarian_conversion_stopped == 1
+    # FreeCAD fails for one design after the other. After an update that is the converter, and not the designs
+    increase(librarian_conversion_failures_total{cause="design"}[1h]) > 10
     # A folder is missing, unreadable or suddenly empty, for 15 minutes
-    librarian_library_problem == 1
+    librarian_library_problem{reason!="large"} == 1
     # No scan for an hour, for 30 minutes, as the first scan of a large library takes a while
     time() - librarian_last_scan_timestamp_seconds > 3600
 
@@ -323,7 +346,7 @@ The log has one JSON object per line, with IDs and no names, paths, search words
 Copy the database with SQLite's own command. A plain copy of the file while the server runs lacks what is still in
 `librarian.db-wal`, or is broken:
 
-    sqlite3 ~/freecad-librarian/data/librarian.db ".backup '/srv/backup/librarian.db'"
+    (umask 077 && sqlite3 ~/freecad-librarian/data/librarian.db ".backup '/srv/backup/librarian.db'")
 
 To restore, stop the server, delete `librarian.db-wal` and `librarian.db-shm`, put `librarian.db` and `replaced/`
 back, and start it. **An old database brings back old rights:** designs that have since been made private are shared
@@ -338,10 +361,14 @@ People enter them again. Nothing else depends on it.
 Update the server and the converter together, from the same commit. An older converter makes other people's exports
 fail when a design has linked parts.
 
+First back up the database, as above: an older server refuses a database that a newer one has changed. Then
+
     git pull
     make image image-converter
+
+Check the new converter with a small folder, as in step 1 above, and only then
+
     systemctl --user restart freecad-librarian
 
 Also compare the three units and `until-hangup` with the ones you installed. Converters need no restart: the next
-connection uses the new image. Back up the database first. An older server refuses a database that a newer one has
-changed.
+connection uses the new image. `podman image prune` removes the images that nothing uses any more; the converter's has 3 GB.

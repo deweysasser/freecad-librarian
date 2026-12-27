@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
+	"slices"
+	"strings"
 )
 
 const (
@@ -23,27 +26,66 @@ const (
 	maxDocument = 200 << 20 // what one Document.xml may expand to
 	maxClosure  = 400 << 20 // what all those of one closure may
 	maxToken    = 1 << 20   // one tag or text in it; the largest in 344 real files has 2,248 bytes
-	maxLinks    = 1000      // files that one document links to; also files and missing links in a closure
+	maxLinkText = 64 << 10  // the links of one document together; the most in 344 real files is 64 bytes
+
+	// MaxLinks is how many files one document links to; also files and missing links in a closure.
+	MaxLinks = 1000
 )
+
+// What stands in a list of links for those that are not in it.
+const (
+	Unread  = "links that can't be read"
+	TooMuch = "too many links"
+	Unknown = "links that nobody has looked for" // since the index has them
+)
+
+// IsPath tells a link from Unread, TooMuch and Unknown.
+func IsPath(link string) bool { return strings.EqualFold(path.Ext(link), ".FCStd") }
 
 // ErrTooMuch means that a file, or the files it links to, exceed a limit. No honest design comes
 // near one, so nothing is returned rather than a part.
 var ErrTooMuch = errors.New("the design or its links are too large")
 
+// resolve makes a path in the library of a link in the file at name. One that leads out of it stays so.
+func resolve(name, link string) string {
+	if path.IsAbs(link) {
+		return link
+	}
+	return path.Join(path.Dir(name), link)
+}
+
+// Links returns what the open file f, which is at name in the library, links to directly: paths there, or
+// Unread or TooMuch. An error is ctx's, or one of reading, and says nothing of the content.
+func Links(ctx context.Context, f *os.File, name string) ([]string, error) {
+	total := int64(maxDocument)
+	found, err := linksIn(ctx, f, maxDocument, &total)
+	var reading *fs.PathError
+	switch {
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case errors.Is(err, ErrTooMuch):
+		return []string{TooMuch}, nil
+	case errors.As(err, &reading) && !errors.Is(err, fs.ErrNotExist): // that is a missing Document.xml
+		return nil, err
+	case err != nil:
+		return []string{Unread}, nil
+	}
+	out := []string{}
+	for _, l := range found {
+		if l = resolve(name, l); l != name && !slices.Contains(out, l) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
 // Closure returns main and every file it links to, directly or not, as paths in root. missing
 // lists the links that lead to nothing in root, or through a symlink.
 func Closure(ctx context.Context, root *os.Root, main string) (files []string, missing []string, err error) {
-	files, missing, _, err = closureWithin(ctx, root, main, maxDocument, maxClosure)
-	return files, missing, err
-}
-
-// ClosureUnread is Closure that also gives those files whose own links can't be read, so that more may
-// be missing from both lists.
-func ClosureUnread(ctx context.Context, root *os.Root, main string) (files, missing, unread []string, err error) {
 	return closureWithin(ctx, root, main, maxDocument, maxClosure)
 }
 
-func closureWithin(ctx context.Context, root *os.Root, main string, document, total int64) (files, missing, unread []string, err error) {
+func closureWithin(ctx context.Context, root *os.Root, main string, document, total int64) (files, missing []string, err error) {
 	main = path.Clean(main)
 	files = []string{main}
 	known := map[string]bool{main: true}
@@ -51,23 +93,18 @@ func closureWithin(ctx context.Context, root *os.Root, main string, document, to
 		found, err := links(ctx, root, files[i], document, &total)
 		// A linked file that can't be read is still sent: FreeCAD decides what that means.
 		if err != nil && (i == 0 || errors.Is(err, ErrTooMuch) || ctx.Err() != nil) {
-			return nil, nil, nil, fmt.Errorf("reading the links of %q: %w", main, err)
-		}
-		if err != nil {
-			unread = append(unread, files[i])
+			return nil, nil, fmt.Errorf("reading the links of %q: %w", main, err)
 		}
 		for _, l := range found {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
-			if !path.IsAbs(l) {
-				l = path.Join(path.Dir(files[i]), l)
-			}
+			l = resolve(files[i], l)
 			if known[l] {
 				continue
 			}
-			if len(known) == maxLinks {
-				return nil, nil, nil, fmt.Errorf("%w: %q has over %d linked files", ErrTooMuch, main, maxLinks)
+			if len(known) == MaxLinks {
+				return nil, nil, fmt.Errorf("%w: %q has over %d linked files", ErrTooMuch, main, MaxLinks)
 			}
 			known[l] = true
 			f, err := Open(root, l)
@@ -79,5 +116,5 @@ func closureWithin(ctx context.Context, root *os.Root, main string, document, to
 			files = append(files, l)
 		}
 	}
-	return files, missing, unread, nil
+	return files, missing, nil
 }

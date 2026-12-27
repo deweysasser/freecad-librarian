@@ -36,7 +36,7 @@ function convert() {
         kind: b.includes('@') ? 'link' : b.includes('~') ? 'solid' : 'body', visible: !b.includes('-')}));
       if (request.op === '3mf') {
         if (text.includes('NO3MF')) frame({id: request.id, reason: 'failed', detail: 'Said by FreeCAD <b>'}, Buffer.alloc(0));
-        else frame({id: request.id}, design('3mf of ' + request.bodies.map(b => b.label ?? b).join(',')));
+        else frame({id: request.id}, zip({'[Content_Types].xml': '', '3D/3dmodel.model': '3mf of ' + request.bodies.map(b => b.label ?? b).join(',') + ' '}));
       } else if (size) frame({id: request.id, bodies}, box(size.slice(1).map(Number)));
       else frame({id: request.id, reason: text.includes('SKETCH') ? 'empty' : 'failed', detail: text.includes('SKETCH') ? '' : 'Said by FreeCAD <b>'}, Buffer.alloc(0));
     }
@@ -44,22 +44,30 @@ function convert() {
 }
 
 // design is a FreeCAD file, as far as this program and the converter above read it: a zip with links to other files.
-function design(text, ...links) {
-  const name = Buffer.from('Document.xml');
-  const body = Buffer.from(`<Document><!-- ${text} -->${links.map(l => `<XLink file="${l}" name="Body"/>`).join('')}</Document>`);
-  const common = Buffer.alloc(26); // from the version needed to the length of the extra field
-  common.writeUInt16LE(20);
-  common.writeUInt32LE(zlib.crc32(body), 10);
-  common.writeUInt32LE(body.length, 14);
-  common.writeUInt32LE(body.length, 18);
-  common.writeUInt16LE(name.length, 22);
-  const local = Buffer.concat([Buffer.from('PK\x03\x04'), common, name, body]);
-  const central = Buffer.concat([Buffer.from('PK\x01\x02\x14\0'), common, Buffer.alloc(14), name]), end = Buffer.alloc(18);
-  end.writeUInt16LE(1, 4);
-  end.writeUInt16LE(1, 6);
+const design = (text, ...links) => zip({'Document.xml': `<Document><!-- ${text} -->${links.map(l => `<XLink file="${l}" name="Body"/>`).join('')}</Document>`});
+
+function zip(files) {
+  const locals = [], centrals = [];
+  let at = 0;
+  for (const [file, text] of Object.entries(files)) {
+    const name = Buffer.from(file), body = Buffer.from(text), common = Buffer.alloc(26); // from the version needed to the length of the extra field
+    common.writeUInt16LE(20);
+    common.writeUInt32LE(zlib.crc32(body), 10);
+    common.writeUInt32LE(body.length, 14);
+    common.writeUInt32LE(body.length, 18);
+    common.writeUInt16LE(name.length, 22);
+    const local = Buffer.concat([Buffer.from('PK\x03\x04'), common, name, body]), rest = Buffer.alloc(14);
+    rest.writeUInt32LE(at, 10);
+    at += local.length;
+    locals.push(local);
+    centrals.push(Buffer.concat([Buffer.from('PK\x01\x02\x14\0'), common, rest, name]));
+  }
+  const central = Buffer.concat(centrals), end = Buffer.alloc(18);
+  end.writeUInt16LE(centrals.length, 4);
+  end.writeUInt16LE(centrals.length, 6);
   end.writeUInt32LE(central.length, 8);
-  end.writeUInt32LE(local.length, 12);
-  return Buffer.concat([local, central, Buffer.from('PK\x05\x06'), end]);
+  end.writeUInt32LE(at, 12);
+  return Buffer.concat([...locals, central, Buffer.from('PK\x05\x06'), end]);
 }
 
 function box(size) {
@@ -301,6 +309,19 @@ function tests() {
     assert.equal(download.suggestedFilename(), name);
   });
 
+  test('a folder that only looks different is not made again', async () => {
+    await page.goto(base);
+    await page.click('#open-upload');
+    assert.equal(await page.getAttribute('#u-folder', 'autocapitalize'), 'off'); // or a phone would write “Kitchen”
+    await page.fill('#u-folder', 'KITCHEN');
+    await choose(['Ladle.FCStd', 'box 9 1 1']);
+    await page.click('#u-start');
+    await sees('#u-list', 'kitchen/Ladle.FCStd');
+    await sees('#u-list', 'Saved.');
+    assert.ok(fs.existsSync(path.join(library, 'ann/kitchen/Ladle.FCStd')) && !fs.existsSync(path.join(library, 'ann/KITCHEN')));
+    fs.rmSync(path.join(library, 'ann/kitchen/Ladle.FCStd'));
+  });
+
   test('a taken name is never overwritten by itself', async () => {
     const there = path.join(library, 'ann/kitchen/Ladle.FCStd');
     await page.goto(base + '/?folder=kitchen');
@@ -504,7 +525,8 @@ function tests() {
     await askToShare();
     const text = await page.textContent('#s-list');
     for (const part of ['this file:', 'desk/Desk v1.FCStd', 'this linked part in the 3D view, even if private', 'desk/parts/Leg.FCStd', 'missing now. If they turn up',
-      'desk/parts/Lost.FCStd', 'contains the paths of its linked parts']) assert.ok(text.includes(part), part);
+      'desk/parts/Lost.FCStd', 'contains the paths of its linked parts',
+      'code in it could give the files that it links to away', 'If one links to other files than these, others don’t see it']) assert.ok(text.includes(part), part);
     assert.ok(!text.includes('incomplete'));
 
     // The open list follows what happens, and says so.
@@ -539,6 +561,26 @@ function tests() {
     await sees('#note', '“Desk” is shared now');
     assert.deepEqual(await areShared(), ['Desk']);
     await unshare('Desk');
+  });
+
+  test('a version with another link is hidden from others until its owner agrees', async () => {
+    put('ann/shelf/Shelf v1.FCStd', design('box 9 9 9'));
+    await until(() => idOf('Shelf'));
+    await open('Shelf');
+    await askToShare();
+    await confirmShare();
+    await sees('#d-versions', 'Others see this');
+    put('ann/shelf/Shelf v2.FCStd', design('box 9 9 9', 'Peg <b>.FCStd'.replace(/[<>]/g, c => c === '<' ? '&lt;' : '&gt;')));
+    await sees('#d-versions .v', 'links to files that you have not agreed to share: "shelf/Peg <b>.FCStd".', 20);
+    assert.equal(await page.locator('#d-versions .v', {hasText: 'Others see this'}).count(), 1);
+    await page.getByRole('button', {name: 'Remove the tag public'}).click();
+    await until(async () => !(await areShared()).includes('Shelf'));
+    await until(async () => !(await page.textContent('#d-versions')).includes('not agreed'));
+    await askToShare();
+    await sees('#s-list', 'shelf/Peg <b>.FCStd');
+    await confirmShare();
+    await until(async () => await page.locator('#d-versions .v', {hasText: 'Others see this'}).count() === 2);
+    await unshare('Shelf');
   });
 
   test('while it is being shared, nothing can be taken back', async () => {
@@ -977,6 +1019,7 @@ function tests() {
     await page.locator('#export option', {hasText: 'Kitchen/Lids'}).waitFor({state: 'attached'});
     assert.equal(await sendIt().isDisabled(), true);
     assert.equal(await download().isDisabled(), true);
+    assert.equal(await page.locator('#export .bodies input:enabled, #export select:enabled').count(), 0); // it is made as chosen before
     go();
     await sees('#e-body', '“Teapot v1.3mf” is in Bambuddy now, in the folder “Kitchen/Lids <b>”.');
     assert.equal(await sendIt().isEnabled(), true);
@@ -1021,6 +1064,55 @@ function tests() {
     await sees('#e-body [role=status]', '“Vase v1.3mf” was not sent. Bambuddy refused the API key.');
     assert.ok(!(await page.textContent('#e-body [role=status]')).includes('may have arrived'));
     assert.equal(await page.locator('#account[open]').count(), 0);
+    await dropKey();
+  });
+
+  test('what came of a job is there when its window is opened again', async () => {
+    await makeable('Bucket');
+    const held = await hold('**/jobs/*');
+    await download().click();
+    await until(held.asked);
+    const asked = [];
+    page.on('dialog', d => asked.push(d.type()));
+    await page.evaluate(() => setTimeout(() => location.reload(), 0)).catch(() => {}); // the browser asks first, as something is being made
+    await until(() => asked.includes('beforeunload'), 5);
+    held();
+
+    await makeable('Bucket');
+    let lost = 0;
+    await page.route('**/jobs/*', r => ++lost < 3 ? r.fulfill({status: 503, contentType: 'application/json', body: '{"error":"no_database","message":"No."}'}) : r.fallback());
+    await download().click();
+    await sees('#e-body', 'Trying again…');
+    await page.keyboard.press('Escape');
+    await sees('#note', '“Bucket v1.3mf” is ready.');
+    await page.getByRole('button', {name: 'Export 3MF'}).click();
+    await sees('#e-body [role=status]', '“Bucket v1.3mf” is ready.');
+    const [file] = await Promise.all([page.waitForEvent('download'), page.locator('#e-body').getByRole('link', {name: 'Save it'}).click()]);
+    assert.ok(fs.readFileSync(await file.path(), 'utf8').includes('3mf of Pot'));
+
+    // Another failure ends it.
+    await page.unroute('**/jobs/*');
+    await page.route('**/jobs/*', r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"internal","message":"The server failed."}'}));
+    await download().click();
+    await sees('#e-body [role=status]', 'The server failed.');
+    assert.equal(await download().isEnabled(), true);
+  });
+
+  test('closing the account window while a key is tried', async () => {
+    await page.goto(base);
+    const saving = await hold('**/bambuddy/key', 'PUT');
+    await page.click('#open-account');
+    await page.locator('#a-bambuddy input').fill('bb_good');
+    await page.getByRole('button', {name: 'Save the key'}).click();
+    await until(saving.asked);
+    const state = await hold('**/api/v1/bambuddy', 'GET');
+    saving();
+    await until(state.asked);
+    await page.keyboard.press('Escape');
+    const tried = page.waitForResponse('**/bambuddy/folders');
+    state();
+    await tried;
+    await page.waitForTimeout(300); // an error in the page fails this test
     await dropKey();
   });
 
@@ -1073,7 +1165,7 @@ function tests() {
     await page.keyboard.press('Enter');
     await page.getByRole('button', {name: 'Share with everybody'}).click();
     await sees('.v', 'Others see this');
-    await sees('#d-public', 'Everybody who can sign in sees this design');
+    await sees('#d-public', 'Everybody who can sign in sees what is marked here');
     // The same content as elsewhere is not shared by itself.
     put('ann/kitchen/Jar v4.FCStd', 'box 10 10 10');
     await sees('.v', 'Others see this');

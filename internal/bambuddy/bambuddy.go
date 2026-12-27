@@ -53,6 +53,12 @@ func Parse(address string) (*Client, error) {
 	return &Client{Base: u}, nil
 }
 
+// Private tells whether nobody on the way can read what goes to Bambuddy.
+func (c *Client) Private() bool {
+	host := c.Base.Hostname()
+	return c.Base.Scheme == "https" || host == "localhost" || net.ParseIP(host).IsLoopback()
+}
+
 // CheckKey refuses what can't be an API key.
 func CheckKey(key string) error {
 	odd := func(c rune) bool { return c <= ' ' || c > '~' }

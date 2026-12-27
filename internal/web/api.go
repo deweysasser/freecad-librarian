@@ -70,6 +70,8 @@ type file struct {
 	// For the owner only, and only within a design.
 	Shared    *bool `json:"shared,omitempty"`
 	Shareable *bool `json:"shareable,omitempty"`
+	// Why others don't see this version of a public design, if that is for what it links to.
+	Hidden string `json:"hidden,omitempty"`
 
 	Conversion *conversion `json:"conversion,omitempty"` // of a version
 }
@@ -86,6 +88,9 @@ type conversion struct {
 func (s *Server) file(f store.File, mine bool) file {
 	out := file{ID: f.ID, Design: f.Design, Path: f.Path, Kind: f.Kind, Size: f.Size, Modified: f.ModTime, SHA256: f.SHA256,
 		Version: f.Version, Current: f.Current, From: f.From, Shared: f.Shared, Shareable: f.Shareable}
+	if mine {
+		out.Hidden = whyHidden(f.Unagreed)
+	}
 	if f.Kind == store.KindDesign {
 		state := s.queue.State(f)
 		out.Conversion = &conversion{Status: state.Status, Reason: state.Reason, Bodies: state.Bodies}
@@ -99,6 +104,27 @@ func (s *Server) file(f store.File, mine bool) file {
 		}
 	}
 	return out
+}
+
+// whyHidden tells the owner of links that they have not agreed to share.
+func whyHidden(links []string) string {
+	if len(links) == 0 {
+		return ""
+	}
+	const most = 5
+	var names []string
+	for _, l := range links {
+		if !fcstd.IsPath(l) {
+			return "Others don't see it, as it can't be told what it links to."
+		}
+		names = append(names, strconv.Quote(l))
+	}
+	more := ""
+	if len(names) > most {
+		more = fmt.Sprintf(" and %d more", len(names)-most)
+		names = names[:most]
+	}
+	return "Others don't see it, as it links to files that you have not agreed to share: " + strings.Join(names, ", ") + more + "."
 }
 
 // previewID tells one preview of a file from the next. It comes only from the size of the converter's result
@@ -336,55 +362,56 @@ func (s *Server) exportTags(w http.ResponseWriter, r *http.Request) {
 type sharing struct {
 	Public bool         `json:"public"`
 	Files  []sharedFile `json:"files"`
-	// False if Linked and Missing may lack something, as a file could not be read, or finding all took
-	// too long.
+	// False if Linked and Missing may lack something, as the links of a file can't be read or are too many.
 	Complete bool `json:"complete"`
+
+	listed []store.File // the same as Files
 }
 
 // sharedFile is a file that others can see and download. For a version it has the paths of the files
-// that it links to, however indirectly. Others see those as parts of its preview and in a 3MF, but
-// can't download them. Nothing here tells others their paths, though those of direct links are in the
-// version itself, which they can download. Whatever turns up later at a missing one will show too.
+// that it links to, however indirectly. Others see those as parts of its preview and in a 3MF, and if
+// somebody else made the design, code in it could give the files away. Adding "public" agrees to that. It
+// covers the files that turn up later at the missing ones, but no other links.
 type sharedFile struct {
 	file
 	Linked  []string `json:"linked,omitempty"`
 	Missing []string `json:"missing,omitempty"`
 }
 
-// lookingAtLinks is how long an answer may take to find out what a design links to.
-const lookingAtLinks = 10 * time.Second
-
-func (s *Server) sharingOf(ctx context.Context, owner store.Account, d store.Design) (sharing, error) {
+func (s *Server) sharingOf(ctx context.Context, d store.Design) (sharing, error) {
 	out := sharing{Public: slices.Contains(d.Tags, store.Public), Files: []sharedFile{}, Complete: true}
-	folder, err := s.lib.Folder(owner)
+	entries, err := s.st.Entries(ctx, d.Current.Account)
 	if err != nil {
 		return out, err
 	}
-	defer folder.Close()
-	ctx, cancel := context.WithTimeout(ctx, lookingAtLinks)
-	defer cancel()
+	there := map[string]bool{}
+	for _, e := range entries {
+		there[e.Path] = true
+	}
 	for _, f := range slices.Concat(d.Versions, d.Exports, d.LooseExports, d.Notes) {
 		if f.Shareable == nil || !*f.Shareable {
 			continue
 		}
 		shared := sharedFile{file: s.file(f, true)}
-		if f.Kind == store.KindDesign {
-			paths, missing, unread, err := fcstd.ClosureUnread(ctx, folder, f.Path)
-			if err == nil {
-				shared.Linked, shared.Missing = paths[1:], missing // the first is the version itself
-			}
-			if err != nil || len(unread) > 0 {
+		for _, l := range f.Links {
+			switch {
+			case !fcstd.IsPath(l):
 				out.Complete = false
+			case there[l]:
+				shared.Linked = append(shared.Linked, l)
+			default:
+				shared.Missing = append(shared.Missing, l)
 			}
 		}
 		out.Files = append(out.Files, shared)
+		out.listed = append(out.listed, f)
 	}
 	return out, nil
 }
 
 func (s *Server) sharing(w http.ResponseWriter, r *http.Request) {
 	a := askOf(r)
-	out, err := s.sharingOf(r.Context(), a.who.Account, *a.design)
+	out, err := s.sharingOf(r.Context(), *a.design)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -422,18 +449,14 @@ func (s *Server) changeTag(w http.ResponseWriter, r *http.Request, change func(c
 	}
 	if err == nil && share {
 		// First, as nothing may be shared unless its owner is told what that is.
-		list, err = s.sharingOf(r.Context(), a.who.Account, *a.design)
+		list, err = s.sharingOf(r.Context(), *a.design)
 	}
 	if err == nil && conditional {
-		listed := map[string]string{}
-		for _, f := range list.Files {
-			listed[f.ID] = f.SHA256
-		}
 		change = func(ctx context.Context, account, design, _ string) error {
 			if match[0] != `"`+list.etag()+`"` {
 				return store.ErrOutOfDate
 			}
-			return s.st.Publish(ctx, account, design, listed) // it looks again as it publishes
+			return s.st.Publish(ctx, account, design, list.listed) // it looks again as it publishes
 		}
 	}
 	if err == nil {
@@ -460,7 +483,7 @@ func (s *Server) changeTag(w http.ResponseWriter, r *http.Request, change func(c
 	if d, err := s.st.Design(r.Context(), a.viewer(), a.design.ID); err == nil {
 		tags = d.Tags
 		if share {
-			if now, err := s.sharingOf(r.Context(), a.who.Account, d); err == nil {
+			if now, err := s.sharingOf(r.Context(), d); err == nil {
 				list = now
 			}
 		}

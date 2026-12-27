@@ -63,12 +63,14 @@ type Library struct {
 	deaf      bool                 // to events
 	reading   func(path string)    // called while a file is open to be read
 	replacing func()               // called before each store.Replace
-	swapping  func(moment string)  // called "before" an upload is swapped in, before that is undone, and when the place is "empty" then
+	swapping  func(moment string)  // called "before" an upload is swapped in, before that is undone, when the place is "empty" then, and before one is to "create" a file
 	syncing   func(*os.File) error // instead of (*os.File).Sync, for a folder that got a file
 	removing  func() error         // called before an upload's temporary file is removed, which its error prevents
 
 	mu        sync.Mutex
 	followers map[string]*follower // by account ID
+
+	disabled map[string]bool // for follow only: the accounts that were when it last looked
 }
 
 // New prepares to follow the folders in root. Nothing happens before Run.
@@ -81,6 +83,7 @@ func New(root string, st *store.Store, log zerolog.Logger) *Library {
 		changed:   make(chan string),
 		notes:     make(chan string),
 		followers: map[string]*follower{},
+		disabled:  map[string]bool{},
 	}
 }
 
@@ -113,18 +116,28 @@ func (l *Library) Run(ctx context.Context) error {
 	}
 }
 
-// follow starts a follower for each account that has none, or whose folder is another now.
+// follow starts a follower for each account that has none, or whose folder is another now, or has
+// become read-only or writable.
 func (l *Library) follow(ctx context.Context, running *sync.WaitGroup) error {
 	accounts, err := l.st.Accounts(ctx)
 	if err != nil {
 		return err
 	}
 	for _, a := range accounts {
+		// The operator's command works on the database alone, and pages that are open must hear of it.
+		if was, known := l.disabled[a.ID]; known && was != a.Disabled {
+			select {
+			case l.notes <- a.ID:
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		l.disabled[a.ID] = a.Disabled
 		l.mu.Lock()
 		old := l.followers[a.ID]
 		l.mu.Unlock()
 		if old != nil {
-			if old.account.Dir == a.Dir {
+			if old.account.Dir == a.Dir && old.account.ReadOnly == a.ReadOnly {
 				continue
 			}
 			old.stop()
@@ -216,6 +229,28 @@ func (l *Library) Problem(account string) string {
 		return f.problem
 	}
 	return ""
+}
+
+// Kind names in a word why an account's index is not up to date, for a metric: "missing", "empty", "many", "index",
+// "unread" or "large". It is "" if there is no problem. "large" is the least, and only there if there is no other.
+func (l *Library) Kind(account string) string {
+	problem := l.Problem(account)
+	switch problem {
+	case "":
+		return ""
+	case problemMissing:
+		return "missing"
+	case problemEmpty:
+		return "empty"
+	case problemMany:
+		return "many"
+	case problemIndex:
+		return "index"
+	}
+	if strings.Contains(problem, unreadWords) {
+		return "unread"
+	}
+	return "large"
 }
 
 // Scanned says when the index of each account was last known to be in step with its folder, by the

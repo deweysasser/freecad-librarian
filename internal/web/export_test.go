@@ -278,7 +278,7 @@ func TestExportFails(t *testing.T) {
 
 	// The queue knows the owner's text, and only the owner gets it. This version is not in the queue.
 	for _, p := range []*person{f.ann, f.bob} {
-		x := &job{ID: "y" + p.Name, File: d.Current.ID, account: p.ID, mine: p == f.ann, exported: d.Current.SHA256, State: making}
+		x := &job{ID: "y" + p.Name, File: d.Current.ID, account: p.ID, mine: p == f.ann, exported: d.Current, State: making}
 		f.jobs.add(x)
 		f.run(x, d.Current, nil, nil, func() {})
 		got := f.ends(p, x.ID)
@@ -506,7 +506,7 @@ func TestSendingLooksAgain(t *testing.T) {
 	require.NoError(t, f.st.SetBambuddyKey(t.Context(), f.keys, f.bob.ID, "bb_bob"))
 	v := f.design(f.ann, "Hook").Current
 	send := func(id string) job {
-		x := &job{ID: id, File: hook, To: "bambuddy", Name: "Hook v1.3mf", account: f.bob.ID, exported: v.SHA256, State: making}
+		x := &job{ID: id, File: hook, To: "bambuddy", Name: "Hook v1.3mf", account: f.bob.ID, exported: v, State: making}
 		f.jobs.add(x)
 		chosen, err := choose(bodies, nil, false)
 		require.NoError(t, err)

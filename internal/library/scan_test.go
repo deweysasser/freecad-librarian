@@ -1,13 +1,16 @@
 package library
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -18,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/deweysasser/freecad-librarian/internal/fcstd"
 	"github.com/deweysasser/freecad-librarian/internal/store"
 )
 
@@ -672,4 +676,86 @@ func TestOpen(t *testing.T) {
 	}
 	_, err = l.Open(l.ann, "none")
 	assert.True(t, errors.Is(err, os.ErrNotExist))
+}
+
+// freecad is a design that links to others.
+func freecad(t *testing.T, links ...string) string {
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	w, err := z.Create("Document.xml")
+	require.NoError(t, err)
+	_, _ = io.WriteString(w, "<Document>")
+	for _, l := range links {
+		_, _ = io.WriteString(w, `<XLink file="`+l+`"/>`)
+	}
+	_, _ = io.WriteString(w, "</Document>")
+	require.NoError(t, z.Close())
+	return b.String()
+}
+
+func TestLinksAreIndexed(t *testing.T) {
+	l := newLib(t)
+	l.write("a/Rack v1.FCStd", freecad(t, "../parts/Foot.FCStd", "Rack v1.FCStd", "/x/Abs.FCStd"))
+	l.write("a/Rack v2.sync-conflict-20260101-120000-ABCDEFG.FCStd", freecad(t, "Pin.FCStd"))
+	l.write("a/Broken.FCStd", "no zip file")
+	l.write("a/Rack v1.stl", freecad(t, "Pin.FCStd"))
+	l.settle()
+	links := func() map[string][]string {
+		m := map[string][]string{}
+		for p, e := range l.entries() {
+			m[path.Base(p)] = e.Links
+		}
+		return m
+	}
+	want := map[string][]string{
+		"Rack v1.FCStd": {"/x/Abs.FCStd", "parts/Foot.FCStd"},
+		"Rack v2.sync-conflict-20260101-120000-ABCDEFG.FCStd": {"a/Pin.FCStd"},
+		"Broken.FCStd": {fcstd.Unread},
+		"Rack v1.stl":  nil,
+	}
+	assert.Equal(t, want, links())
+	l.restart()
+	l.read = nil
+	l.settle()
+	assert.Empty(t, l.read, "the index has them")
+	assert.Equal(t, want, links())
+
+	l.write("a/Rack v1.FCStd", freecad(t))
+	l.settle()
+	want["Rack v1.FCStd"] = nil
+	assert.Equal(t, want, links())
+
+	// An index from before there were links gets them.
+	entries, err := l.st.Entries(t.Context(), l.ann.ID)
+	require.NoError(t, err)
+	for i := range entries {
+		if entries[i].SHA256 = "x" + entries[i].SHA256; strings.HasSuffix(entries[i].Path, ".FCStd") {
+			entries[i].Links = []string{fcstd.Unknown}
+		}
+	}
+	_, err = l.st.Replace(t.Context(), l.ann.ID, entries)
+	require.NoError(t, err)
+	l.restart()
+	l.after(time.Second)
+	assert.Equal(t, want, links())
+}
+
+func TestKindOfAProblem(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar.FCStd", "1")
+	l.settle()
+	assert.Empty(t, l.Kind(l.ann.ID))
+	l.write("Big.FCStd", "")
+	require.NoError(t, os.Truncate(filepath.Join(l.dir, "Big.FCStd"), fcstd.MaxFile+1))
+	l.settle()
+	assert.Equal(t, "large", l.Kind(l.ann.ID))
+	l.write("closed/x.FCStd", "1")
+	require.NoError(t, os.Chmod(filepath.Join(l.dir, "closed"), 0))
+	defer func() { _ = os.Chmod(filepath.Join(l.dir, "closed"), 0o755) }()
+	l.settle()
+	assert.Equal(t, "unread", l.Kind(l.ann.ID))
+	require.NoError(t, os.Rename(l.dir, l.dir+".away"))
+	l.settle()
+	assert.Equal(t, "missing", l.Kind(l.ann.ID), "a file that is too large does not hide it")
+	require.NoError(t, os.Rename(l.dir+".away", l.dir))
 }

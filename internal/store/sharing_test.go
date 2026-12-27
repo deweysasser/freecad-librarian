@@ -517,12 +517,9 @@ func TestPublishOnlyWhatWasListed(t *testing.T) {
 	jar, lid := as("Jar.FCStd", "J"), as("Jar.stl", "L")
 	l.replace(l.ann, jar)
 	id := l.find(l.ann, ".", "Jar")
-	listed := func() map[string]string {
-		d, m := l.design(l.ann, id), map[string]string{}
-		for _, f := range slices.Concat(d.Versions, d.Exports) {
-			m[f.ID] = f.SHA256
-		}
-		return m
+	listed := func() []File {
+		d := l.design(l.ann, id)
+		return slices.Concat(d.Versions, d.Exports)
 	}
 	before := listed()
 	refused := func() {

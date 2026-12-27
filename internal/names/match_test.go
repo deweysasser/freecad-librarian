@@ -20,6 +20,11 @@ func items(stems ...string) []Item {
 	return out
 }
 
+// MatchExport is NewMatcher(versions).Match(e, note), for a single export.
+func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
+	return NewMatcher(versions).Match(e, note)
+}
+
 func TestMatchExport(t *testing.T) {
 	versions := items("Jar", "Jar v5", "Jar-Big", "Clip+ #2 (Bo's) v1", "Caf\u00e9 v1")
 	for _, c := range []struct {

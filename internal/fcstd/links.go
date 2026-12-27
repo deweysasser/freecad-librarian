@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"strings"
 	"syscall"
 )
@@ -153,6 +152,10 @@ func links(ctx context.Context, root *os.Root, name string, document int64, tota
 		return nil, err
 	}
 	defer f.Close()
+	return linksIn(ctx, f, document, total)
+}
+
+func linksIn(ctx context.Context, f *os.File, document int64, total *int64) ([]string, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -168,6 +171,7 @@ func links(ctx context.Context, root *os.Root, name string, document int64, tota
 	var out []string
 	known := map[string]bool{}
 	var left int64
+	text := 0
 	for d := xml.NewDecoder(budget{ctx, doc, &left, &document, total}); ; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -188,11 +192,11 @@ func links(ctx context.Context, root *os.Root, name string, document int64, tota
 		}
 		// Other elements use "file" for a member of the archive, such as a shape.
 		for _, a := range el.Attr {
-			if a.Name.Local != "file" || !strings.EqualFold(path.Ext(a.Value), ".FCStd") || known[a.Value] {
+			if a.Name.Local != "file" || !IsPath(a.Value) || known[a.Value] {
 				continue
 			}
-			if len(out) == maxLinks || len(a.Value) > maxLink {
-				return nil, fmt.Errorf("%w: a document may have %d links of %d bytes", ErrTooMuch, maxLinks, maxLink)
+			if text += len(a.Value); len(out) == MaxLinks || len(a.Value) > maxLink || text > maxLinkText {
+				return nil, fmt.Errorf("%w: a document may have %d links of %d bytes, and %d in all", ErrTooMuch, MaxLinks, maxLink, maxLinkText)
 			}
 			known[a.Value] = true
 			out = append(out, a.Value)

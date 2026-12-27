@@ -499,7 +499,7 @@ function drawDesign() {
   $('d-add').hidden = !d.mine;
   keep($('d-old'), d.old_tags?.length ? [{id: 'old', design: d.id, tags: d.old_tags}] : [], ({tags}) => el('div', {}, 'A design that is gone had one of these files. Add its tags: ',
     ...tags.map(tag => button('#' + tag, doing(() => addTag(at, tag)), {data: {part: tag}}))));
-  keep($('d-public'), d.mine && isPublic ? [{id: 'public', design: d.id}] : [], () => el('div', {}, 'Everybody who can sign in sees this design, with later versions and changes. ',
+  keep($('d-public'), d.mine && isPublic ? [{id: 'public', design: d.id}] : [], () => el('div', {}, 'Everybody who can sign in sees what is marked here, with later versions and changes. ',
     button('What others see', doing(() => showSharing(at)), {data: {part: 'sharing'}})));
 
   const of = (files, id) => files.filter(f => f.from === id);
@@ -520,6 +520,7 @@ function drawDesign() {
 function others(f, {folder, isPublic}) {
   if (!isPublic || f.shared === undefined || f.kind === 'conflict') return '';
   if (f.shared) return el('span', {className: 'tag public'}, 'Others see this');
+  if (f.hidden) return el('span', {className: 'w'}, `${f.hidden} To share it, remove the tag “public” and add it again. You see the list of what it links to first.`);
   if (folderOf(f.path) !== folder) return el('span', {className: 'd'}, 'Only you see this, as it is in another folder than the design.');
   const why = f.kind === 'design' ? 'it was elsewhere in your library before' : 'it was elsewhere in your library before, or its name fits another design too';
   return el('span', {className: 'w'}, `Only you see this, as ${why}. If you remove the tag “public” and add it again, what was elsewhere is shared too.`);
@@ -708,8 +709,9 @@ function drawSharing() {
     missing.length && el('p', {}, 'These linked files are missing now. If they turn up, others will see them too:'),
     missing.length && paths(missing),
     (linked.length || missing.length) && el('p', {}, 'The FreeCAD file of an assembly contains the paths of its linked parts, so others can read those. Later changes to linked parts show too.'),
-    el('p', {}, 'New versions of this design will be shared as well.'),
-    !s.complete && el('p', {className: 'w'}, 'This list may be incomplete, as not everything could be read.'),
+    (linked.length || missing.length) && !s.public && el('p', {className: 'w'}, 'If somebody else made this design, code in it could give the files that it links to away. Share it only if everybody may have them.'),
+    el('p', {}, 'New versions of this design will be shared as well. If one links to other files than these, others don’t see it until you remove the tag “public” and add it again.'),
+    !s.complete && el('p', {className: 'w'}, 'This list may be incomplete, as it can’t be told what every file links to.'),
   ].filter(Boolean));
   $('s-yes').hidden = s.public;
   $('s-yes').textContent = busy ? 'Sharing…' : 'Share with everybody';
@@ -745,6 +747,7 @@ $('s-yes').onclick = doing(async () => {
 let choosing = null; // what the export dialog is about: a version, its list of bodies, and what is chosen
 let lastFolder = '';
 const jobs = new Map(); // by the version's ID, what is being made of it. It goes on when the dialog closes
+const results = new Map(); // by the version's ID, what came of the last job, for when its dialog is opened again
 
 function closeExport() {
   choosing = null;
@@ -756,7 +759,7 @@ $('export').addEventListener('close', () => { if (!$('export').open) choosing = 
 // the list of bodies that the person sees.
 function openExport({file, design, mine}) {
   if (shown?.id !== design) return;
-  const x = choosing = {file, mine, list: null, ticked: new Set(), folder: '', folders: null, wait: false,
+  const x = choosing = {file, mine, list: null, ticked: new Set(), folder: '', folders: null, wait: false, result: results.get(file.id),
     bodies: el('div'), targets: el('div'), status: el('div', {role: 'status'})};
   x.download = button('Download', () => startExport(x, 'download'), {className: 'main'});
   x.send = button('Send to Bambuddy', () => startExport(x, 'bambuddy'));
@@ -844,7 +847,6 @@ async function loadTargets(x) {
     const names = new Map(folders.map(f => [String(f.id), f.path]));
     x.folder = names.has(lastFolder) ? lastFolder : '';
     select.value = x.folder;
-    select.disabled = false;
     select.onchange = () => { x.folder = lastFolder = select.value; };
     if (problem) x.targets.append(el('p', {className: 'w'}, 'The folders can’t be shown. ', problem.message, ' ', keyRefused(problem) ? changeKey() : again()));
     x.folders = names;
@@ -862,6 +864,8 @@ function drawJob(x) {
   const job = jobs.get(x.file.id), ready = x.list && !x.wait && !job && x.ticked.size > 0;
   x.download.disabled = !ready;
   x.send.disabled = !ready || !x.folders;
+  for (const c of x.bodies.querySelectorAll('input, button')) c.disabled = !!job; // what is being made is as chosen before
+  for (const c of x.targets.querySelectorAll('select')) c.disabled = !!job || !x.folders;
   const none = x.list && !job && !x.ticked.size;
   const now = job ? job.text : none ? 'Choose at least one body.' : '';
   if (x.now === now && x.told === x.result) return; // or it would be read out again
@@ -888,13 +892,15 @@ async function startExport(x, to) {
   // The dialog can have been closed and opened again for the same version.
   const end = (parts, wrong, link) => {
     jobs.delete(file.id);
-    const at = choosing?.file.id === file.id && choosing;
+    const at = choosing?.file.id === file.id && choosing, result = [el('p', {className: wrong ? 'w' : ''}, ...parts, ' ', link || '')];
+    results.set(file.id, at ? result : [result[0].cloneNode(true)]); // the note over the page needs the link itself
     if (!at) { tell(parts, wrong || !!link, ...link ? [link] : []); return; }
-    at.result = [el('p', {className: wrong ? 'w' : ''}, ...parts, ' ', link || '')];
+    at.result = result;
     drawJob(at);
     if (link && !wrong && at === x) link.click();
   };
   x.result = null;
+  results.delete(file.id);
   say('FreeCAD is making the 3MF. That can take a few minutes…');
   let name = named(base(file.path).replace(/\.[^.]*$/, '') + '.3mf');
   try {
@@ -913,7 +919,7 @@ async function startExport(x, to) {
     end(parts, true, e.status === 401 ? signInAgain() : push && keyRefused(e) ? changeKey() : null);
     const at = choosing?.file.id === file.id && choosing;
     if (!at) return;
-    if (e.code === 'changed' || e.code === 'not_ready') { at.result = null; await loadBodies(at, true); }
+    if (e.code === 'changed' || e.code === 'not_ready') { at.result = null; results.delete(file.id); await loadBodies(at, true); }
     if (/^(no_)?bambuddy_(key|off|folder)$/.test(e.code)) loadTargets(at);
   }
 }
@@ -928,7 +934,7 @@ async function begun(file, wanted) {
   }
 }
 
-// finished waits for the end of a job. While the server can't be reached it goes on asking.
+// finished waits for the end of a job. While the server can't be reached, or is busy, it goes on asking.
 async function finished(job, say) {
   for (let wait = 500; job.state === 'making' || job.state === 'sending'; wait = Math.min(1.3 * wait, 3000)) {
     await pause(wait);
@@ -940,6 +946,7 @@ async function finished(job, say) {
       if (e.status === 404) {
         throw Object.assign(new Refused(404, 'not_found', 'The server has stopped meanwhile, or the design has changed or is no longer shared.'), {unclear: true});
       }
+      if (e.code !== 'offline' && ![429, 502, 503, 504].includes(e.status)) throw Object.assign(e, {unclear: true});
       say('The server can’t be reached. Trying again…');
     }
   }
@@ -1046,7 +1053,7 @@ addEventListener('drop', e => {
   e.preventDefault(); // or the browser would leave this page for the file
   openUpload(e.dataTransfer.files);
 });
-addEventListener('beforeunload', e => { if (uploads.some(u => u.state === 'sending')) e.preventDefault(); });
+addEventListener('beforeunload', e => { if (jobs.size || uploads.some(u => u.state === 'sending')) e.preventDefault(); });
 
 // ---- The person: tokens, replaced files, signing out ----
 
@@ -1091,7 +1098,8 @@ async function loadKey(...told) {
         field.value = '';
         await loadKey('The key is saved. Trying it…');
         const tried = keyTurn, answer = await get('bambuddy/folders').then(() => 'The key is saved, and Bambuddy accepts it.', e => 'The key is saved, but could not be tried. ' + e.message);
-        if (tried === keyTurn) $('a-bambuddy').querySelector('[role=status]').textContent = answer;
+        const status = $('a-bambuddy').querySelector('[role=status]'); // gone if the dialog was closed meanwhile
+        if (tried === keyTurn && status) status.textContent = answer;
       })();
     }}, el('label', {}, 'API key ', field), save, remove),
     el('p', {role: 'status'}, ...told));

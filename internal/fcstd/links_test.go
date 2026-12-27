@@ -29,14 +29,14 @@ func many(prefix string, n int) (links []string) {
 
 func TestClosureLimitsLinksOfOneDocument(t *testing.T) {
 	dir := t.TempDir()
-	design(t, dir, "Full.FCStd", many("a", maxLinks-1)...)
-	design(t, dir, "Over.FCStd", many("a", maxLinks+1)...)
-	design(t, dir, "Same.FCStd", strings.Split(strings.Repeat("a.FCStd,", 3*maxLinks)+"b.FCStd", ",")...)
+	design(t, dir, "Full.FCStd", many("a", MaxLinks-1)...)
+	design(t, dir, "Over.FCStd", many("a", MaxLinks+1)...)
+	design(t, dir, "Same.FCStd", strings.Split(strings.Repeat("a.FCStd,", 3*MaxLinks)+"b.FCStd", ",")...)
 	design(t, dir, "Main.FCStd", "Over.FCStd")
 
 	files, missing, err := closure(t, dir, "Full.FCStd")
 	require.NoError(t, err)
-	assert.Equal(t, maxLinks, len(files)+len(missing))
+	assert.Equal(t, MaxLinks, len(files)+len(missing))
 	_, _, err = closure(t, dir, "Over.FCStd")
 	assert.ErrorIs(t, err, ErrTooMuch)
 	_, _, err = closure(t, dir, "Main.FCStd")
@@ -49,8 +49,8 @@ func TestClosureLimitsLinksOfOneDocument(t *testing.T) {
 func TestClosureLimitsFiles(t *testing.T) {
 	dir := t.TempDir()
 	design(t, dir, "Main.FCStd", "A.FCStd", "B.FCStd")
-	design(t, dir, "A.FCStd", many("a", maxLinks/2)...)
-	design(t, dir, "B.FCStd", many("b", maxLinks/2)...)
+	design(t, dir, "A.FCStd", many("a", MaxLinks/2)...)
+	design(t, dir, "B.FCStd", many("b", MaxLinks/2)...)
 	_, _, err := closure(t, dir, "Main.FCStd")
 	assert.ErrorIs(t, err, ErrTooMuch)
 }
@@ -65,7 +65,7 @@ func TestClosureStopsReadingAtTheLimit(t *testing.T) {
 	require.NoError(t, err)
 	_, err = io.WriteString(w, `<Document>`)
 	require.NoError(t, err)
-	for _, l := range many("a", maxLinks+1) {
+	for _, l := range many("a", MaxLinks+1) {
 		_, err = fmt.Fprintf(w, `<XLink file="%s"/>`, l)
 		require.NoError(t, err)
 	}
@@ -89,12 +89,12 @@ func TestClosureLimitsBytes(t *testing.T) {
 	require.NoError(t, err)
 	defer root.Close()
 
-	files, _, _, err := closureWithin(t.Context(), root, "Main.FCStd", 1500, 5000)
+	files, _, err := closureWithin(t.Context(), root, "Main.FCStd", 1500, 5000)
 	require.NoError(t, err)
 	assert.Len(t, files, 3)
-	_, _, _, err = closureWithin(t.Context(), root, "Main.FCStd", 1000, 5000)
+	_, _, err = closureWithin(t.Context(), root, "Main.FCStd", 1000, 5000)
 	assert.ErrorIs(t, err, ErrTooMuch, "one document")
-	_, _, _, err = closureWithin(t.Context(), root, "Main.FCStd", 1500, 3000)
+	_, _, err = closureWithin(t.Context(), root, "Main.FCStd", 1500, 3000)
 	assert.ErrorIs(t, err, ErrTooMuch, "all together")
 }
 

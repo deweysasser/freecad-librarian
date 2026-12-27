@@ -380,6 +380,11 @@ func TestTagsAndFolders(t *testing.T) {
 	assert.Equal(t, "bad_query", f.as(f.ann, "GET", "/api/v1/tags?cursor=%25", "").code())
 	assert.Equal(t, "bad_query", f.as(f.ann, "GET", "/api/v1/folders?scope=x", "").code())
 
+	// It has none of what others share, though Ann sees that.
+	f.put(f.bob, "Pot.FCStd", "4")
+	f.index(f.bob)
+	f.publish(f.bob, "Pot")
+	assert.Contains(t, f.as(f.ann, "GET", "/api/v1/designs?scope=shared", "").body, "Pot")
 	r := f.as(f.ann, "GET", "/api/v1/tags/export", "")
 	assert.JSONEq(t, `{"designs":[{"folder":"a","name":"Jar","tags":[".","a/b","room/kitchen","x:y"]}]}`, r.body)
 	assert.Contains(t, r.Header.Get("Content-Disposition"), "attachment")
@@ -511,7 +516,7 @@ func TestShareOnlyWhatWasListed(t *testing.T) {
 	old := f.design(f.ann, "Rack")
 	f.put(f.ann, "Rack v2.FCStd", freecad(t))
 	f.index(f.ann)
-	list, err := f.sharingOf(t.Context(), f.ann.Account, old)
+	list, err := f.sharingOf(t.Context(), old)
 	require.NoError(t, err)
 	r := f.request("PUT", "/", "", "If-Match", `"`+list.etag()+`"`)
 	r.SetPathValue("tag", "public")
@@ -546,7 +551,7 @@ func TestSharingOfWhatCannotBeRead(t *testing.T) {
 	}
 }
 
-// Nothing is shared unless its owner gets the list of what is, and then nothing takes that list away.
+// The list of what is shared comes from the index, and once it is shared nothing takes that list away.
 func TestSharingWithoutTheFolder(t *testing.T) {
 	f := newFixture(t)
 	f.put(f.ann, "Jar v1.FCStd", freecad(t, "Foot.FCStd"))
@@ -557,10 +562,8 @@ func TestSharingWithoutTheFolder(t *testing.T) {
 	folder := filepath.Join(f.root, "ann")
 	require.NoError(t, os.Rename(folder, folder+".away"))
 	r := f.as(f.ann, "PUT", target, "")
-	assert.Equal(t, 500, r.StatusCode)
-	assert.Empty(t, f.design(f.ann, "Jar").Tags)
-	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/designs/"+id, "").StatusCode)
-	// To take it back, or to add another tag, takes no list.
+	assert.Equal(t, 200, r.StatusCode, "the index knows the links")
+	assert.Contains(t, r.body, `"linked":["Foot.FCStd"]`)
 	assert.Equal(t, 200, f.as(f.ann, "PUT", "/api/v1/designs/"+id+"/tags/x", "").StatusCode)
 	assert.Equal(t, 200, f.as(f.ann, "DELETE", target, "").StatusCode)
 	require.NoError(t, os.Rename(folder+".away", folder))
@@ -1084,7 +1087,7 @@ func TestPreviewAddress(t *testing.T) {
 	first := look(f.ann, "")
 	assert.Equal(t, first, look(f.bob, ""))
 	assert.Equal(t, first, look(f.ann, ""), "it stays while nothing changes")
-	f.put(f.ann, "hidden/Foot.FCStd", freecad(t, "x.FCStd"))
+	f.put(f.ann, "hidden/Foot.FCStd", freecad(t, "Foot.FCStd")) // a link to itself is no new one
 	ctx, cancel := context.WithCancel(t.Context())
 	followed := make(chan error)
 	go func() { followed <- f.lib.Run(ctx) }() // it finds the change and tells the queue

@@ -26,9 +26,12 @@ const keep = 90 * 24 * time.Hour
 //go:embed schema.sql
 var schema string
 
+//go:embed links.sql
+var linksSchema string
+
 // migrations bring a database up to date. The database's user_version counts those it has.
 // Only ever add to the end.
-var migrations = []string{schema, authSchema, secretSchema}
+var migrations = []string{schema, authSchema, secretSchema, linksSchema}
 
 // Store is the database. It is safe for concurrent use.
 type Store struct {

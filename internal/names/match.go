@@ -47,11 +47,6 @@ func NewMatcher(versions []Item) *Matcher {
 	return m
 }
 
-// MatchExport is NewMatcher(versions).Match(e, note), for a single export.
-func MatchExport(e Item, versions []Item, note bool) (Match, bool) {
-	return NewMatcher(versions).Match(e, note)
-}
-
 // Match finds what an export or note belongs to among the library's versions. The
 // placement is a best guess, since names alone cannot always tell; OwnerOnly, decided apart,
 // is what keeps a wrong guess from showing a private file, as designs are shared one by one.

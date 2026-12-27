@@ -25,10 +25,12 @@ func (s *Store) Accounts(ctx context.Context) ([]Account, error) {
 // it asks nobody's permission, so nothing from it may go into an answer to a request.
 func (s *Store) Entries(ctx context.Context, account string) ([]Entry, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT path, size, modified, sha256, kind FROM files WHERE account = ? ORDER BY path`, account)
+		SELECT path, size, modified, sha256, kind, `+packed(`SELECT l.path FROM links l WHERE l.file = f.id AND l.direct`)+` FROM files f WHERE account = ? ORDER BY path`, account)
 	return collect(rows, err, func(rows *sql.Rows) (e Entry, err error) {
 		var modified int64
-		err = rows.Scan(&e.Path, &e.Size, &modified, &e.SHA256, &e.Kind)
+		var links string
+		err = rows.Scan(&e.Path, &e.Size, &modified, &e.SHA256, &e.Kind, &links)
+		e.Links = unpack(links)
 		e.ModTime = fromNanos(modified)
 		return e, err
 	})
