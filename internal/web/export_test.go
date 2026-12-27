@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/deweysasser/freecad-librarian/internal/convert"
 	"github.com/deweysasser/freecad-librarian/internal/work"
 )
 
@@ -471,6 +472,10 @@ func TestSendingLooksAgain(t *testing.T) {
 	require.NoError(t, f.st.SetBambuddyKey(t.Context(), f.keys, f.bob.ID, "bb_bob"))
 	require.NoError(t, f.st.SetDisabled(t.Context(), f.bob.ID, true))
 	assert.Equal(t, "not_found", send("e").Error)
+	own := &job{ID: "own", File: hook, To: "bambuddy", account: f.bob.ID, mine: true, State: making}
+	f.jobs.add(own)
+	f.run(own, v, []convert.Chosen{{Name: "Body"}}, nil)
+	assert.Equal(t, "not_found", own.Error, "nor their own, once the account is disabled")
 	assert.Len(t, f.prints.uploaded, 2)
 	assert.Empty(t, f.kept())
 }
