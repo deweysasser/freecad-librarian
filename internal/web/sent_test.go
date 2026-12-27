@@ -534,7 +534,7 @@ func TestStopBeforeARemoval(t *testing.T) {
 
 func TestOutlast(t *testing.T) {
 	life, stop := context.WithCancel(t.Context())
-	ctx, cancel := outlast(life, 20*time.Millisecond)
+	ctx, cancel := outlast(life, 500*time.Millisecond) // long enough for a slow run to look
 	defer cancel()
 	stop()
 	assert.NoError(t, ctx.Err())

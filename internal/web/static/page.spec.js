@@ -187,6 +187,7 @@ function tests() {
   });
   after(async () => { await browser?.close(); if (server) await stop(); bambuddy.closeAllConnections(); bambuddy.close(); fs.rmSync(dir, {recursive: true, force: true}); });
   beforeEach(async () => {
+    Object.assign(prints, {hold: null, broken: false, forget: false, folders: kitchen}); // as one that failed may have left them
     page = await browser.newPage({acceptDownloads: true});
     problems = [];
     page.on('pageerror', e => problems.push(e.message));
@@ -1155,6 +1156,11 @@ function tests() {
     await sees('#a-bambuddy', 'Your default folder “Kitchen/Lids <b>” is no longer there');
     prints.folders = kitchen;
     await setDefault('Kitchen');
+    assert.equal(await page.locator('#a-bambuddy p', {hasText: 'is no longer there'}).count(), 0);
+    await inAccount().click();
+    await page.keyboard.type('kit');
+    await sees('#a-bambuddy', 'Choose one from the list.');
+    await page.keyboard.press('Escape');
     await page.route('**/bambuddy/folder', r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"internal","message":"The disk is full."}'}));
     await chooseFolder(inAccount(), '(no folder)');
     await sees('#note', 'The disk is full.');
@@ -1215,6 +1221,8 @@ function tests() {
     assert.deepEqual(await options(), ['Notes', '(no folder)']); // it goes on where it was
     await field.fill('nothing like it');
     assert.equal(await page.locator('.options:popover-open').textContent(), 'Nothing matches.');
+    const hint = page.locator('#' + await field.getAttribute('aria-describedby'));
+    assert.deepEqual([await hint.getAttribute('aria-live'), await hint.textContent()], ['polite', 'Nothing matches. Choose one from the list.']);
     await key('Enter');
     assert.equal(await sendIt().isDisabled(), true);
 
@@ -1247,6 +1255,14 @@ function tests() {
     if (process.env.SHOTS) await page.screenshot({path: path.join(process.env.SHOTS, 'picker-phone.png')});
     await key('Escape');
     await page.setViewportSize({width: 1280, height: 720});
+
+    // Tab takes what the arrow keys came to, as a list does.
+    await inAccount.click();
+    await page.keyboard.type('hooks');
+    await key('ArrowDown');
+    const arrowed = (await marked())[0];
+    await key('Tab');
+    await until(async () => (await api('bambuddy')).folder?.id === ids[arrowed], 10);
     await chooseFolder(inAccount, '(no folder)');
     await sees('#a-bambuddy [role=status]', 'The default folder is saved.');
     prints.folders = kitchen;
@@ -1280,6 +1296,17 @@ function tests() {
     await send();
     put('ann/exports/Flask v2.FCStd', 'box 4 4 4 bodies Cup');
     await until(async () => { const {current} = await api('designs/' + await idOf('Flask')); return current.version === 'v2' && current.conversion.status === 'ready'; });
+
+    // Nothing can be sent while the list of what was sent is on its way.
+    const release = await hold('**/sent');
+    await open('Flask');
+    await page.locator('#d-versions .v', {hasText: 'Flask v2.FCStd'}).getByRole('button', {name: 'Export 3MF'}).click();
+    await until(async () => release.asked() > 0, 10);
+    await page.locator('#export .bodies li').first().waitFor();
+    assert.equal(await sendIt().isDisabled(), true);
+    release();
+    await ready();
+    await page.unroute('**/sent');
 
     // Without the setting nothing is ticked, and nothing goes.
     await again('v2');

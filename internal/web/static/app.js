@@ -826,10 +826,12 @@ function drawBodies(x) {
 // choice until an option is taken: value is null as long as it differs, so that nothing goes to the option before it.
 let pickers = 0;
 function picker(label) {
-  const list = el('div', {id: 'options-' + ++pickers, role: 'listbox', className: 'options', popover: 'manual', ariaLabel: label}), hint = el('span', {className: 'w'});
+  const list = el('div', {id: 'options-' + ++pickers, role: 'listbox', className: 'options', popover: 'manual', ariaLabel: label});
+  const hint = el('span', {id: list.id + '-hint', className: 'w', ariaLive: 'polite'}); // not a status: the dialog has one
   const field = el('input', {role: 'combobox', autocomplete: 'off', autocapitalize: 'off', spellcheck: false, disabled: true, value: 'Loading…', ariaAutoComplete: 'list', ariaExpanded: 'false'});
   field.setAttribute('aria-controls', list.id);
-  let options = [], shown = [], active = -1, chosen = null, typing = false, listening = null;
+  field.setAttribute('aria-describedby', hint.id);
+  let options = [], shown = [], active = -1, chosen = null, typing = false, listening = null, moved = false;
   const pick = {
     field, onchange() {}, ontyping() {},
     parts: [el('label', {}, label + ' ', field), ' ', hint, list],
@@ -866,6 +868,8 @@ function picker(label) {
     shown = options.filter(o => o.text.toLowerCase().includes(wanted)).map((o, i) => ({...o, line: el('div', {id: `${list.id}-${i}`, role: 'option', onclick: () => take(o.value)}, el('bdi', {}, o.text))}));
     if (wanted) shown.sort((a, b) => !a.value - !b.value); // none is not what Enter should take first
     list.replaceChildren(...shown.length ? shown.map(o => o.line) : [el('div', {className: 'd'}, 'Nothing matches.')]);
+    if (typing) hint.textContent = shown.length ? 'Choose one from the list.' : 'Nothing matches. Choose one from the list.';
+    moved = false;
     if (!listening) {
       listening = new AbortController();
       const {signal} = listening;
@@ -903,10 +907,12 @@ function picker(label) {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (!listening) open();
-      else if (shown.length) mark(e.key === 'ArrowDown' ? (active + 1) % shown.length : (active < 1 ? shown.length : active) - 1);
+      else if (shown.length) { moved = true; mark(e.key === 'ArrowDown' ? (active + 1) % shown.length : (active < 1 ? shown.length : active) - 1); }
     } else if (e.key === 'Enter' && !e.repeat) {
       e.preventDefault();
       if (!listening) open(); else if (shown[active]) take(shown[active].value);
+    } else if (e.key === 'Tab' && listening && moved && shown[active]) { // as a list would: what the arrows came to is chosen
+      take(shown[active].value);
     } else if (e.key === 'Escape' && (listening || typing)) { // and the dialog stays open
       e.preventDefault();
       settle();
@@ -1309,7 +1315,8 @@ async function loadKey(...told) {
     folders.append(el('p', {className: 'w'}, 'The folders can’t be shown. ', found.problem.message, ' ', keyRefused(found.problem) ? '' : button('Try again', doing(() => loadKey()))));
     return {status, problem: found.problem};
   }
-  if (found.missing) folders.append(el('p', {className: 'w'}, 'Your default folder “', named(folder.path), '” is no longer there, or you can’t add files to it.'));
+  const gone = found.missing ? el('p', {className: 'w'}, 'Your default folder “', named(folder.path), '” is no longer there, or you can’t add files to it.') : null;
+  if (gone) folders.append(gone);
   pick.field.disabled = false;
   let saved = pick.value;
   pick.onchange = doing(async () => {
@@ -1320,7 +1327,7 @@ async function loadKey(...told) {
       await api('bambuddy/folder', id ? {method: 'PUT', body: JSON.stringify({id: Number(id), path: found.paths.get(id)})} : {method: 'DELETE'});
       saved = id;
       status.textContent = 'The default folder is saved.';
-      folders.querySelector('.w')?.remove();
+      gone?.remove();
       if (choosing && !$('account').open) loadTargets(choosing); // it was closed before this was saved
     } finally {
       pick.value = saved;
