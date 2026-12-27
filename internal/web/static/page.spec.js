@@ -110,7 +110,7 @@ function tests() {
     put('ann/clips/<img src=x onerror=alert(1)>.FCStd', 'box 6 6 6');
     put('ann/clips/Hook v1.FCStd', 'box 1 2 3');
     put('ann/clips/Hook v1.sync-conflict-20260101-101010-ABCDEFG.FCStd', 'box 1 2 4');
-    for (let i = 10; i < 160; i++) put(`ann/many/Part ${i}.FCStd`, `box ${i} 10 10`);
+    for (let i = 10; i < 160; i++) put(`ann/many/Zone ${i}.FCStd`, `box ${i} 10 10`);
     await start('ann');
     await until(async () => (await api('designs?limit=500')).designs.filter(d => !/waiting|running/.test(d.current.conversion.status)).length === 157, 120);
     await tag('Jar', 'home', 'food');
@@ -368,6 +368,73 @@ function tests() {
     assert.ok(!(await page.textContent('#d-has')).includes('slow'));
     assert.deepEqual((await api('designs?tag=slow')).designs.map(d => d.name), ['Hook']);
     await fetch(`${base}/api/v1/designs/${await idOf('Hook')}/tags/slow`, {method: 'DELETE'});
+  });
+
+  // Each button must act on the design that is open, also if the one before had just the same button.
+  const twoWays = async (first, second, act) => {
+    await open(first);
+    await page.keyboard.press('Escape');
+    await until(async () => await page.locator('dialog[open]').count() === 0 && !page.url().includes('design='));
+    await page.locator('.c', {has: page.getByText(second, {exact: true})}).click();
+    await sees('#d-name', second);
+    await act();
+    // And by the history, straight from one to the other.
+    await page.goto(base + '/?design=' + await idOf(second));
+    await page.evaluate(id => { history.pushState({}, '', '/?design=' + id); dispatchEvent(new PopStateEvent('popstate')); }, await idOf(first));
+    await sees('#d-name', first);
+    await page.locator('#d-versions .v').first().waitFor();
+    await page.goBack();
+    await sees('#d-name', second);
+    await page.locator('#d-versions .v').first().waitFor();
+  };
+  const tagsOf = async name => (await api('designs/' + await idOf(name))).tags;
+
+  for (const shared of ['same', 'public']) {
+    test(`a tag that two designs have goes only from the open one: ${shared}`, async () => {
+      await tag('Jar', shared);
+      await tag('Ladle', shared);
+      const remove = async () => {
+        await page.getByRole('button', {name: `Remove the tag ${shared}`}).click();
+        await until(async () => !(await tagsOf('Ladle')).includes(shared), 5);
+        assert.ok((await tagsOf('Jar')).includes(shared));
+      };
+      await twoWays('Jar', 'Ladle', async () => { await remove(); await tag('Ladle', shared); });
+      await remove();
+      await fetch(`${base}/api/v1/designs/${await idOf('Jar')}/tags/${shared}`, {method: 'DELETE'});
+    });
+  }
+
+  test('an old tag is added to the open design', async () => {
+    put('ann/old/Before.FCStd', 'box 4 4 4');
+    await until(() => idOf('Before'));
+    await tag('Before', 'kept');
+    fs.rmSync(path.join(library, 'ann/old/Before.FCStd'));
+    await until(async () => !(await api('designs?limit=500')).designs.some(d => d.name === 'Before'));
+    put('ann/old/After.FCStd', 'box 4 4 4');
+    put('ann/old/Again.FCStd', 'box 4 4 4');
+    await until(() => idOf('Again'));
+    const add = async () => {
+      await page.locator('#d-old button', {hasText: '#kept'}).click();
+      await until(async () => (await tagsOf('Again')).includes('kept'), 5);
+      assert.deepEqual(await tagsOf('After'), []);
+    };
+    await twoWays('After', 'Again', async () => {
+      await add();
+      await fetch(`${base}/api/v1/designs/${await idOf('Again')}/tags/kept`, {method: 'DELETE'});
+    });
+    await add();
+  });
+
+  test('a version is tried again in the open design', async () => {
+    put('ann/clips/Wreck.FCStd', 'BAD');
+    await until(async () => (await api('designs/' + await idOf('Wreck'))).current.conversion.status === 'failed');
+    const wanted = (await api('designs/' + await idOf('Wreck'))).current.id, asked = [];
+    page.on('request', r => { if (r.url().endsWith('/retry')) asked.push(r.url().split('/').at(-2)); });
+    const again = () => page.getByRole('button', {name: 'Try again'}).click();
+    await twoWays('Broken', 'Wreck', again);
+    await again();
+    await until(() => asked.length === 2, 5);
+    assert.deepEqual(asked, [wanted, wanted]);
   });
 
   // The last, as the server starts again for somebody else.

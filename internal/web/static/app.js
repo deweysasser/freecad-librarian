@@ -162,7 +162,8 @@ addEventListener('popstate', route);
 // ---- Lists ----
 
 // keep brings the children of a box in step with items, which each have an id. It touches only what has changed, so
-// that the scroll position, the focus and opened parts stay.
+// that the scroll position, the focus and opened parts stay. An element is used again for an equal item, with what its
+// buttons do, so an item must have everything that this depends on, such as the ID of its design.
 const kept = new WeakMap();
 function keep(box, items, make) {
   const old = kept.get(box) || new Map(), now = new Map(), focus = document.activeElement, within = box.contains(focus);
@@ -397,11 +398,16 @@ async function openDesign(id) {
   $('d-stale').hidden = true;
   $('three').hidden = false;
   $('d-add').hidden = true;
-  for (const part of ['d-has', 'd-old', 'd-public']) $(part).replaceChildren();
-  for (const part of ['d-versions', 'd-rest']) keep($(part), [], null);
+  emptyDesign();
   if (!$('design').open) $('design').showModal();
   $('design').scrollTop = 0;
   await loadDesign();
+}
+
+// emptyDesign takes everything of a design off the page, and out of what keep knows. A button of one design must
+// never be used again for another.
+function emptyDesign() {
+  for (const part of ['d-has', 'd-old', 'd-public', 'd-versions', 'd-rest']) keep($(part), [], null);
 }
 
 function closeViewer() {
@@ -440,8 +446,7 @@ function openedNothing() {
   $('d-name').textContent ||= 'No such design';
   $('d-about').textContent = 'This design is gone, or it is not shared with you.';
   $('three').hidden = $('d-add').hidden = $('d-stale').hidden = true;
-  for (const part of ['d-has', 'd-old', 'd-public']) $(part).replaceChildren();
-  for (const part of ['d-versions', 'd-rest']) keep($(part), [], null);
+  emptyDesign();
 }
 
 function drawDesign() {
@@ -451,21 +456,21 @@ function drawDesign() {
   $('d-about').textContent = [d.folder !== '.' && d.folder, plural(d.versions.length, 'version'), !d.mine && 'shared by ' + d.owner].filter(Boolean).join(' · ');
   $('d-stale').hidden = !d.stale;
 
-  keep($('d-has'), d.tags.map(id => ({id, mine: d.mine})), ({id: tag, mine}) => {
+  keep($('d-has'), d.tags.map(id => ({id, design: d.id, mine: d.mine})), ({id: tag, mine}) => {
     const label = tagLabel(tag);
     if (mine) label.append(button('×', doing(() => changeTag(at, 'DELETE', tag)), {ariaLabel: 'Remove the tag ' + tag, title: 'Remove', data: {part: 'x'}}));
     return label;
   });
   $('d-add').hidden = !d.mine;
-  keep($('d-old'), d.old_tags?.length ? [{id: 'old', tags: d.old_tags}] : [], ({tags}) => el('div', {}, 'A design that is gone had one of these files. Add its tags: ',
+  keep($('d-old'), d.old_tags?.length ? [{id: 'old', design: d.id, tags: d.old_tags}] : [], ({tags}) => el('div', {}, 'A design that is gone had one of these files. Add its tags: ',
     ...tags.map(tag => button('#' + tag, doing(() => addTag(at, tag)), {data: {part: tag}}))));
-  keep($('d-public'), d.mine && isPublic ? [{id: 'public'}] : [], () => el('div', {}, 'Everybody who can sign in sees this design, with later versions and changes. ',
+  keep($('d-public'), d.mine && isPublic ? [{id: 'public', design: d.id}] : [], () => el('div', {}, 'Everybody who can sign in sees this design, with later versions and changes. ',
     button('What others see', doing(() => showSharing(at)), {data: {part: 'sharing'}})));
 
   const of = (files, id) => files.filter(f => f.from === id);
-  keep($('d-versions'), d.versions.map(file => ({id: file.id, file, exports: of(d.exports, file.id), notes: of(d.notes, file.id), folder: d.folder, mine: d.mine, isPublic})), versionRow);
+  keep($('d-versions'), d.versions.map(file => ({id: file.id, design: d.id, file, exports: of(d.exports, file.id), notes: of(d.notes, file.id), folder: d.folder, mine: d.mine, isPublic})), versionRow);
 
-  const rest = {folder: d.folder, isPublic}, lists = [
+  const rest = {design: d.id, folder: d.folder, isPublic}, lists = [
     {id: 'conflicts', title: 'Conflicting copies', files: d.conflicts || [], hint: 'Syncthing made these, as two computers changed a file at the same time. Compare them with the versions above.'},
     {id: 'loose', title: 'Exports of a version that is gone', files: d.loose_exports},
     {id: 'notes', title: 'Other notes', notes: d.notes.filter(n => !d.versions.some(v => v.id === n.from))},
