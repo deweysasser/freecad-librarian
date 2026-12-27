@@ -507,7 +507,7 @@ paths:
                         path: {type: string, description: "Where it was. The name is `unknown name` for a file that was found after a crash"}
                         sha256: {type: string}
                         size: {type: integer}
-                        time: {type: string, format: date-time, description: When it was replaced}
+                        time: {type: string, format: date-time, description: "When it was replaced, or last renewed: it is kept for 30 days from then"}
                   next: {type: string}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/replaced/{id}:

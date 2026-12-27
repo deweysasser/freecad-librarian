@@ -66,7 +66,7 @@ func (*AccountList) Run(ctx context.Context, parent *Account) error {
 		return err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "FOLDER\tNAME\tSTATE\tLAST SIGN-IN\tISSUER\tSUBJECT")
+	_, _ = fmt.Fprintln(w, "FOLDER\tNAME\tSTATE\tLAST SIGN-IN\tISSUER\tSUBJECT\tID")
 	for _, a := range accounts {
 		state, last := "active", "never"
 		if a.ReadOnly {
@@ -78,7 +78,7 @@ func (*AccountList) Run(ctx context.Context, parent *Account) error {
 		if !a.LastSignIn.IsZero() {
 			last = a.LastSignIn.Format(time.DateTime)
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", a.Dir, a.Name, state, last, a.Issuer, a.Subject)
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.Dir, a.Name, state, last, a.Issuer, a.Subject, a.ID)
 	}
 	return w.Flush()
 }

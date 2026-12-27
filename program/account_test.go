@@ -47,7 +47,7 @@ func TestAccountCommands(t *testing.T) {
 
 	out, err := run(t, "account", "list", "--data", data)
 	require.NoError(t, err)
-	assert.Regexp(t, `ann +Ann B +.*https://id\.example +sub-1`, out)
+	assert.Regexp(t, `ann +Ann B +.*https://id\.example +sub-1 +`+a.ID, out, "the ID is what the log and the metrics have")
 	assert.NotContains(t, out, "disabled")
 
 	key := [32]byte{1}
