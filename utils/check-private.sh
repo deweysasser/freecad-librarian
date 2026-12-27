@@ -125,6 +125,7 @@ fi
 
 # A tag is published whole, and so is a tag it points to.
 for r in "${revs[@]}"; do
+	case $r in ^* | -*) continue ;; esac # what is left out, or an option of git rev-list
 	o=$(git rev-parse --verify --quiet "$r" || true)
 	while [ -n "$o" ] && [ "$(git cat-file -t "$o")" = tag ]; do
 		tag=$(git cat-file tag "$o")

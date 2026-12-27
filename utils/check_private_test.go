@@ -109,7 +109,10 @@ func TestCheckPrivate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRepo(t)
 			require.NoError(t, os.WriteFile(filepath.Join(r.dir, ".check-private-allow"), []byte("paddle\n"), 0o644))
-			refused(t, r, "add it:", r.commit("add it", files))
+			c := r.commit("add it", files)
+			refused(t, r, "add it:", c)
+			ok, out := r.check("", c, "^"+c+"~")
+			assert.False(t, ok, "with what is left out given too: %s", out)
 		})
 	}
 	t.Run("the message and the author", func(t *testing.T) {
