@@ -1429,7 +1429,7 @@ function tests() {
     const look = async () => {
       await sendIt().click();
       await sees('#e-body', 'It may have arrived in Bambuddy all the same, so look there before you send it again.');
-      assert.equal(await sendIt().isEnabled(), true);
+      await until(() => sendIt().isEnabled()); // once it knows again what is in Bambuddy
     };
     // The answer that it has begun does not arrive.
     await page.route('**/3mf', r => r.request().method() === 'POST' ? r.abort() : r.fallback());
@@ -1546,8 +1546,15 @@ function tests() {
     await sees('#s-list', 'kitchen/Jar v1.FCStd');
     await page.getByRole('button', {name: 'Don’t share'}).click();
     assert.ok(!(await api('designs?tag=public')).total);
+    // Asked again at once: a busy browser can take the keys before it tells the page that the window has closed.
     await page.fill('#d-tag', 'public');
     await page.keyboard.press('Enter');
+    await sees('#s-list', 'kitchen/Jar v1.FCStd');
+    await page.evaluate(() => {
+      document.getElementById('s-no').click();
+      document.getElementById('d-tag').value = 'public';
+      document.getElementById('d-add').requestSubmit();
+    });
     await page.getByRole('button', {name: 'Share with everybody'}).click();
     await sees('.v', 'Others see this');
     await sees('#d-public', 'Everybody who can sign in sees what is marked here');
