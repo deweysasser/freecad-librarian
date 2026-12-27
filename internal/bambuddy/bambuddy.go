@@ -1,0 +1,206 @@
+// Package bambuddy puts files into the library of Bambuddy, which manages 3D printers. It never prints.
+package bambuddy
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// These are for the person whose key it is. None has any of Bambuddy's own words, which only it can
+// vouch for, so all are also fit for a log.
+var (
+	ErrKey    = errors.New("Bambuddy refused the API key")
+	ErrRights = errors.New("Bambuddy does not let this API key manage its library, or not this folder")
+	ErrFolder = errors.New("Bambuddy does not have this folder any more")
+	ErrFailed = errors.New("Bambuddy could not be used")
+)
+
+const (
+	maxAnswer   = 4 << 20
+	listLimit   = 15 * time.Second
+	uploadLimit = 10 * time.Minute // for 500 MB, which Bambuddy also examines before it answers
+)
+
+// Client talks to one Bambuddy, 1.4.1 or later.
+type Client struct {
+	Base  *url.URL
+	HTTP  *http.Client  // nil for the usual one. It is never asked to follow a redirect
+	limit time.Duration // for tests; 0 means those above
+}
+
+// Parse makes a client from the address that people use for Bambuddy in a browser.
+func Parse(address string) (*Client, error) {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("it must be an address like https://bambuddy.example.org, without a name, password or anything after ? or #")
+	}
+	return &Client{Base: u}, nil
+}
+
+// CheckKey refuses what can't be an API key.
+func CheckKey(key string) error {
+	odd := func(c rune) bool { return c <= ' ' || c > '~' }
+	if key == "" || len(key) > 200 || strings.ContainsFunc(key, odd) {
+		return errors.New("this can't be an API key: it has 1 to 200 letters, digits and signs, without spaces")
+	}
+	return nil
+}
+
+// Folder is a place in Bambuddy's library.
+type Folder struct {
+	ID   int
+	Path string // the names from the top, with "/" between them
+}
+
+type folder struct {
+	ID       int      `json:"id"`
+	Name     string   `json:"name"`
+	CanWrite *bool    `json:"can_write"`
+	ReadOnly bool     `json:"external_readonly"`
+	Children []folder `json:"children"`
+}
+
+// Folders lists the folders that the key's owner can add files to, each after the one it is in.
+func (c *Client) Folders(ctx context.Context, key string) ([]Folder, error) {
+	ctx, cancel := context.WithTimeout(ctx, cmp.Or(c.limit, listLimit))
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base.JoinPath("api/v1/library/folders").String(), nil)
+	if err != nil {
+		return nil, ErrFailed
+	}
+	var tree []folder
+	if err := c.do(r, key, &tree); err != nil {
+		return nil, err
+	}
+	var out []Folder
+	var add func(above string, list []folder)
+	add = func(above string, list []folder) {
+		for _, f := range list {
+			if !f.ReadOnly && (f.CanWrite == nil || *f.CanWrite) {
+				out = append(out, Folder{f.ID, above + f.Name})
+			}
+			add(above+f.Name+"/", f.Children)
+		}
+	}
+	add("", tree)
+	return out, nil
+}
+
+// Upload adds a file to the library, in a folder or, with nil, at the top. A file with the same
+// name or content stays as it is. The new one belongs to the key's owner, and its ID is returned.
+func (c *Client) Upload(ctx context.Context, key string, folder *int, name string, data io.Reader, size int64) (id int, err error) {
+	ctx, cancel := context.WithTimeout(ctx, cmp.Or(c.limit, uploadLimit))
+	defer cancel()
+	target := c.Base.JoinPath("api/v1/library/files")
+	if folder != nil {
+		target.RawQuery = url.Values{"folder_id": {strconv.Itoa(*folder)}}.Encode()
+	}
+	// The form around the file, so that the file itself need not be in memory.
+	var form bytes.Buffer
+	w := multipart.NewWriter(&form)
+	if _, err := w.CreateFormFile("file", accepted(name)); err != nil {
+		return 0, ErrFailed
+	}
+	begin := form.Len()
+	if err := w.Close(); err != nil {
+		return 0, ErrFailed
+	}
+	b := form.Bytes()
+	body := io.MultiReader(bytes.NewReader(b[:begin]), io.LimitReader(data, size), bytes.NewReader(b[begin:]))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), body)
+	if err != nil {
+		return 0, ErrFailed
+	}
+	r.ContentLength = int64(len(b)) + size
+	r.Header.Set("Content-Type", w.FormDataContentType())
+	var saved struct {
+		ID int `json:"id"`
+	}
+	err = c.do(r, key, &saved)
+	switch {
+	case errors.Is(err, errNotFound) && folder != nil:
+		return 0, ErrFolder
+	case err != nil:
+		return 0, err
+	case saved.ID == 0:
+		return 0, fmt.Errorf("%w: its answer makes no sense", ErrFailed)
+	}
+	return saved.ID, nil
+}
+
+// accepted replaces what Bambuddy refuses in a name, because SD cards can't have it.
+func accepted(name string) string {
+	return strings.Map(func(c rune) rune {
+		if c < ' ' || strings.ContainsRune(`<>:"/\|?*`, c) {
+			return '_'
+		}
+		return c
+	}, name)
+}
+
+var errNotFound = fmt.Errorf("%w: it answered 404. Is its address right?", ErrFailed)
+
+// do sends a request and reads the answer into v. Its errors say nothing that came from Bambuddy.
+func (c *Client) do(r *http.Request, key string, v any) error {
+	r.Header.Set("X-API-Key", key)
+	client := http.Client{}
+	if c.HTTP != nil {
+		client = *c.HTTP
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(r)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrFailed, reason(err))
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return ErrKey
+	case resp.StatusCode == http.StatusForbidden:
+		return ErrRights
+	case resp.StatusCode == http.StatusNotFound:
+		return errNotFound
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return fmt.Errorf("%w: it sends requests on to another address, which is not followed", ErrFailed)
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		return fmt.Errorf("%w: it answered %d", ErrFailed, resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrFailed, reason(err))
+	}
+	if len(b) > maxAnswer || json.Unmarshal(b, v) != nil {
+		return fmt.Errorf("%w: its answer makes no sense", ErrFailed)
+	}
+	return nil
+}
+
+// reason describes an error without its own text, which can quote the answer.
+func reason(err error) string {
+	var dial *net.OpError
+	var certificate *tls.CertificateVerificationError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "it was given up"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "it took too long"
+	case errors.As(err, &certificate):
+		return "its certificate can't be verified"
+	case errors.As(err, &dial) && dial.Op == "dial":
+		return "it can't be reached"
+	}
+	return "the connection broke off"
+}

@@ -1,0 +1,186 @@
+package bambuddy
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const key = "bb_secret-key"
+
+// fake is as much of Bambuddy 1.4.1 as is used here.
+type fake struct {
+	status int    // if not 0, it refuses everything with this
+	answer string // if not "", all that it answers
+
+	folder, name, content string // of the last upload
+	length                int64
+	requests              int
+}
+
+func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.requests++
+	reply := func(status int, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+	switch {
+	case f.status != 0:
+		w.Header().Set("Location", "/elsewhere")
+		reply(f.status, `{"detail":"SECRET of Bambuddy"}`)
+	case r.Header.Get("X-API-Key") != key:
+		reply(401, `{"detail":"Invalid API key"}`)
+	case f.answer != "":
+		reply(200, f.answer)
+	case r.Method == "GET" && r.URL.Path == "/base/api/v1/library/folders":
+		reply(200, `[{"id":3,"name":"Parts","parent_id":null,"can_write":true,"children":[{"id":7,"name":"Lids","can_write":true,"children":[]},
+			{"id":8,"name":"Not mine","can_write":false,"children":[]}]},{"id":4,"name":"Disk","can_write":true,"external_readonly":true},{"id":5,"name":"Old version"}]`)
+	case r.Method == "POST" && r.URL.Path == "/base/api/v1/library/files":
+		f.length = r.ContentLength
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			reply(422, `{"detail":"no file"}`)
+			return
+		}
+		b, _ := io.ReadAll(file)
+		f.folder, f.name, f.content = r.URL.RawQuery, header.Filename, string(b)
+		if f.folder == "folder_id=99" {
+			reply(404, `{"detail":"Folder not found"}`)
+			return
+		}
+		reply(200, `{"id":42,"filename":"x","metadata":{}}`)
+	default:
+		reply(404, `{"detail":"Not Found"}`)
+	}
+}
+
+func start(t *testing.T, h http.Handler) *Client {
+	s := httptest.NewServer(h)
+	t.Cleanup(s.Close)
+	base, err := url.Parse(s.URL + "/base")
+	require.NoError(t, err)
+	return &Client{Base: base}
+}
+
+func upload(c *Client, key string, folder *int, name string) (int, error) {
+	return c.Upload(context.Background(), key, folder, name, strings.NewReader("PK content"), 10)
+}
+
+func TestUpload(t *testing.T) {
+	f := &fake{}
+	c := start(t, f)
+	id, err := upload(c, key, nil, `Tür "1".3mf`)
+	require.NoError(t, err)
+	assert.Equal(t, 42, id)
+	assert.Equal(t, fake{name: "Tür _1_.3mf", content: "PK content", length: f.length, requests: 1}, *f, "Bambuddy takes no such name")
+	assert.Positive(t, f.length, "not in chunks")
+	folder := 7
+	_, err = upload(c, key, &folder, "a<b>c:d/e\\f|g?h*i\n.3mf")
+	require.NoError(t, err)
+	assert.Equal(t, "folder_id=7", f.folder)
+	assert.Equal(t, "a_b_c_d_e_f_g_h_i_.3mf", f.name)
+	folder = 99
+	_, err = upload(c, key, &folder, "x.3mf")
+	assert.ErrorIs(t, err, ErrFolder)
+}
+
+func TestFolders(t *testing.T) {
+	c := start(t, &fake{})
+	folders, err := c.Folders(t.Context(), key)
+	require.NoError(t, err)
+	assert.Equal(t, []Folder{{3, "Parts"}, {7, "Parts/Lids"}, {5, "Old version"}}, folders)
+}
+
+func TestRefusals(t *testing.T) {
+	for status, want := range map[int]error{401: ErrKey, 403: ErrRights, 301: ErrFailed, 302: ErrFailed, 307: ErrFailed, 308: ErrFailed, 404: ErrFailed, 413: ErrFailed, 500: ErrFailed} {
+		f := &fake{status: status}
+		c := start(t, f)
+		_, err := upload(c, key, nil, "x.3mf")
+		_, err2 := c.Folders(t.Context(), key)
+		for _, err := range []error{err, err2} {
+			assert.ErrorIs(t, err, want, status)
+			assert.NotContains(t, err.Error(), "SECRET")
+			assert.NotContains(t, err.Error(), key)
+		}
+		assert.Equal(t, 2, f.requests, "it does not follow or repeat: %d", status)
+	}
+	c := start(t, &fake{})
+	_, err := upload(c, "bb_wrong", nil, "x.3mf")
+	assert.ErrorIs(t, err, ErrKey)
+}
+
+func TestOddAnswers(t *testing.T) {
+	for name, answer := range map[string]string{
+		"no JSON":   "SECRET <html>",
+		"no id":     `{"SECRET":1}`,
+		"too large": `{"id":1,"x":"` + strings.Repeat("SECRET", maxAnswer/6) + `"}`,
+		"deep":      strings.Repeat(`[{"id":1,"name":"SECRET","children":`, 20000),
+	} {
+		c := start(t, &fake{answer: answer})
+		_, err := upload(c, key, nil, "x.3mf")
+		_, err2 := c.Folders(t.Context(), key)
+		for _, err := range []error{err, err2} {
+			assert.ErrorIs(t, err, ErrFailed, name)
+			assert.NotContains(t, err.Error(), "SECRET", name)
+		}
+	}
+	// What is no HTTP at all is quoted by Go's own error.
+	c := start(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		_, _ = io.WriteString(conn, "SECRET\r\n\r\n")
+		_ = conn.Close()
+	}))
+	_, err := c.Folders(t.Context(), key)
+	assert.ErrorIs(t, err, ErrFailed)
+	assert.NotContains(t, err.Error(), "SECRET")
+}
+
+func TestSilence(t *testing.T) {
+	stop := make(chan struct{})
+	c := start(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-stop
+	}))
+	defer close(stop)
+	c.limit = 50 * time.Millisecond
+	begin := time.Now()
+	_, err := upload(c, key, nil, "x.3mf")
+	assert.ErrorIs(t, err, ErrFailed)
+	_, err = c.Folders(t.Context(), key)
+	assert.ErrorIs(t, err, ErrFailed)
+	assert.Less(t, time.Since(begin), 5*time.Second)
+}
+
+func TestShortFile(t *testing.T) {
+	c := start(t, &fake{})
+	_, err := c.Upload(t.Context(), key, nil, "x.3mf", bytes.NewReader(nil), 10)
+	assert.ErrorIs(t, err, ErrFailed)
+}
+
+func TestParse(t *testing.T) {
+	c, err := Parse("https://prints.example.org/base/")
+	require.NoError(t, err)
+	assert.Equal(t, "https://prints.example.org/base/api/v1/x", c.Base.JoinPath("api/v1/x").String())
+	for _, bad := range []string{"", "prints.example.org", "ftp://x", "http://", "http://ann:SECRET@x", "http://x/?a=SECRET", "http://x/#a", "http://x:SECRET/", "%"} {
+		_, err := Parse(bad)
+		require.Error(t, err, bad)
+		assert.NotContains(t, err.Error(), "SECRET")
+	}
+}
+
+func TestCheckKey(t *testing.T) {
+	assert.NoError(t, CheckKey(key))
+	for _, bad := range []string{"", "a b", "a\nb", "ü", strings.Repeat("x", 201)} {
+		assert.Error(t, CheckKey(bad), bad)
+	}
+}
