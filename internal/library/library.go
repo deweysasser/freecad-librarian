@@ -59,7 +59,7 @@ type Library struct {
 	deaf      bool                 // to events
 	reading   func(path string)    // called while a file is open to be read
 	replacing func()               // called before each store.Replace
-	swapping  func(moment string)  // called "before" an upload is swapped in, and before that is undone
+	swapping  func(moment string)  // called "before" an upload is swapped in, before that is undone, and when the place is "empty" then
 	syncing   func(*os.File) error // instead of (*os.File).Sync, for a folder that got a file
 
 	mu        sync.Mutex

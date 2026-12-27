@@ -209,6 +209,20 @@ func TestWriteDuringTheSwap(t *testing.T) {
 		}
 	})
 	assert.Equal(t, "theirs", l.content("Jar v1.FCStd"))
+
+	// Again, but something new is there before theirs is back.
+	l = start(func(l *lib, moment string) {
+		switch moment {
+		case "before":
+			save(l, "theirs")
+		case "undo":
+			l.remove("Jar v1.FCStd")
+		case "empty":
+			save(l, "newest")
+		}
+	})
+	assert.Equal(t, "newest", l.content("Jar v1.FCStd"))
+	assert.Equal(t, []string{"Jar v1.FCStd=theirs"}, l.replaced())
 }
 
 // theirsAfter saves the file between the check and the swap.
@@ -292,6 +306,27 @@ func TestSwapThatCannotBeUndone(t *testing.T) {
 	kind, _ := kindOf(files[1])
 	assert.Equal(t, store.KindConflict, kind)
 	assert.Equal(t, "theirs", l.content(files[1]))
+
+	// Nothing works at all. Then the next look at the folder deals with it.
+	l = newUploads(t)
+	l.write("Jar v1.FCStd", "old")
+	kept2 := filepath.Join(l.ReplacedDir, l.ann.ID)
+	l.swapping = theirsAfter(l, func() {
+		require.NoError(t, os.Chmod(l.dir, 0o555))
+		require.NoError(t, os.Chmod(kept2, 0o500))
+	})
+	_, err = l.upload("Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
+	require.NoError(t, os.Chmod(l.dir, 0o755))
+	require.NoError(t, os.Chmod(kept2, 0o700))
+	assert.ErrorIs(t, err, syscall.EACCES)
+	assert.Len(t, l.files(), 2)
+	l.f.account.ReadOnly = true
+	l.after(48 * time.Hour)
+	assert.Len(t, l.files(), 2, "nothing is changed in a read-only folder")
+	l.f.account.ReadOnly = false
+	l.after(0)
+	assert.Equal(t, []string{"Jar v1.FCStd"}, l.files())
+	assert.Contains(t, l.replaced(), "Jar v1.FCStd=theirs")
 }
 
 // What a crash leaves in the folder is dealt with at the next start.

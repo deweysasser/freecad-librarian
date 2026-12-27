@@ -393,6 +393,7 @@ func (u *upload) undo(ctx context.Context, p, name string) error {
 	err := u.rename(u.home, name, unix.RENAME_EXCHANGE)
 	switch {
 	case errors.Is(err, fs.ErrNotExist): // the upload was removed there
+		u.l.swap("empty")
 		if err = u.rename(u.home, name, unix.RENAME_NOREPLACE); err == nil {
 			return ErrChanged
 		}
