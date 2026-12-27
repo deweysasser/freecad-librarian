@@ -331,12 +331,12 @@ function tests() {
     await page.click('#open-upload');
     assert.equal(await page.getAttribute('#u-folder', 'autocapitalize'), 'off'); // or a phone would write “Kitchen”
     await page.fill('#u-folder', 'KITCHEN');
-    await choose(['Ladle.FCStd', 'box 9 1 1']);
+    await choose(['Whisk.FCStd', 'box 9 1 1']);
     await page.click('#u-start');
-    await sees('#u-list', 'kitchen/Ladle.FCStd');
+    await sees('#u-list', 'kitchen/Whisk.FCStd');
     await sees('#u-list', 'Saved.');
-    assert.ok(fs.existsSync(path.join(library, 'ann/kitchen/Ladle.FCStd')) && !fs.existsSync(path.join(library, 'ann/KITCHEN')));
-    fs.rmSync(path.join(library, 'ann/kitchen/Ladle.FCStd'));
+    assert.ok(fs.existsSync(path.join(library, 'ann/kitchen/Whisk.FCStd')) && !fs.existsSync(path.join(library, 'ann/KITCHEN')));
+    fs.rmSync(path.join(library, 'ann/kitchen/Whisk.FCStd'));
   });
 
   test('a taken name is never overwritten by itself', async () => {
