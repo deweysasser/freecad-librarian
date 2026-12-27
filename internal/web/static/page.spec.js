@@ -350,6 +350,17 @@ function tests() {
     await sees('#t-text', '10.0 × 20.0 × 30.0 mm');
     await page.locator('#d-tag').focus();
     await page.keyboard.type('half a t');
+    // The page scrolls to the 3D view smoothly. That must be over, or it goes on after this.
+    await page.evaluate(() => new Promise(ok => {
+      const design = document.querySelector('#design');
+      let last = -1, still = 0;
+      const look = () => {
+        still = design.scrollTop === last ? still + 1 : 0;
+        last = design.scrollTop;
+        still > 30 ? ok() : requestAnimationFrame(look);
+      };
+      look();
+    }));
     await page.evaluate(() => { document.querySelector('#design').scrollTop = 90; });
     put('ann/kitchen/Jar v3.FCStd', 'box 12 24 36');
     await page.getByRole('button', {name: 'Show v3 in 3D'}).waitFor({timeout: 40_000});
