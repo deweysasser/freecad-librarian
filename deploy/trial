@@ -1,0 +1,36 @@
+#!/bin/bash
+# deploy/trial start|stop: the converter's socket for trying things out, as units of your own user that call the files
+# in this folder. They are gone after "stop", and at the latest when you log out of the last session or the machine
+# restarts. NAME in the environment gives the units another name, and IMAGE another image for the converter.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+name=${NAME:-freecad-convert}
+image=${IMAGE:-localhost/freecad-librarian-converter}
+run=${XDG_RUNTIME_DIR:?this needs a session of your own, with systemd}
+units=$run/systemd/user
+
+case ${1:-} in
+start)
+	for f in "$units" "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" /etc/systemd/user; do
+		[ ! -e "$f/$name.socket" ] || { echo "$f/$name.socket is there already" >&2; exit 1; }
+	done
+	mkdir -p "$units"
+	sed "s|freecad-convert|$name|g" "$here/freecad-convert.socket" > "$units/$name.socket"
+	sed "s|freecad-convert-|$name-|g; s|localhost/freecad-librarian-converter\$|$image|; s|/usr/local/lib/freecad-librarian|$here|" \
+		"$here/freecad-convert@.service" > "$units/$name@.service"
+	systemctl --user daemon-reload
+	systemctl --user start "$name.socket"
+	echo "$run/$name/convert.sock"
+	;;
+stop)
+	[ -e "$units/$name.socket" ] || { echo "$units/$name.socket is not there" >&2; exit 1; }
+	systemctl --user stop "$name.socket" "$name@*.service"
+	rm "$units/$name.socket" "$units/$name@.service"
+	rmdir "$run/$name"
+	systemctl --user daemon-reload
+	;;
+*)
+	echo "usage: $0 start|stop" >&2
+	exit 2
+	;;
+esac

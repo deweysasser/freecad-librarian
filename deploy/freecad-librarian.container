@@ -1,0 +1,32 @@
+# The server, as a quadlet for rootless podman: docs/deploying.md says where it goes and what else it needs.
+[Unit]
+Description=freecad-librarian
+Wants=freecad-convert.socket
+After=freecad-convert.socket
+
+[Container]
+Image=localhost/freecad-librarian
+ContainerName=freecad-librarian
+# The user who runs podman, inside the container too: the files, the database and the socket are theirs.
+UserNS=keep-id
+User=%U
+Group=%G
+ReadOnly=true
+PodmanArgs=--read-only-tmpfs=false
+DropCapability=all
+NoNewPrivileges=true
+# The addresses, on this machine only. The first is for the reverse proxy, the second for Prometheus.
+PublishPort=127.0.0.1:8080:8080
+PublishPort=127.0.0.1:9090:9090
+EnvironmentFile=%h/.config/freecad-librarian/server.env
+Volume=%h/freecad-librarian/data:/data
+Volume=%h/freecad-librarian/library:/library
+Volume=%h/.config/freecad-librarian/accounts.yaml:/accounts.yaml:ro
+# The folder and not the socket in it, which is another one after each restart of its unit.
+Volume=%t/freecad-convert:/run/freecad-convert
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
