@@ -10,7 +10,9 @@ StandardInput=socket
 StandardOutput=socket
 StandardError=journal
 RuntimeMaxSec=45min
-# until-hangup returns when the server has closed the connection. What podman leaves behind, ExecStopPost removes.
+# until-hangup returns when the server has closed the connection. What podman leaves behind, ExecStopPost removes:
+# by name, as podman may be killed before it has written an ID anywhere, and with its output thrown away, as that
+# would go to the closed connection and end podman before it is done.
 KillSignal=SIGKILL
 # At its usual log level, podman's helper writes a line for every retry on a full pipe, thousands for a large design.
 # Without --log-driver=none, podman would copy every reply to the journal. Without "-a stdin -a stdout", whatever
@@ -18,9 +20,9 @@ KillSignal=SIGKILL
 # Without --read-only-tmpfs=false, /run, /var/tmp and /dev/shm would be writable.
 ExecStart=/usr/local/lib/freecad-librarian/until-hangup \
     /usr/bin/podman --log-level=error run --rm -i -a stdin -a stdout --pull=never \
-    --cidfile=%t/freecad-convert-%i.cid --log-driver=none \
+    --name=freecad-convert-%i --log-driver=none \
     --network=none --read-only --read-only-tmpfs=false --tmpfs /tmp:rw,size=2g,mode=1777 \
     --cap-drop=ALL --security-opt=no-new-privileges \
     --memory=4g --memory-swap=4g --cpus=2 --pids-limit=256 --timeout=2700 \
     localhost/freecad-librarian-converter
-ExecStopPost=/usr/bin/podman rm --force --ignore --time=0 --cidfile=%t/freecad-convert-%i.cid
+ExecStopPost=/bin/sh -c 'exec /usr/bin/podman rm --force --ignore --time=0 freecad-convert-%i >/dev/null'

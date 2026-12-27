@@ -4,12 +4,14 @@
 Description=FreeCAD converter
 
 [Socket]
-ListenStream=%t/freecad-convert.sock
+# In a folder of its own, which is all that the server's container gets to see of the host's /run.
+ListenStream=%t/freecad-convert/convert.sock
 Accept=yes
 # The server uses two at a time. The others are for containers that are still being removed: they count
 # too, and systemd closes a connection over the limit at once, which would fail the whole batch.
 MaxConnections=4
 SocketMode=0660
+RemoveOnStop=yes
 
 [Install]
 WantedBy=sockets.target

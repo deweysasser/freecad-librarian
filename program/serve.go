@@ -32,7 +32,7 @@ type Serve struct {
 	Listen        NotBlank `env:"FCL_LISTEN" default:"127.0.0.1:8080" help:"Address to serve on. Put a reverse proxy with https in front"`
 	Data          Dir      `env:"FCL_DATA" required:"" help:"Folder for the database, the cache and files that uploads have replaced. Back up the database and 'replaced'"`
 	Library       Dir      `env:"FCL_LIBRARY" required:"" help:"Folder with everyone's folders"`
-	Converter     string   `env:"FCL_CONVERTER" default:"/run/freecad-convert.sock" help:"Unix socket that starts a converter for each connection, or 'exec:' and a command that runs one, split at spaces. A podman run needs --log-driver=none -a stdin -a stdout, or every result is copied to the journal"`
+	Converter     string   `env:"FCL_CONVERTER" default:"/run/freecad-convert/convert.sock" help:"Unix socket that starts a converter for each connection, or 'exec:' and a command that runs one, split at spaces. A podman run needs --log-driver=none -a stdin -a stdout, or every result is copied to the journal"`
 	MetricsListen string   `env:"FCL_METRICS_LISTEN" help:"Address for /metrics, for Prometheus. It asks nobody to sign in. Without this there are no metrics"`
 
 	BambuddyURL string `name:"bambuddy-url" env:"FCL_BAMBUDDY_URL" help:"Address of the Bambuddy that people can send 3MF files to. It also needs LIBRARIAN_KEY in the environment, 32 bytes in base64, to protect their Bambuddy keys in the database"`

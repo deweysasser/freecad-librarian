@@ -1,23 +1,24 @@
 #!/bin/bash
 # Test the converter as it runs in production: through the units in deploy/, here as temporary user units.
 # Hostile stand-ins for job.py, and for worker.py, check that the container holds them.
-# Needs podman, systemd and the image from "make image-converter".
+# Needs podman, systemd and the image from "make image-converter", or another: converter/test_converter.sh [IMAGE]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-image=localhost/freecad-librarian-converter
+image=${1:-localhost/freecad-librarian-converter}
 name=fcl-test-$$
 run=${XDG_RUNTIME_DIR:?}
 units=$run/systemd/user
 work=$(mktemp -d)
 
 cleanup() {
-	for v in real hostile stubborn limited; do
+	for v in real hostile stubborn limited hasty; do
 		systemctl --user stop "$name-$v.socket" "$name-$v@*.service" 2>/dev/null || true
-		rm -f "${units:?}/${name:?}-$v.socket" "${units:?}/${name:?}-$v@.service" "${run:?}/${name:?}-$v.sock"
+		rm -f "${units:?}/${name:?}-$v.socket" "${units:?}/${name:?}-$v@.service"
+		[ ! -d "${run:?}/${name:?}-$v" ] || rmdir "$run/$name-$v"
 	done
 	systemctl --user daemon-reload
 	podman rmi --force --ignore "$name-hostile" "$name-stubborn" >/dev/null 2>&1 || true
-	rm -f "${work:?}/job.py" "${work:?}/worker.py" "${work:?}/Test.FCStd"
+	rm -f "${work:?}/job.py" "${work:?}/worker.py" "${work:?}/Test.FCStd" "${work:?}/until-hangup"
 	rmdir "$work"
 }
 trap cleanup EXIT
@@ -25,7 +26,7 @@ trap cleanup EXIT
 # install VARIANT IMAGE [SED EXPRESSION]: the units of deploy/ under another name.
 install() {
 	sed "s|freecad-convert|$name-$1|g; ${3:-}" "$here/../deploy/freecad-convert.socket" > "$units/$name-$1.socket"
-	sed "s|freecad-convert-|$name-$1-|g; s|$image|$2|; s|/usr/local/lib/freecad-librarian|$here/../deploy|; ${3:-}" "$here/../deploy/freecad-convert@.service" > "$units/$name-$1@.service"
+	sed "s|freecad-convert-|$name-$1-|g; s|localhost/freecad-librarian-converter\$|$2|; s|/usr/local/lib/freecad-librarian|$here/../deploy|; ${3:-}" "$here/../deploy/freecad-convert@.service" > "$units/$name-$1@.service"
 	grep -q "$2\$" "$units/$name-$1@.service"
 	systemctl --user daemon-reload
 	systemctl --user start "$name-$1.socket"
@@ -189,6 +190,10 @@ install real "$image"
 install hostile "localhost/$name-hostile"
 install stubborn "localhost/$name-stubborn"
 install limited "localhost/$name-stubborn" 's|RuntimeMaxSec=.*|RuntimeMaxSec=5|'
+# This one leaves podman no time after a hang-up, as on a machine that is too busy to start a container in 2 seconds.
+sed 's|^GRACE = .*|GRACE = 0|' "$here/../deploy/until-hangup" > "$work/until-hangup"
+chmod +x "$work/until-hangup"
+install hasty "localhost/$name-stubborn" "s|^ExecStart=.*|ExecStart=$work/until-hangup \\\\|"
 
 # A design with a body in a group that is moved, a hidden body, a link, and a solid made of two others.
 podman run --rm -i --network=none --log-driver=none --entrypoint sh "$image" \
@@ -231,7 +236,7 @@ class Converter:
     def __init__(self, variant):
         self.s = socket.socket(socket.AF_UNIX)
         self.s.settimeout(60)
-        self.s.connect(f'{prefix}-{variant}.sock')
+        self.s.connect(f'{prefix}-{variant}/convert.sock')
         self.f = self.s.makefile('rb')
 
     def send(self, op, data=b'', path='a/Test.FCStd', bodies=()):
@@ -361,11 +366,31 @@ wait('another runs', lambda: len(containers()), 1, 4)
 wait('and is killed at the time limit, though the connection is open', containers, [], 12)
 c.close()
 
+# Hanging up at any moment of a container's start leaves nothing of it. Podman lists what it did not finish only with --external.
+def left():
+    out = subprocess.run(['podman', 'ps', '-a', '--external', '--format', '{{.Names}} {{.Image}}'], capture_output=True, text=True, check=True).stdout
+    return [x for x in out.splitlines() if name in x]
+
+
+def at_work():
+    return subprocess.run(['systemctl', '--user', 'list-units', '--plain', '--no-legend', f'{name}-hasty@*'],
+                          capture_output=True, text=True, check=True).stdout.count('.service')
+
+
+for i in range(40):
+    c = Converter('hasty')
+    time.sleep(i % 20 * 0.03)
+    c.close()
+    while at_work() > 2:  # or systemd would refuse the next
+        time.sleep(0.05)
+wait('all units end after an early hang-up', at_work, 0, 20)
+equal('and no container is left', left(), [])
+
 subprocess.run(['systemd-cat', 'echo', 'fcl-test-shout from the test'], check=True)
 time.sleep(2)
 heard = subprocess.run(['journalctl', '-q', '-o', 'cat', '--since', started, '-g', '^fcl-test-shout'], capture_output=True, text=True)
 equal('only the test itself reached the journal', heard.stdout.splitlines(), ['fcl-test-shout from the test'])
 EOF
-left=$(find "$run" -maxdepth 1 -name "$name*.cid")
+left=$(podman ps -a --external --format '{{.Names}} {{.Image}}' | grep "$name" || true)
 [ -z "$left" ] || { echo "FAIL left behind: $left"; exit 1; }
 echo PASS
