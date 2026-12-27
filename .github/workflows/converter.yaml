@@ -2,6 +2,7 @@
 name: Converter
 
 on:
+  workflow_dispatch: # to publish it again, such as for a new repository, where the paths above didn't start it
   push:
     branches: ["**"]
     paths:
@@ -33,7 +34,7 @@ jobs:
       - name: Build and test
         run: make test-converter
 
-  # A job of its own, so that nothing of the test has the right to publish. release.yml gives the image its version.
+  # A job of its own, so that nothing of the test has the right to publish. release.yml gives the image its version, and main.yaml the tag "main".
   publish:
     name: Publish it under the commit that last changed it
     needs: test

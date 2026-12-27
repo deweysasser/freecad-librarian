@@ -1,0 +1,72 @@
+# Publishes both images as "main" once everything that checks a commit of main has passed. It runs when Build or
+# Converter ends there, as either may end last. A release is still made by a tag: see release.yml.
+name: Main
+
+on:
+  workflow_run:
+    workflows: [Build, Converter]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-images
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish both images as main
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      GH_TOKEN: ${{ github.token }}
+      TOKEN: ${{ github.token }}
+      REGISTRY_AUTH_FILE: ${{ runner.temp }}/auth.json
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      # Nothing is published for a commit that isn't main any more, or that Build hasn't passed, or whose converter
+      # isn't published yet. Converter ends later in that case, and this runs again then.
+      - name: Decide
+        id: decide
+        run: |
+          say() { echo "$1"; echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          [[ $tip == "$SHA" ]] || say "main is $tip now, not $SHA"
+          built=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yaml/runs?head_sha=$SHA&event=push" \
+            --jq '[.workflow_runs[] | select(.head_branch == "main" and .conclusion == "success")] | length')
+          [[ $built -gt 0 ]] || say "Build has not passed for $SHA"
+          converter="docker://ghcr.io/${GITHUB_REPOSITORY,,}-converter:$(git log -1 --format=%H -- converter)"
+          skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          skopeo inspect --raw "$converter" > /dev/null || say "$converter is not published yet"
+          echo "converter=$converter" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build and start the server's image
+        if: steps.decide.outputs.publish == 'true'
+        run: make test-image
+
+      - name: Push both as main
+        if: steps.decide.outputs.publish == 'true'
+        env:
+          CONVERTER: ${{ steps.decide.outputs.converter }}
+        run: |
+          server="docker://ghcr.io/${GITHUB_REPOSITORY,,}"
+          skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          skopeo copy "$CONVERTER" "$server-converter:main"
+          podman push localhost/freecad-librarian "$server:main"

@@ -66,6 +66,9 @@ systemd), in a checkout of this repo.
        podman tag ghcr.io/OWNER/freecad-librarian:VERSION localhost/freecad-librarian
        podman tag ghcr.io/OWNER/freecad-librarian-converter:VERSION localhost/freecad-librarian-converter
 
+   To follow main instead of releases, use `main` as the VERSION. Both are published under it together, once
+   every check of that commit has passed.
+
    See whether the converter works, before the server uses it, on a small folder of designs:
 
        make
