@@ -429,9 +429,21 @@ func (f *follower) wait(now time.Time) time.Duration {
 
 // read gives the entries for the index. It reads the files that are new or have changed, once
 // they are still. unread counts those that it can't.
+//
+// While a version is not still, the other new and changed files in its folder wait with it. They may be made from it,
+// and what is new to a public design is shared, before it is known whether others may see the version.
 func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (entries []store.Entry, unread int, err error) {
+	busy := map[string]bool{} // folders
+	for p := range f.since {
+		if kind, _ := kindOf(path.Base(p)); unseeable(p, kind) {
+			busy[path.Dir(p)] = true
+		}
+	}
 	for p, is := range f.seen {
 		_, moving := f.since[p]
+		if kind, _ := kindOf(path.Base(p)); busy[path.Dir(p)] && !unseeable(p, kind) {
+			moving = true
+		}
 		was, known := f.known[p]
 		unreadable := false
 		if !moving && (!known || was.reread || !was.stat.same(is)) {

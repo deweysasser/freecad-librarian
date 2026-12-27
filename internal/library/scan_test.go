@@ -812,3 +812,30 @@ func TestKnownVersionThatCanNoLongerBeRead(t *testing.T) {
 		})
 	}
 }
+
+// What is new beside a version that never becomes still waits for it, so that it can't be shared before the version is known.
+func TestExportsWaitForTheirVersion(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar v1.FCStd", "1")
+	l.write("Jar v1-Lid.stl", "lid")
+	l.write("Other/Pot.stl", "pot")
+	l.settle()
+	l.write("Jar v2.FCStd", "")
+	l.write("Jar v1-Lid.stl", "lid, changed")
+	l.write("Jar v2-Lid.stl", "new lid")
+	l.write("Other/Pot.stl", "pot, changed")
+	for i := range 70 {
+		l.write("Jar v2.FCStd", strings.Repeat("x", i))
+		l.after(time.Second)
+	}
+	e := l.entries()
+	assert.NotContains(t, e, "Jar v2.FCStd")
+	assert.NotContains(t, e, "Jar v2-Lid.stl")
+	assert.Equal(t, sha("lid"), e["Jar v1-Lid.stl"].SHA256, "as it was")
+	assert.Equal(t, sha("pot, changed"), e["Other/Pot.stl"].SHA256, "another folder does not wait")
+	l.settle()
+	e = l.entries()
+	assert.Contains(t, e, "Jar v2.FCStd")
+	assert.Contains(t, e, "Jar v2-Lid.stl")
+	assert.Equal(t, sha("lid, changed"), e["Jar v1-Lid.stl"].SHA256)
+}
