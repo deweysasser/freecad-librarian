@@ -121,7 +121,7 @@ func TestExamplesInAPIDocument(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
 
-	for _, want := range []string{"\tkitchen\tSpoon\t", "\tkitchen\tHook\t", `["size/small"]`, `["public","size/small"]`, "kitchen/Salt Jar v2.FCStd\n", "412 changed\n", "Body001\tLid"} {
+	for _, want := range []string{"\tkitchen\tLadle\t", "\tkitchen\tHook\t", `["size/small"]`, `["public","size/small"]`, "kitchen/Salt Jar v2.FCStd\n", "412 changed\n", "Body001\tLid"} {
 		assert.Contains(t, string(out), want)
 	}
 	read := func(name string) string {

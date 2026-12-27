@@ -214,7 +214,7 @@ Clicking tags narrows the grid (all must match) together with the search, the
 folder and "mine / shared with me". Search covers names, files, notes and tags.
 
 ```
- FreeCAD designs  [search________]  [Recently saved v] [All folders v]  Upload  dewey
+ FreeCAD designs  [search________]  [Recently saved v] [All folders v]  Upload  ann  
  Mine | Shared with me
  rack 14   gridfinity 11   kitchen 9   phone 7   public 5   untagged 160
  +--------+ +--------+ +--------+
@@ -290,27 +290,12 @@ Changing the `public` tag needs a read-and-write token.
   browser also check the origin. Downloads are sent as attachments. Notes are
   shown as plain text.
 
-## Deploying on the server (in `system-administration`, separately)
-
-Pocket ID client, a Tailscale Service, two quadlets, database backup, alert and
-Homepage tile. Two things to settle then:
-
-- **Files.** The Syncthing hub on the server would hold `Printing`, ignoring `.git`,
-  `.claude`, `CLAUDE.md` and `backup`. It must include `3rdParty`, because a
-  design links into it. The app needs write access to files the `syncthing`
-  account owns.
-- **Bambuddy** is also on the server, and a host cannot reach a Tailscale Service it
-  serves itself, so the push needs an agreed route.
-
-Manyfold is removed afterwards, as its own change.
-
 ## Order of work
 
 1. FreeCAD 26.3 in the locked-down converter, over the real files. It passes if at
    least 320 of the prototype's 326 successes convert, and their outer dimensions
-   match to 0.1 mm or 0.1 %, whichever is larger. The prototype's meshes are on
-   a workstation, in `~/snap/freecad/common/gallery-test/mesh`. Record their dimensions,
-   without file names, as test data first. If it fails, stop and reconsider.
+   match to 0.1 mm or 0.1 %, whichever is larger. Record the prototype's
+   dimensions, without file names, as test data first. If it fails, stop and reconsider.
 2. Scanner, versions, thumbnails and pages for one user.
 3. Sign-in, directories per user, tags, `public`.
 4. API, tokens, uploads.

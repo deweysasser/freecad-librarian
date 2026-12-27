@@ -73,7 +73,7 @@ func TestHugeNumbers(t *testing.T) {
 
 func TestNext(t *testing.T) {
 	for stem, want := range map[string]string{
-		"Salt Jar v5":       "Salt Jar v6",
+		"Salt Jar v5":      "Salt Jar v6",
 		"Jar-v5":           "Jar-v6",
 		"Lid v0_4_1":       "Lid v0_4_2",
 		"Balm v4b":         "Balm v5",
