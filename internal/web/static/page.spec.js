@@ -145,6 +145,13 @@ function tests() {
   const idOf = async name => (await api('designs?scope=mine&limit=500')).designs.find(d => d.name === name).id;
   const areShared = async () => (await api('designs?scope=mine&tag=public')).designs.map(d => d.name);
 
+  const folderField = () => page.getByRole('combobox', {name: 'Folder in Bambuddy'});
+  const chooseFolder = async (field, folder) => {
+    await field.click();
+    await field.pressSequentially(folder);
+    await page.getByRole('option', {name: folder, exact: true}).click();
+  };
+
   const cards = () => page.locator('#cards .c b').allTextContents();
   const open = async (name, address = '/?sort=name') => {
     await page.goto(base + address);
@@ -1015,8 +1022,7 @@ function tests() {
     assert.equal(await page.inputValue('#a-bambuddy input'), '');
     assert.ok(!(await page.content()).includes('bb_good'));
     await page.locator('#account [data-close]').click();
-    await page.locator('#export option', {hasText: 'Kitchen/Lids <b>'}).waitFor({state: 'attached'});
-    assert.equal(await sendIt().isEnabled(), true);
+    await until(() => sendIt().isEnabled(), 10);
     await page.keyboard.press('Escape');
     await page.keyboard.press('Escape');
     await page.click('#open-account');
@@ -1033,7 +1039,7 @@ function tests() {
     prints.hold = new Promise(ok => { go = ok; });
     await makeable('Teapot');
     const asked = posts();
-    await page.getByLabel('Folder in Bambuddy').selectOption('Kitchen/Lids <b>');
+    await chooseFolder(folderField(), 'Kitchen/Lids <b>');
     await sees('#e-body', 'If you send the same file again, Bambuddy keeps both copies.');
     await sendIt().dblclick();
     await page.keyboard.down('Enter');
@@ -1042,10 +1048,10 @@ function tests() {
     await page.keyboard.press('Escape');
     await page.getByRole('button', {name: 'Export 3MF'}).click();
     await page.locator('#export .bodies li').first().waitFor();
-    await page.locator('#export option', {hasText: 'Kitchen/Lids'}).waitFor({state: 'attached'});
+    await until(async () => await folderField().inputValue() === '(no folder)');
     assert.equal(await sendIt().isDisabled(), true);
     assert.equal(await download().isDisabled(), true);
-    assert.equal(await page.locator('#export .bodies input:enabled, #export select:enabled').count(), 0); // it is made as chosen before
+    assert.equal(await page.locator('#export .bodies input:enabled, #export [role=combobox]:enabled').count(), 0); // it is made as chosen before
     go();
     await sees('#e-body', '“Teapot v1.3mf” is in Bambuddy now, in the folder “Kitchen/Lids <b>”.');
     assert.equal(await sendIt().isEnabled(), true);
@@ -1061,13 +1067,13 @@ function tests() {
 
   test('the default folder is chosen at first, and never another in its place', async () => {
     await setKey('bb_good');
-    const inAccount = () => page.getByLabel('Default folder'), inExport = () => page.getByLabel('Folder in Bambuddy'), wait = async select => until(() => select().isEnabled(), 10);
-    const chosen = select => select().evaluate(s => s.selectedOptions[0].textContent);
+    const inAccount = () => page.getByRole('combobox', {name: 'Default folder'}), inExport = folderField, wait = async select => until(() => select().isEnabled(), 10);
+    const chosen = field => field().inputValue();
     const setDefault = async folder => {
       await page.goto(base);
       await page.click('#open-account');
       await wait(inAccount);
-      await inAccount().selectOption(folder);
+      await chooseFolder(inAccount(), folder);
       await sees('#a-bambuddy [role=status]', 'The default folder is saved.');
     };
     const again = async () => {
@@ -1091,7 +1097,7 @@ function tests() {
     assert.deepEqual(await send(), ['folder_id=8']);
 
     // Another choice is for one file.
-    await inExport().selectOption('Kitchen');
+    await chooseFolder(inExport(), 'Kitchen');
     assert.deepEqual(await send(), ['folder_id=7']);
     await page.keyboard.press('Escape');
     await page.getByRole('button', {name: 'Export 3MF'}).click();
@@ -1127,9 +1133,9 @@ function tests() {
       await sees('#e-body', 'Your default folder “Kitchen/Lids <b>” is no longer there, or you can’t add files to it.');
       assert.equal(await sendIt().isDisabled(), true);
       assert.equal(await download().isEnabled(), true);
-      await inExport().selectOption('(no folder)');
+      await chooseFolder(inExport(), '(no folder)');
       assert.deepEqual(await send(), ['']);
-      await inExport().selectOption('Other');
+      await chooseFolder(inExport(), 'Other');
       assert.deepEqual(await send(), ['folder_id=9']);
     }
     // It goes while the window is open.
@@ -1150,12 +1156,100 @@ function tests() {
     prints.folders = kitchen;
     await setDefault('Kitchen');
     await page.route('**/bambuddy/folder', r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"internal","message":"The disk is full."}'}));
-    await inAccount().selectOption('(no folder)');
+    await chooseFolder(inAccount(), '(no folder)');
     await sees('#note', 'The disk is full.');
     assert.equal(await chosen(inAccount), 'Kitchen');
     await page.unroute('**/bambuddy/folder');
     await setDefault('(no folder)');
     assert.equal((await api('bambuddy')).folder, null);
+    await dropKey();
+  });
+
+  test('typing filters the folders, and text alone is not a choice', async () => {
+    const folder = (id, name, ...children) => ({id, name, children});
+    prints.folders = [folder(1, 'Kitchen', folder(2, 'Lids <b>'), folder(3, 'Hooks')), folder(4, 'Garage', folder(5, 'Hooks')), folder(6, 'Notes'), ...Array.from({length: 40}, (_, i) => folder(100 + i, 'Box ' + i))];
+    await setKey('bb_good');
+    await makeable('Funnel', 'box 3 3 3 bodies Cup');
+    const field = folderField(), options = () => page.locator('.options:popover-open [role=option]').allTextContents(), value = () => field.inputValue();
+    const marked = () => page.locator('.options:popover-open [aria-selected=true]').allTextContents(), key = name => page.keyboard.press(name);
+    const send = async () => {
+      prints.got = [];
+      await sendIt().click();
+      await sees('#e-body [role=status]', 'is in Bambuddy now');
+      await until(() => sendIt().isEnabled(), 10);
+      return prints.got.map(g => g.url.split('?')[1] ?? '');
+    };
+    await until(() => sendIt().isEnabled(), 10);
+    assert.deepEqual(await options(), []); // not before it is asked for
+    await field.click();
+    assert.equal((await options()).length, 47);
+    assert.deepEqual(await marked(), ['(no folder)']);
+
+    // Any part of the path, whatever the case. What is typed takes the place of what was there.
+    await page.keyboard.type('hOOk');
+    assert.deepEqual((await options()).sort(), ['Garage/Hooks', 'Kitchen/Hooks']);
+    if (process.env.SHOTS) await page.screenshot({path: path.join(process.env.SHOTS, 'picker.png')});
+    await page.keyboard.type('s');
+    const second = (await options())[1];
+    await key('ArrowDown');
+    assert.deepEqual(await marked(), [second]);
+    await key('Enter');
+    assert.equal(await value(), second);
+    assert.deepEqual(await options(), []);
+    const ids = {'Kitchen/Hooks': 3, 'Garage/Hooks': 5};
+    assert.deepEqual(await send(), ['folder_id=' + ids[second]]);
+
+    // "No folder" is there too, but a real one is first.
+    await field.click();
+    await page.keyboard.type('no');
+    assert.deepEqual(await options(), ['Notes', '(no folder)']);
+
+    // Text that is not chosen sends nothing, least of all to the folder before.
+    prints.got = [];
+    const at = await sendIt().boundingBox();
+    assert.equal(await sendIt().isDisabled(), true);
+    await page.mouse.click(at.x + 5, at.y + 5);
+    await sees('#e-body', 'Choose one from the list.');
+    assert.deepEqual([await options(), await value(), await sendIt().isDisabled(), prints.got], [[], 'no', true, []]);
+    await field.click();
+    assert.deepEqual(await options(), ['Notes', '(no folder)']); // it goes on where it was
+    await field.fill('nothing like it');
+    assert.equal(await page.locator('.options:popover-open').textContent(), 'Nothing matches.');
+    await key('Enter');
+    assert.equal(await sendIt().isDisabled(), true);
+
+    // Escape goes back to the choice, and only the next one closes the dialog.
+    await key('Escape');
+    assert.deepEqual([await value(), await options(), await page.locator('#export').isVisible(), await sendIt().isEnabled()], [second, [], true, true]);
+    await key('Escape');
+    assert.equal(await page.locator('#export').isVisible(), false);
+
+    // In the account, text alone is not saved.
+    await page.goto(base);
+    await page.click('#open-account');
+    const inAccount = page.getByRole('combobox', {name: 'Default folder'});
+    await until(() => inAccount.isEnabled(), 10);
+    await inAccount.click();
+    await page.keyboard.type('lids');
+    assert.deepEqual(await options(), ['Kitchen/Lids <b>']);
+    await key('Tab');
+    assert.equal((await api('bambuddy')).folder, null);
+    await inAccount.press('Enter');
+    await key('Enter');
+    await sees('#a-bambuddy [role=status]', 'The default folder is saved.');
+    assert.equal((await api('bambuddy')).folder.id, 2);
+
+    // On a phone the list stays on the screen.
+    await page.setViewportSize({width: 390, height: 600});
+    await inAccount.click();
+    const r = await page.locator('.options:popover-open').boundingBox();
+    assert.ok(r.x >= 0 && r.y >= 0 && r.x + r.width <= 390 && r.y + r.height <= 600, JSON.stringify(r));
+    if (process.env.SHOTS) await page.screenshot({path: path.join(process.env.SHOTS, 'picker-phone.png')});
+    await key('Escape');
+    await page.setViewportSize({width: 1280, height: 720});
+    await chooseFolder(inAccount, '(no folder)');
+    await sees('#a-bambuddy [role=status]', 'The default folder is saved.');
+    prints.folders = kitchen;
     await dropKey();
   });
 
@@ -1181,7 +1275,7 @@ function tests() {
     await makeable('Flask', 'box 3 3 3 bodies Cup');
     await ready();
     assert.deepEqual(await lines(), []);
-    await page.getByLabel('Folder in Bambuddy').selectOption('Kitchen/Lids <b>');
+    await chooseFolder(folderField(), 'Kitchen/Lids <b>');
     const first = prints.next;
     await send();
     put('ann/exports/Flask v2.FCStd', 'box 4 4 4 bodies Cup');

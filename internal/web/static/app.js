@@ -822,15 +822,109 @@ function drawBodies(x) {
   ].filter(Boolean));
 }
 
-// foldersFor fills a select with the folders of Bambuddy, and chooses the wanted one, by its ID. It gives the paths by ID
+// picker is a field to choose one of many: what is typed shows only the options with that text in them. Text is not a
+// choice until an option is taken: value is null as long as it differs, so that nothing goes to the option before it.
+let pickers = 0;
+function picker(label) {
+  const list = el('div', {id: 'options-' + ++pickers, role: 'listbox', className: 'options', popover: 'manual', ariaLabel: label}), hint = el('span', {className: 'w'});
+  const field = el('input', {role: 'combobox', autocomplete: 'off', autocapitalize: 'off', spellcheck: false, disabled: true, value: 'Loading…', ariaAutoComplete: 'list', ariaExpanded: 'false'});
+  field.setAttribute('aria-controls', list.id);
+  let options = [], shown = [], active = -1, chosen = null, typing = false, listening = null;
+  const pick = {
+    field, onchange() {}, ontyping() {},
+    parts: [el('label', {}, label + ' ', field), ' ', hint, list],
+    get value() { return typing ? null : chosen; },
+    set value(v) { chosen = v; settle(); },
+    set options(all) { options = all; }, // {value, text}; an empty value stands for none
+  };
+  const settle = () => {
+    typing = false;
+    field.value = options.find(o => o.value === chosen)?.text ?? '';
+    field.placeholder = chosen === null ? 'Choose a folder' : '';
+    hint.textContent = '';
+  };
+  const mark = i => {
+    active = i;
+    for (const [k, o] of shown.entries()) o.line.ariaSelected = String(k === i);
+    if (shown[i]) { field.setAttribute('aria-activedescendant', shown[i].line.id); shown[i].line.scrollIntoView({block: 'nearest'}); } else field.removeAttribute('aria-activedescendant');
+  };
+  const place = () => {
+    if (!field.isConnected) { close(); return; }
+    const r = field.getBoundingClientRect(), v = visualViewport, below = v.offsetTop + v.height - r.bottom - 12, above = r.top - v.offsetTop - 12, up = below < 200 && above > below;
+    Object.assign(list.style, {left: r.left + 'px', width: r.width + 'px', maxHeight: Math.max(80, Math.min(320, up ? above : below)) + 'px',
+      top: up ? 'auto' : r.bottom + 4 + 'px', bottom: up ? innerHeight - r.top + 4 + 'px' : 'auto'});
+  };
+  const close = () => {
+    listening?.abort();
+    listening = null;
+    if (list.isConnected) list.hidePopover();
+    field.ariaExpanded = 'false';
+    field.removeAttribute('aria-activedescendant');
+  };
+  const open = () => {
+    const wanted = typing ? field.value.trim().toLowerCase() : '';
+    shown = options.filter(o => o.text.toLowerCase().includes(wanted)).map((o, i) => ({...o, line: el('div', {id: `${list.id}-${i}`, role: 'option', onclick: () => take(o.value)}, el('bdi', {}, o.text))}));
+    if (wanted) shown.sort((a, b) => !a.value - !b.value); // none is not what Enter should take first
+    list.replaceChildren(...shown.length ? shown.map(o => o.line) : [el('div', {className: 'd'}, 'Nothing matches.')]);
+    if (!listening) {
+      listening = new AbortController();
+      const {signal} = listening;
+      addEventListener('scroll', e => { if (e.target !== list) place(); }, {capture: true, signal});
+      for (const target of [window, visualViewport]) target.addEventListener('resize', place, {signal});
+      list.showPopover();
+      field.ariaExpanded = 'true';
+    }
+    place();
+    mark(wanted ? shown.length ? 0 : -1 : shown.findIndex(o => o.value === chosen));
+  };
+  const take = value => {
+    const other = value !== chosen;
+    pick.value = value;
+    close();
+    if (other) pick.onchange(); else pick.ontyping();
+  };
+  list.onmousedown = e => e.preventDefault(); // the field keeps the focus
+  // After a click on selected text the browser would put the cursor there, and undo what onclick selects.
+  field.onmousedown = () => { if (!listening && !typing) field.setSelectionRange(0, 0); };
+  field.onclick = () => {
+    if (listening) return;
+    if (!typing) field.select(); // so that typing replaces it
+    open();
+  };
+  field.oninput = () => {
+    typing = true;
+    hint.textContent = 'Choose one from the list.'; // at once, as nothing must move when the person clicks elsewhere
+    pick.ontyping();
+    open();
+  };
+  field.onblur = close;
+  field.onkeydown = e => {
+    if (e.isComposing) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!listening) open();
+      else if (shown.length) mark(e.key === 'ArrowDown' ? (active + 1) % shown.length : (active < 1 ? shown.length : active) - 1);
+    } else if (e.key === 'Enter' && !e.repeat) {
+      e.preventDefault();
+      if (!listening) open(); else if (shown[active]) take(shown[active].value);
+    } else if (e.key === 'Escape' && (listening || typing)) { // and the dialog stays open
+      e.preventDefault();
+      settle();
+      close();
+      pick.ontyping();
+    }
+  };
+  return pick;
+}
+
+// foldersFor fills a picker with the folders of Bambuddy, and chooses the wanted one, by its ID. It gives the paths by ID
 // as text, if the wanted one is missing, and what went wrong. If Bambuddy can't be asked, the wanted one is there as saved.
-async function foldersFor(select, wanted) {
+async function foldersFor(pick, wanted) {
   let folders, problem = null;
   try { ({folders} = await get('bambuddy/folders')); } catch (e) { problem = e; folders = wanted ? [wanted] : []; }
   const paths = new Map([['', ''], ...folders.map(f => [String(f.id), f.path])]), id = String(wanted?.id ?? ''), missing = !paths.has(id);
-  select.replaceChildren(...missing ? [el('option', {value: 'missing', disabled: true}, 'Choose a folder')] : [],
-    ...[...paths].map(([value, path]) => el('option', {value}, value ? visible(path) : '(no folder)')));
-  select.value = missing ? 'missing' : id;
+  pick.options = [...paths].map(([value, path]) => ({value, text: value ? visible(path) : '(no folder)'}));
+  pick.value = missing ? null : id;
   return {paths, missing, problem};
 }
 
@@ -851,15 +945,18 @@ async function loadTargets(x) {
       x.targets.replaceChildren(el('p', {}, 'To send it to Bambuddy, save your API key first. ', button('Set up Bambuddy', () => $('open-account').click())));
       return;
     }
-    const select = el('select', {disabled: true}, el('option', {value: ''}, 'Loading…'));
-    x.targets.replaceChildren(el('p', {}, el('label', {}, 'Folder in Bambuddy ', select)), el('p', {className: 'd'}, 'If you send the same file again, Bambuddy keeps both copies.'));
-    const wanted = x.picked || folder, {paths, missing, problem} = await foldersFor(select, wanted);
+    const pick = picker('Folder in Bambuddy');
+    x.targets.replaceChildren(el('p', {}, ...pick.parts), el('p', {className: 'd'}, 'If you send the same file again, Bambuddy keeps both copies.'));
+    const wanted = x.picked || folder, {paths, missing, problem} = await foldersFor(pick, wanted);
     if (!current()) return;
-    x.folder = missing ? null : select.value;
-    select.onchange = () => {
-      x.folder = select.value;
-      x.picked = {id: x.folder, path: paths.get(x.folder)}; // for this file only
+    x.folder = pick.value;
+    pick.ontyping = () => {
+      x.folder = pick.value;
       drawJob(x);
+    };
+    pick.onchange = () => {
+      x.picked = {id: pick.value, path: paths.get(pick.value)}; // for this file only
+      pick.ontyping();
     };
     if (missing) {
       x.targets.append(el('p', {className: 'w', role: 'status'}, x.picked ? 'The folder “' : 'Your default folder “', named(wanted.path),
@@ -927,7 +1024,7 @@ function drawJob(x) {
   x.download.disabled = !ready;
   x.send.disabled = !ready || !x.folders || x.folder === null || !x.sent;
   for (const c of x.bodies.querySelectorAll('input, button')) c.disabled = !!job; // what is being made is as chosen before
-  for (const c of x.targets.querySelectorAll('select')) c.disabled = !!job || !x.folders;
+  for (const c of x.targets.querySelectorAll('input')) c.disabled = !!job || !x.folders;
   for (const c of x.others.querySelectorAll('button')) c.disabled = !!job;
   for (const [i, c] of x.others.querySelectorAll('input').entries()) c.disabled = !!job || !x.sent?.[i]?.seen;
   const none = x.list && !job && !x.ticked.size;
@@ -1186,8 +1283,8 @@ async function loadKey(...told) {
     }}, el('label', {}, 'API key ', field), save, remove),
     folders, status);
   if (!key) return;
-  const select = el('select', {disabled: true}, el('option', {}, 'Loading…'));
-  folders.append(el('p', {}, el('label', {}, 'Default folder ', select)), el('p', {className: 'd'}, 'It is chosen at first when you send a file. You can choose another for each file.'));
+  const pick = picker('Default folder');
+  folders.append(el('p', {}, ...pick.parts), el('p', {className: 'd'}, 'It is chosen at first when you send a file. You can choose another for each file.'));
   const olderBox = el('input', {type: 'checkbox', checked: older, onchange: doing(async () => {
     const on = olderBox.checked;
     olderBox.disabled = true;
@@ -1206,18 +1303,18 @@ async function loadKey(...told) {
   })});
   folders.append(el('p', {}, el('label', {}, olderBox, ' Remove older versions')),
     el('p', {className: 'd'}, 'When you send a version, the older ones that you have sent are ticked for removal at first. You see the list each time before anything is sent.'));
-  const found = await foldersFor(select, folder);
+  const found = await foldersFor(pick, folder);
   if (turn !== keyTurn) return;
   if (found.problem) {
     folders.append(el('p', {className: 'w'}, 'The folders can’t be shown. ', found.problem.message, ' ', keyRefused(found.problem) ? '' : button('Try again', doing(() => loadKey()))));
     return {status, problem: found.problem};
   }
   if (found.missing) folders.append(el('p', {className: 'w'}, 'Your default folder “', named(folder.path), '” is no longer there, or you can’t add files to it.'));
-  select.disabled = false;
-  let saved = select.value;
-  select.onchange = doing(async () => {
-    const id = select.value;
-    select.disabled = true; // one after the other
+  pick.field.disabled = false;
+  let saved = pick.value;
+  pick.onchange = doing(async () => {
+    const id = pick.value;
+    pick.field.disabled = true; // one after the other
     status.textContent = '';
     try {
       await api('bambuddy/folder', id ? {method: 'PUT', body: JSON.stringify({id: Number(id), path: found.paths.get(id)})} : {method: 'DELETE'});
@@ -1226,9 +1323,9 @@ async function loadKey(...told) {
       folders.querySelector('.w')?.remove();
       if (choosing && !$('account').open) loadTargets(choosing); // it was closed before this was saved
     } finally {
-      select.value = saved;
-      select.disabled = false;
-      if (document.activeElement === document.body) select.focus();
+      pick.value = saved;
+      pick.field.disabled = false;
+      if (document.activeElement === document.body) pick.field.focus();
     }
   });
   return {status};
