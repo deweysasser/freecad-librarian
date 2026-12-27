@@ -813,7 +813,8 @@ func TestKnownVersionThatCanNoLongerBeRead(t *testing.T) {
 	}
 }
 
-// What is new beside a version that never becomes still waits for it, so that it can't be shared before the version is known.
+// What is new while a version never becomes still waits for it, so that it can't be shared before the version is known.
+// That is so in other folders too: a copy there must be known when one of them is shared.
 func TestExportsWaitForTheirVersion(t *testing.T) {
 	l := newLib(t)
 	l.write("Jar v1.FCStd", "1")
@@ -832,10 +833,35 @@ func TestExportsWaitForTheirVersion(t *testing.T) {
 	assert.NotContains(t, e, "Jar v2.FCStd")
 	assert.NotContains(t, e, "Jar v2-Lid.stl")
 	assert.Equal(t, sha("lid"), e["Jar v1-Lid.stl"].SHA256, "as it was")
-	assert.Equal(t, sha("pot, changed"), e["Other/Pot.stl"].SHA256, "another folder does not wait")
+	assert.Equal(t, sha("pot"), e["Other/Pot.stl"].SHA256, "another folder waits too")
 	l.settle()
 	e = l.entries()
 	assert.Contains(t, e, "Jar v2.FCStd")
 	assert.Contains(t, e, "Jar v2-Lid.stl")
 	assert.Equal(t, sha("lid, changed"), e["Jar v1-Lid.stl"].SHA256)
+}
+
+// A version that turns out to change while it is read holds back what is read after it.
+func TestVersionThatChangesWhileRead(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar v1.FCStd", "1")
+	l.settle()
+	// An export that never becomes still makes the index go on without it, once a minute.
+	for i := range 130 {
+		l.write("Other/Spin.stl", strings.Repeat("x", i))
+		if i == 70 {
+			l.write("Jar v1.FCStd", "2")
+			l.write("Jar v1-Lid.stl", "lid")
+			l.read = nil
+			l.reading = func(p string) {
+				l.read = append(l.read, p)
+				if p == "Jar v1.FCStd" {
+					l.write("Jar v1.FCStd", "3, while it is read")
+				}
+			}
+		}
+		l.after(time.Second)
+	}
+	require.Contains(t, l.read, "Jar v1.FCStd")
+	assert.NotContains(t, l.entries(), "Jar v1-Lid.stl")
 }

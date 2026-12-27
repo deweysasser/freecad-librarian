@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"slices"
@@ -430,20 +431,28 @@ func (f *follower) wait(now time.Time) time.Duration {
 // read gives the entries for the index. It reads the files that are new or have changed, once
 // they are still. unread counts those that it can't.
 //
-// While a version is not still, the other new and changed files in its folder wait with it. They may be made from it,
-// and what is new to a public design is shared, before it is known whether others may see the version.
+// While any version is not still, the other new and changed files wait with it. They may be made from it, and what is
+// new to a public design is shared, before it is known whether others may see the version. That holds for all folders,
+// as a copy of the same content elsewhere must be known when one is shared. So versions are read first.
 func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (entries []store.Entry, unread int, err error) {
-	busy := map[string]bool{} // folders
-	for p := range f.since {
+	var versions, others []string
+	for p := range f.seen {
 		if kind, _ := kindOf(path.Base(p)); unseeable(p, kind) {
-			busy[path.Dir(p)] = true
+			versions = append(versions, p)
+		} else {
+			others = append(others, p)
 		}
 	}
-	for p, is := range f.seen {
+	busy := slices.ContainsFunc(slices.Collect(maps.Keys(f.since)), func(p string) bool {
+		kind, _ := kindOf(path.Base(p))
+		return unseeable(p, kind)
+	})
+	for _, p := range append(versions, others...) {
+		is := f.seen[p]
+		kind, _ := kindOf(path.Base(p))
+		version := unseeable(p, kind)
 		_, moving := f.since[p]
-		if kind, _ := kindOf(path.Base(p)); busy[path.Dir(p)] && !unseeable(p, kind) {
-			moving = true
-		}
+		moving = moving || busy && !version
 		was, known := f.known[p]
 		unreadable := false
 		if !moving && (!known || was.reread || !was.stat.same(is)) {
@@ -456,20 +465,19 @@ func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (en
 				f.known[p] = was
 			case errors.Is(err, errMoving) || errors.Is(err, fs.ErrNotExist):
 				f.since[p] = now
+				busy = busy || version
 			default:
 				unread++
 				unreadable = true
 			}
 		}
-		// What is made from a version that can't be read must not be shared as if it were not there. One that is
-		// not still yet is no such case: what it shares by itself ends when it turns out to be hidden.
-		kind, _ := kindOf(path.Base(p))
+		// What is made from a version that can't be read must not be shared as if it were not there.
 		switch {
 		case known:
 			e := was.Entry
-			e.Unseen = unreadable && unseeable(p, kind)
+			e.Unseen = unreadable && version
 			entries = append(entries, e)
-		case unreadable && unseeable(p, kind):
+		case unreadable && version:
 			entries = append(entries, store.Entry{Path: p, Kind: kind, Unseen: true})
 		}
 	}
