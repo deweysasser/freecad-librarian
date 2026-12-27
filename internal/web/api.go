@@ -3,8 +3,10 @@ package web
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	_ "embed" // for openapi.yaml
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -359,7 +361,23 @@ func (s *Server) sharing(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	w.Header().Set("ETag", `"`+out.etag()+`"`)
 	reply(w, http.StatusOK, out)
+}
+
+// etag stands for all that others see, or would see. How far the previews are does not matter.
+func (l sharing) etag() string {
+	type item struct {
+		ID, Path, SHA256 string
+		Linked, Missing  []string
+	}
+	items := make([]item, len(l.Files))
+	for i, f := range l.Files {
+		items[i] = item{f.ID, f.Path, f.SHA256, f.Linked, f.Missing}
+	}
+	hash := sha256.New()
+	_ = json.NewEncoder(hash).Encode([]any{items, l.Complete}) // a hash takes everything
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 func (s *Server) addTag(w http.ResponseWriter, r *http.Request)    { s.changeTag(w, r, s.st.AddTag) }
@@ -370,12 +388,32 @@ func (s *Server) changeTag(w http.ResponseWriter, r *http.Request, change func(c
 	tag, err := store.NormalTag(r.PathValue("tag"))
 	share := tag == store.Public && r.Method == http.MethodPut
 	var list sharing
+	match, conditional := r.Header["If-Match"]
+	if err == nil && conditional && (!share || !quotedSHA.MatchString(strings.Join(match, ","))) {
+		err = store.ErrBadQuery
+	}
 	if err == nil && share {
 		// First, as nothing may be shared unless its owner is told what that is.
 		list, err = s.sharingOf(r.Context(), a.who.Account, *a.design)
 	}
+	if err == nil && conditional {
+		listed := map[string]string{}
+		for _, f := range list.Files {
+			listed[f.ID] = f.SHA256
+		}
+		change = func(ctx context.Context, account, design, _ string) error {
+			if match[0] != `"`+list.etag()+`"` {
+				return store.ErrOutOfDate
+			}
+			return s.st.Publish(ctx, account, design, listed) // it looks again as it publishes
+		}
+	}
 	if err == nil {
 		err = change(r.Context(), a.who.Account.ID, a.design.ID, tag)
+	}
+	if errors.Is(err, store.ErrOutOfDate) {
+		refuse(w, http.StatusPreconditionFailed, "changed", "What others would see has just changed, so nothing was shared.")
+		return
 	}
 	if err != nil {
 		s.fail(w, r, err)

@@ -471,6 +471,63 @@ func TestSharing(t *testing.T) {
 	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/designs/"+id, "").StatusCode)
 }
 
+// A design is shared only with the list that its owner has seen, if they say which that was.
+func TestShareOnlyWhatWasListed(t *testing.T) {
+	f := newFixture(t)
+	f.put(f.ann, "Rack.FCStd", freecad(t, "Foot.FCStd"))
+	f.index(f.ann)
+	target := "/api/v1/designs/" + f.design(f.ann, "Rack").ID
+	look := func() string {
+		t.Helper()
+		r := f.as(f.ann, "GET", target+"/sharing", "")
+		require.Equal(t, 200, r.StatusCode)
+		require.Regexp(t, quotedSHA, r.Header.Get("ETag"))
+		return r.Header.Get("ETag")
+	}
+	share := func(etag string) answer { return f.as(f.ann, "PUT", target+"/tags/public", "", "If-Match", etag) }
+	seen := look()
+	assert.Equal(t, seen, look())
+	for i, change := range []func(){
+		func() { f.put(f.ann, "Foot.FCStd", freecad(t)) }, // a missing part turns up
+		func() { f.put(f.ann, "Foot.FCStd", freecad(t, "Screw.FCStd")) },
+		func() { f.put(f.ann, "Rack.stl", "x") },
+		func() { f.put(f.ann, "Rack.stl", "y") },
+		func() { f.put(f.ann, "Foot.FCStd", "not a zip") }, // now the list may lack something
+	} {
+		change()
+		f.index(f.ann)
+		r := share(seen)
+		assert.Equal(t, 412, r.StatusCode, i)
+		assert.Equal(t, "changed", r.code())
+		assert.Equal(t, 404, f.as(f.bob, "GET", target, "").StatusCode)
+		seen = look()
+	}
+	for _, bad := range []string{"*", "x", `W/` + seen} {
+		assert.Equal(t, "bad_query", share(bad).code())
+	}
+	assert.Equal(t, "bad_query", f.as(f.ann, "PUT", target+"/tags/x", "", "If-Match", seen).code())
+
+	// The index moves on after the list is made: the last look is in the same step as the change.
+	old := f.design(f.ann, "Rack")
+	f.put(f.ann, "Rack v2.FCStd", freecad(t))
+	f.index(f.ann)
+	list, err := f.sharingOf(t.Context(), f.ann.Account, old)
+	require.NoError(t, err)
+	r := f.request("PUT", "/", "", "If-Match", `"`+list.etag()+`"`)
+	r.SetPathValue("tag", "public")
+	w := httptest.NewRecorder()
+	f.addTag(w, r.WithContext(context.WithValue(t.Context(), askKey{}, ask{who: auth.Who{Account: f.ann.Account}, mine: true, design: &old})))
+	assert.Equal(t, 412, w.Code)
+	assert.Equal(t, 404, f.as(f.bob, "GET", target, "").StatusCode)
+
+	assert.Equal(t, 200, share(look()).StatusCode)
+	assert.Equal(t, 200, f.as(f.bob, "GET", target, "").StatusCode)
+	assert.Equal(t, 200, share(look()).StatusCode, "again")
+
+	whole := sharing{Complete: true}
+	assert.NotEqual(t, whole.etag(), sharing{}.etag(), "that a list may lack something is a part of it")
+}
+
 // A list that may lack something says so.
 func TestSharingOfWhatCannotBeRead(t *testing.T) {
 	f := newFixture(t)

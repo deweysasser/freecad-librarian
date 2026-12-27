@@ -496,3 +496,39 @@ func TestContentIsForgotten(t *testing.T) {
 	l.replace(l.ann, jar, lid)
 	assert.Len(t, l.design(l.bob, id).Exports, 1)
 }
+
+// What arrives between looking at the list and publishing must not go out unseen.
+func TestPublishOnlyWhatWasListed(t *testing.T) {
+	l := newLib(t)
+	jar, lid := as("Jar.FCStd", "J"), as("Jar.stl", "L")
+	l.replace(l.ann, jar)
+	id := l.find(l.ann, ".", "Jar")
+	listed := func() map[string]string {
+		d, m := l.design(l.ann, id), map[string]string{}
+		for _, f := range slices.Concat(d.Versions, d.Exports) {
+			m[f.ID] = f.SHA256
+		}
+		return m
+	}
+	before := listed()
+	refused := func() {
+		t.Helper()
+		require.ErrorIs(t, l.Publish(ctx, l.ann, id, before), ErrOutOfDate)
+		assert.Empty(t, l.design(l.ann, id).Tags)
+		_, err := l.Design(ctx, Viewer{l.bob}, id)
+		assert.ErrorIs(t, err, ErrNotFound)
+	}
+	l.replace(l.ann, jar, lid) // one more
+	refused()
+	before = listed()
+	l.replace(l.ann, jar, as("Jar.stl", "L2")) // other content
+	refused()
+	before = listed()
+	l.replace(l.ann, jar) // one less
+	refused()
+
+	require.NoError(t, l.Publish(ctx, l.ann, id, listed()))
+	assert.Len(t, l.design(l.bob, id).Versions, 1)
+	require.NoError(t, l.Publish(ctx, l.ann, id, nil), "it is public already, and nothing more is shared")
+	assert.ErrorIs(t, l.Publish(ctx, l.bob, id, listed()), ErrNotFound)
+}

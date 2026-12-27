@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"regexp"
 	"strings"
 	"unicode"
@@ -21,6 +22,8 @@ const maxTags = 50
 var (
 	ErrBadTag      = errors.New("a tag is 1 to 50 letters a-z, digits and - _ . : /")
 	ErrTooManyTags = errors.New("a design can have at most 50 tags")
+	// ErrOutOfDate means that Publish would share something else than was listed.
+	ErrOutOfDate = errors.New("what others would see has just changed")
 )
 
 var tagPattern = regexp.MustCompile(`^[a-z0-9_.:/-]{1,50}$`)
@@ -39,6 +42,35 @@ func NormalTag(tag string) (string, error) {
 // AddTag tags one of account's own designs. Adding a tag it has does nothing. Adding Public
 // is the owner agreeing to share the files that Design calls Shareable.
 func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
+	return s.addTag(ctx, account, design, tag, func(*sql.Tx) error { return nil })
+}
+
+// Publish adds Public if that shares just the files listed: the SHA-256 of each, by its ID. Otherwise
+// it changes nothing and gives ErrOutOfDate. For a design that is public it does nothing.
+func (s *Store) Publish(ctx context.Context, account, design string, listed map[string]string) error {
+	return s.addTag(ctx, account, design, Public, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT f.id, f.sha256 FROM files f JOIN designs d ON d.id = f.design
+			WHERE d.id = ? AND `+publishable("f"), design)
+		files, err := collect(rows, err, func(rows *sql.Rows) (f File, err error) {
+			err = rows.Scan(&f.ID, &f.SHA256)
+			return f, err
+		})
+		if err != nil {
+			return err
+		}
+		now := map[string]string{}
+		for _, f := range files {
+			now[f.ID] = f.SHA256
+		}
+		if !maps.Equal(now, listed) {
+			return ErrOutOfDate
+		}
+		return nil
+	})
+}
+
+// addTag asks publish before it adds Public to a design that is not public yet.
+func (s *Store) addTag(ctx context.Context, account, design, tag string, publish func(*sql.Tx) error) error {
 	return s.changeTag(ctx, account, design, tag, func(tx *sql.Tx, tag string) error {
 		result, err := tx.ExecContext(ctx, `INSERT INTO tags (design, tag) VALUES (?, ?) ON CONFLICT DO NOTHING`, design, tag)
 		if err != nil {
@@ -49,6 +81,9 @@ func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
 			return err
 		}
 		if tag == Public && added > 0 {
+			if err := publish(tx); err != nil {
+				return err
+			}
 			if err := grantAll(ctx, tx, design); err != nil {
 				return err
 			}

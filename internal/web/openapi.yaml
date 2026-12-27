@@ -21,7 +21,8 @@ info:
 
     **Sharing.** Before adding the tag `public`, ask for `/designs/{id}/sharing` and show its owner what others will see.
     That changes nothing. It also lists the files that each version links to: others see those as parts of the preview,
-    even if they are private. Adding the tag answers with the same list as it then is. A file that comes to
+    even if they are private. Send the list's `ETag` as `If-Match` when you add the tag, and nothing but that list is
+    shared: if it is out of date, the answer is 412 and nothing has happened. Adding the tag answers with the same list as it then is. A file that comes to
     a public design from elsewhere in the library is not shared by itself: its `shared` and `shareable` are false,
     until the owner removes `public` and adds it again. Only owners get these two values.
 
@@ -45,7 +46,7 @@ x-errors:
   bad_path: "400: no file can be saved at this path"
   read_only: "403: nothing can be uploaded to the person's folder"
   exists: "409: there is a file with this name, or one that differs only in case or in how Unicode writes it"
-  changed: "For an upload 412: the file does not have the content to be replaced, or not exactly this name. For a download 409: the file is no longer the one in the list. For a 3MF 409: the list of bodies is no longer the one that the person chose from"
+  changed: "For an upload 412: the file does not have the content to be replaced, or not exactly this name. For the tag `public` 412: others would see something else than the list that `If-Match` names. For a download 409: the file is no longer the one in the list. For a 3MF 409: the list of bodies is no longer the one that the person chose from"
   not_ready: "409: there is no preview, or not yet"
   too_large: "413: the file or the request is too large"
   too_many: "429: the person does too much of this at once. `Retry-After` says when to try again"
@@ -174,7 +175,7 @@ paths:
     get:
       summary: What others see of a design, or would see if it became public now
       x-error-codes: [not_found, not_yours]
-      description: For its owner only. This changes nothing.
+      description: For its owner only. This changes nothing. The `ETag` stands for the whole list.
       responses:
         "200":
           description: The files
@@ -192,10 +193,13 @@ paths:
         schema: {type: string}
     put:
       summary: Add a tag to an own design
-      x-error-codes: [not_found, not_yours, read_only_token, bad_tag, too_many_tags]
+      x-error-codes: [not_found, not_yours, read_only_token, bad_tag, too_many_tags, bad_query, changed]
       description: |
         The tag `public` shares the design with everybody who can sign in. If the list of what that shows can't be made, it is
-        an error and nothing is shared.
+        an error and nothing is shared. The same goes if `If-Match` names another list than there is now: that is 412 `changed`.
+        Without `If-Match` it shares what there is.
+      parameters:
+        - {name: If-Match, in: header, schema: {type: string}, description: "Only for `public`: the `ETag` of `/designs/{id}/sharing`"}
       responses:
         "200":
           description: The design has the tag
