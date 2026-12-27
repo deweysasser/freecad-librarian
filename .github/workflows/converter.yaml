@@ -34,7 +34,7 @@ jobs:
       - name: Build and test
         run: make test-converter
 
-  # A job of its own, so that nothing of the test has the right to publish. release.yml gives the image its version, and main.yaml the tag "main".
+  # A job of its own, so that nothing of the test has the right to publish. release.yml gives the image its version.
   publish:
     name: Publish it under the commit that last changed it
     needs: test
@@ -58,5 +58,6 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
-          podman push localhost/freecad-librarian-converter \
-            "docker://ghcr.io/${GITHUB_REPOSITORY,,}-converter:$(git log -1 --format=%H -- converter)"
+          image="docker://ghcr.io/${GITHUB_REPOSITORY,,}-converter"
+          podman push localhost/freecad-librarian-converter "$image:$(git log -1 --format=%H -- converter)"
+          podman push localhost/freecad-librarian-converter "$image:${GITHUB_REF_NAME//\//-}" # as build.yaml names the server

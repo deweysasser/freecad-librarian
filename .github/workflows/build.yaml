@@ -1,5 +1,5 @@
-# Checks each push. It publishes nothing: release.yml does for a tag, main.yaml for main once this passed, and
-# converter.yaml has the converter.
+# Checks each push, and publishes both images under the name of its branch, as the template does. release.yml
+# publishes a tag, and converter.yaml builds the converter.
 name: Build
 
 on:
@@ -63,3 +63,37 @@ jobs:
 
       - name: Build it and start it with a read-only root, as different users
         run: make test-image
+
+  # As the template does: every push publishes the image under its branch's name, such as "main". The converter is
+  # not built here (converter.yaml builds it when it changes); the one for this commit gets the same name, if it is
+  # published already. If not, converter.yaml names it when it is.
+  docker-build:
+    name: Build the docker image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Build
+        run: make image
+
+      - name: Push both under the branch's name
+        env:
+          TOKEN: ${{ github.token }}
+          REGISTRY_AUTH_FILE: ${{ runner.temp }}/auth.json
+        run: |
+          tag=${GITHUB_REF_NAME//\//-}
+          server="docker://ghcr.io/${GITHUB_REPOSITORY,,}"
+          converter="$server-converter:$(git log -1 --format=%H -- converter)"
+          skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          podman push localhost/freecad-librarian "$server:$tag"
+          if skopeo inspect --raw "$converter" > /dev/null; then
+            skopeo copy "$converter" "$server-converter:$tag"
+          else
+            echo "::notice::$converter is not published yet; converter.yaml names it $tag when it is"
+          fi

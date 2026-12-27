@@ -66,8 +66,8 @@ systemd), in a checkout of this repo.
        podman tag ghcr.io/OWNER/freecad-librarian:VERSION localhost/freecad-librarian
        podman tag ghcr.io/OWNER/freecad-librarian-converter:VERSION localhost/freecad-librarian-converter
 
-   To follow main instead of releases, use `main` as the VERSION. Both are published under it together, once
-   every check of that commit has passed.
+   To follow main instead of releases, use `main` as the VERSION: each push publishes both under the name of its
+   branch, whether its tests pass or not. `latest` is the last tag, and `stable` the last that is not a candidate.
 
    See whether the converter works, before the server uses it, on a small folder of designs:
 

@@ -1,4 +1,5 @@
-# A tag like v1.2.3 publishes the program and both images. One like v1.2.3-rc.1 is a draft, and not "latest".
+# A tag like v1.2.3 publishes the program and both images, as "latest" and "stable" too. One like v1.2.3-rc.1 is a
+# draft release, and its images are "latest" but not "stable".
 name: Release
 
 on:
@@ -70,7 +71,8 @@ jobs:
           built=$(git log -1 --format=%H -- converter)
           skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
           tags=("$GITHUB_REF_NAME")
-          [[ $GITHUB_REF_NAME == *-* ]] || tags+=(latest)
+          tags+=(latest)                                  # as the template does, for every tag
+          [[ $GITHUB_REF_NAME == *-* ]] || tags+=(stable) # and for a release that is not a candidate
           for tag in "${tags[@]}"; do
             skopeo copy "$converter:$built" "$converter:$tag"
             podman push localhost/freecad-librarian "$server:$tag"
