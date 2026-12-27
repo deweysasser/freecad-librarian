@@ -12,43 +12,6 @@ import (
 	"github.com/deweysasser/freecad-librarian/internal/store"
 )
 
-// notices passes on what this package changes itself, as the queue knows only of files.
-type notices struct {
-	mu      sync.Mutex
-	readers map[chan string]<-chan struct{} // with the end of each
-}
-
-func (n *notices) subscribe(done <-chan struct{}) chan string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.readers == nil {
-		n.readers = map[chan string]<-chan struct{}{}
-	}
-	ch := make(chan string)
-	n.readers[ch] = done
-	return ch
-}
-
-func (n *notices) unsubscribe(ch chan string) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	delete(n.readers, ch)
-}
-
-// note tells every reader that something of an account has changed. It waits for none.
-func (n *notices) note(account string) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for ch, done := range n.readers {
-		go func() {
-			select {
-			case ch <- account:
-			case <-done:
-			}
-		}()
-	}
-}
-
 const (
 	mineChanged   = "event: changed\ndata: {\"scope\":\"mine\"}\n\n"
 	sharedChanged = "event: changed\ndata: {\"scope\":\"shared\"}\n\n"
@@ -69,10 +32,8 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	changed := s.queue.Watch(ctx)
-	tagged := s.notices.subscribe(ctx.Done())
-	defer s.notices.unsubscribe(tagged)
 	began := time.Now()
-	shown, err := s.shared(ctx, a.viewer())
+	shown, err := s.shared(ctx, a.viewer(), began.Add(-s.pause)) // slightly old means at most one event too many
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -98,6 +59,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	due.Stop()
 	defer due.Stop()
 	mine, others := false, false
+	var told time.Time // of the last change of others
 	for {
 		var account string
 		select {
@@ -116,7 +78,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if others {
-				now, err := s.shared(ctx, a.viewer())
+				now, err := s.shared(ctx, a.viewer(), told)
 				if err != nil || now != shown && !say(sharedChanged) {
 					return // the browser connects again
 				}
@@ -126,7 +88,6 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			earliest = rest(began)
 			continue
 		case account = <-changed: // it closes only with ctx
-		case account = <-tagged:
 		}
 		if !mine && !others {
 			due.Reset(max(s.pause, time.Until(earliest)))
@@ -134,7 +95,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		if account == me {
 			mine = true
 		} else if account != "" {
-			others = true
+			others, told = true, time.Now()
 		}
 	}
 }
@@ -145,8 +106,31 @@ func (s *Server) still(r *http.Request, account string) bool {
 	return ok && who.Account.ID == account
 }
 
-// shared is a fingerprint of all that a person sees of other people's designs.
-func (s *Server) shared(ctx context.Context, v store.Viewer) (sum [32]byte, err error) {
+// look is a fingerprint of all that a person sees of other people's designs.
+type look struct {
+	mu    sync.Mutex // held while somebody makes it
+	began time.Time
+	sum   [32]byte
+}
+
+// shared gives a look that began after since. The streams of one person use the same.
+func (s *Server) shared(ctx context.Context, v store.Viewer, since time.Time) ([32]byte, error) {
+	known, _ := s.looks.LoadOrStore(v.Account, &look{})
+	l := known.(*look)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.began.After(since) {
+		return l.sum, nil
+	}
+	began := time.Now()
+	sum, err := s.lookAtShared(ctx, v)
+	if err == nil {
+		l.began, l.sum = began, sum
+	}
+	return sum, err
+}
+
+func (s *Server) lookAtShared(ctx context.Context, v store.Viewer) (sum [32]byte, err error) {
 	hash := sha256.New()
 	out := json.NewEncoder(hash)
 	for q := (store.Query{Scope: store.ScopeShared, Sort: store.SortName, Limit: mostListed}); ; {

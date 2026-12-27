@@ -306,7 +306,8 @@ func (s *Server) exportTags(w http.ResponseWriter, r *http.Request) {
 type sharing struct {
 	Public bool         `json:"public"`
 	Files  []sharedFile `json:"files"`
-	// False if Linked and Missing may lack something, as finding all took too long.
+	// False if Linked and Missing may lack something, as a file could not be read, or finding all took
+	// too long.
 	Complete bool `json:"complete"`
 }
 
@@ -338,14 +339,13 @@ func (s *Server) sharingOf(ctx context.Context, owner store.Account, d store.Des
 		}
 		shared := sharedFile{file: s.file(f, true)}
 		if f.Kind == store.KindDesign {
-			paths, missing, err := fcstd.Closure(ctx, folder, f.Path)
-			switch {
-			case err == nil:
+			paths, missing, unread, err := fcstd.ClosureUnread(ctx, folder, f.Path)
+			if err == nil {
 				shared.Linked, shared.Missing = paths[1:], missing // the first is the version itself
-			case ctx.Err() != nil:
+			}
+			if err != nil || len(unread) > 0 {
 				out.Complete = false
 			}
-			// Any other file that can't be read has no preview that could show parts.
 		}
 		out.Files = append(out.Files, shared)
 	}
@@ -381,7 +381,7 @@ func (s *Server) changeTag(w http.ResponseWriter, r *http.Request, change func(c
 		s.fail(w, r, err)
 		return
 	}
-	s.notices.note(a.who.Account.ID)
+	s.queue.Note(a.who.Account.ID)
 
 	// It has happened, so nothing may turn the answer into an error. What can't be read again is as it
 	// was before, but for this change.

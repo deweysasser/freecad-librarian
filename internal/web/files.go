@@ -12,6 +12,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/deweysasser/freecad-librarian/internal/fcstd"
@@ -90,10 +91,27 @@ func (v *verifiedFile) Seek(offset int64, whence int) (int64, error) { return v.
 func (v *verifiedFile) Read(p []byte) (int, error) {
 	n, err := v.f.Read(p)
 	// After reading, so that what was read is surely from before any change.
-	if is, statErr := v.f.Stat(); statErr != nil || is.Size() != v.was.Size() || !is.ModTime().Equal(v.was.ModTime()) {
+	if is, statErr := v.f.Stat(); statErr != nil || is.Size() != v.was.Size() || !is.ModTime().Equal(v.was.ModTime()) || changed(is) != changed(v.was) {
 		return 0, errChanged
 	}
 	return n, err
+}
+
+// changed is when the file or what is said of it changed. Unlike the other time, no program can set it.
+func changed(info fs.FileInfo) syscall.Timespec { return info.Sys().(*syscall.Stat_t).Ctim }
+
+// limited lets a person have only a few downloads at once, as each reads the whole file first.
+func (s *Server) limited(download http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		account := askOf(r).who.Account.ID
+		if !s.downloads.take(account) {
+			w.Header().Set("Retry-After", "10")
+			refuse(w, http.StatusTooManyRequests, "too_many", "You are downloading several files already. Try again when one is done.")
+			return
+		}
+		defer s.downloads.free(account)
+		download(w, r)
+	}
 }
 
 // attach sends a file to be saved, never to be shown by the browser.

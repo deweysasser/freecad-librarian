@@ -204,7 +204,9 @@ func (f *fixture) send(r *http.Request) answer {
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	require.NoError(f.t, err)
-	return answer{resp, string(b)}
+	a := answer{resp, string(b)}
+	f.checkError(r, a)
+	return a
 }
 
 // as sends a request from a person's browser.

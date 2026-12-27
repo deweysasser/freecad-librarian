@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,7 +45,8 @@ type Route struct {
 
 const uploadRoute = "PUT /api/v1/files"
 
-// routes has every handler. There is no other way to add one, as the tests check who may use each.
+// routes has every handler but the one for unknown addresses, which only says that there is nothing.
+// The tests check who may use each, so add none in another way.
 func (s *Server) routes() []Route {
 	return []Route{
 		{"GET /healthz", Anyone, s.health},
@@ -66,13 +68,13 @@ func (s *Server) routes() []Route {
 		{"DELETE /api/v1/designs/{id}/tags/{tag...}", OwnerWrite, s.removeTag},
 
 		{uploadRoute, OwnerWrite, s.upload},
-		{"GET /api/v1/files/{id}", Reader, s.download},
+		{"GET /api/v1/files/{id}", Reader, s.limited(s.download)},
 		{"GET /api/v1/files/{id}/mesh", Reader, s.mesh},
 		{"GET /api/v1/files/{id}/thumbnail", Reader, s.thumbnail},
 		{"POST /api/v1/files/{id}/retry", OwnerWrite, s.retry},
 
 		{"GET /api/v1/replaced", SignedIn, s.replaced},
-		{"GET /api/v1/replaced/{id}", SignedIn, s.downloadReplaced},
+		{"GET /api/v1/replaced/{id}", SignedIn, s.limited(s.downloadReplaced)},
 
 		{"GET /api/v1/tokens", BrowserOnly, s.tokens},
 		{"POST /api/v1/tokens", BrowserOnly, s.newToken},
@@ -81,9 +83,10 @@ func (s *Server) routes() []Route {
 }
 
 const (
-	maxBody    = 64 << 10 // of a request, except for an upload
-	maxUploads = 3        // of one person at once
-	maxStreams = 20       // of events; each browser tab has one
+	maxBody      = 64 << 10 // of a request, except for an upload
+	maxUploads   = 3        // of one person at once
+	maxDownloads = 5        // of one person at once, not counting pictures and meshes
+	maxStreams   = 20       // of events; each browser tab has one
 )
 
 // Server answers requests.
@@ -95,8 +98,8 @@ type Server struct {
 	log      zerolog.Logger
 	stopping <-chan struct{}
 
-	uploads, streams slots
-	notices          notices
+	uploads, downloads, streams slots
+	looks                       sync.Map // by account ID, a *look
 
 	patience time.Duration // how long a connection may stand still while something is to be sent
 	recheck  time.Duration // how often it is asked whether a stream's person may still come in
@@ -106,7 +109,7 @@ type Server struct {
 // New prepares a server. Its event streams end with ctx, which a graceful shutdown needs.
 func New(ctx context.Context, a *auth.Auth, st *store.Store, lib *library.Library, queue *work.Queue, log zerolog.Logger) *Server {
 	return &Server{auth: a, st: st, lib: lib, queue: queue, log: log, stopping: ctx.Done(),
-		uploads: slots{most: maxUploads}, streams: slots{most: maxStreams},
+		uploads: slots{most: maxUploads}, downloads: slots{most: maxDownloads}, streams: slots{most: maxStreams},
 		patience: 30 * time.Second, recheck: 30 * time.Second, pause: time.Second}
 }
 
@@ -301,12 +304,18 @@ func (w *response) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (w *response) Write(p []byte) (int, error) {
+func (w *response) Write(p []byte) (n int, err error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	w.extend()
-	return w.ResponseWriter.Write(p)
+	for piece := range slices.Chunk(p, 32<<10) {
+		w.extend()
+		m, err := w.ResponseWriter.Write(piece)
+		if n += m; err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 // Unwrap is for http.ResponseController.

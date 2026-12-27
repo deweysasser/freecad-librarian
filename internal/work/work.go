@@ -950,6 +950,14 @@ func (q *Queue) Export(ctx context.Context, file store.File, bodies []string) ([
 	return nil, err
 }
 
+// Note tells every reader of Watch of a change to an account's designs that is none of files, such as
+// a tag.
+func (q *Queue) Note(account string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.note(account)
+}
+
 // watcher is one reader of Watch.
 type watcher struct {
 	pending []string
@@ -957,7 +965,7 @@ type watcher struct {
 }
 
 // Watch gives the ID of an account each time its index, its library.Problem, or the State of one
-// of its files has changed. Each reader gets all of them; changes that it has not received yet
+// of its files has changed, and after each Note. Each reader gets all of them; changes that it has not received yet
 // are given once. The channel is closed after ctx has ended.
 func (q *Queue) Watch(ctx context.Context) <-chan string {
 	w := &watcher{wake: make(chan struct{}, 1)}

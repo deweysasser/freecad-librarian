@@ -10,7 +10,8 @@ info:
     either only reads, or reads and writes. Browsers use their session. An ended session or a bad token gives 401.
 
     **Errors** are JSON: `{"error": "a code for programs", "message": "a sentence for people"}`. What a person may not see
-    gives the same 404 as what does not exist.
+    gives the same 404 as what does not exist. `x-errors` explains each code. `x-error-codes` lists those of a route,
+    and at the top those that any route can give.
 
     **Lists** come in pages. `next` is the `cursor` for the next page, and is empty on the last one.
 
@@ -23,6 +24,29 @@ info:
     even if they are private. Adding the tag answers with the same list as it then is. A file that comes to
     a public design from elsewhere in the library is not shared by itself: its `shared` and `shareable` are false,
     until the owner removes `public` and adds it again. Only owners get these two values.
+x-error-codes: [signed_out, other_site, internal]
+x-errors:
+  signed_out: "401: there is no session or token, or it has ended"
+  other_site: "403: a browser sent the request from another site"
+  internal: "500: the server failed, and its log says why"
+  no_database: "503: the database does not answer"
+  not_found: "404: there is no such thing, or the person may not see it"
+  not_yours: "403: only the owner may do that"
+  read_only_token: "403: the token may only read"
+  browser_only: "403: not with a token"
+  bad_query: "400: a parameter, header or body has a value that can't be used"
+  bad_tag: "400: a tag can't be written like that"
+  too_many_tags: "400: the design has as many tags as it can have"
+  bad_token: "400: the name or the end of a new token can't be used"
+  bad_path: "400: no file can be saved at this path"
+  read_only: "403: nothing can be uploaded to the person's folder"
+  exists: "409: there is a file with this name, or one that differs only in case or in how Unicode writes it"
+  changed: "For an upload 412: the file does not have the content to be replaced, or not exactly this name. For a download 409: the file is no longer the one in the list"
+  not_ready: "409: there is no preview, or not yet"
+  too_large: "413: the file or the request is too large"
+  too_many: "429: the person does too much of this at once. `Retry-After` says when to try again"
+  incomplete: "400: the request's body did not arrive"
+  disk_full: "507: the server's disk is full"
 servers:
   - url: /
 security:
@@ -32,6 +56,7 @@ paths:
   /healthz:
     get:
       summary: Whether the server works
+      x-error-codes: [no_database]
       description: It gives 503 without its database. `problem` says why no design is converted at present, or is empty.
       security: []
       responses:
@@ -90,6 +115,7 @@ paths:
   /api/v1/designs:
     get:
       summary: Search designs
+      x-error-codes: [bad_query]
       parameters:
         - {name: q, in: query, schema: {type: string}, description: "Up to 20 words. Each must be in the name, a file's name, a note or a tag"}
         - {name: tag, in: query, schema: {type: array, items: {type: string}}, explode: true, description: "The design must have all of these. An empty one means: without any tag"}
@@ -120,6 +146,7 @@ paths:
       - {$ref: "#/components/parameters/id"}
     get:
       summary: One design with its files
+      x-error-codes: [not_found]
       responses:
         "200":
           description: The design
@@ -132,6 +159,7 @@ paths:
       - {$ref: "#/components/parameters/id"}
     get:
       summary: What others see of a design, or would see if it became public now
+      x-error-codes: [not_found, not_yours]
       description: For its owner only. This changes nothing.
       responses:
         "200":
@@ -150,6 +178,7 @@ paths:
         schema: {type: string}
     put:
       summary: Add a tag to an own design
+      x-error-codes: [not_found, not_yours, read_only_token, bad_tag, too_many_tags]
       description: |
         The tag `public` shares the design with everybody who can sign in. If the list of what that shows can't be made, it is
         an error and nothing is shared.
@@ -166,6 +195,7 @@ paths:
         default: {$ref: "#/components/responses/Error"}
     delete:
       summary: Remove a tag from an own design
+      x-error-codes: [not_found, not_yours, read_only_token, bad_tag]
       responses:
         "200":
           description: The design does not have the tag
@@ -176,6 +206,7 @@ paths:
   /api/v1/tags:
     get:
       summary: Tags, and how many designs have each
+      x-error-codes: [bad_query]
       parameters:
         - {$ref: "#/components/parameters/scope"}
         - {$ref: "#/components/parameters/cursor"}
@@ -214,6 +245,7 @@ paths:
   /api/v1/folders:
     get:
       summary: Folders, and how many designs are right in each
+      x-error-codes: [bad_query]
       parameters:
         - {$ref: "#/components/parameters/scope"}
         - {$ref: "#/components/parameters/cursor"}
@@ -232,6 +264,7 @@ paths:
   /api/v1/events:
     get:
       summary: Be told when to ask again
+      x-error-codes: [too_many]
       description: |
         Server-sent events, all named `changed`. The data is `{"scope": "mine"}` when something of the person's own designs has
         changed, and `{"scope": "shared"}` when something that they see of other people's has. Ask for the lists after the
@@ -242,12 +275,16 @@ paths:
   /api/v1/files:
     put:
       summary: Upload a file
+      x-error-codes: [exists, changed, bad_path, bad_query, read_only, read_only_token, too_large, too_many, incomplete, disk_full]
       description: |
         Nothing is overwritten silently. If the path is taken the answer is 409 `exists`, unless `If-Match` names the
         content to replace. If the file has other content by then, it is 412 `changed`. A replaced file is kept for 30 days: see
         `/replaced`. Folders are made as needed. At most 3 uploads at once.
+
+        A path is also taken if a file there differs only in case or in how Unicode writes the same letters, such as
+        `jar.FCStd` for `Jar.FCStd`. To replace a file, `path` must be exactly its own.
       parameters:
-        - {name: path, in: query, required: true, schema: {type: string}, description: "In the person's folder, such as `kitchen/Jar v3.FCStd`. FCStd, 3mf, stl, step, stp or md"}
+        - {name: path, in: query, required: true, schema: {type: string}, description: "In the person's folder, such as `kitchen/Jar v3.FCStd`. FCStd, 3mf, stl, step, stp or md; at most 1,000 bytes"}
         - {name: as, in: query, schema: {type: string, enum: [next-version]}, description: "Save it under the version after the highest one there. Not with `If-Match`"}
         - {name: If-Match, in: header, schema: {type: string}, description: "The `ETag` of the content to replace"}
       requestBody:
@@ -267,7 +304,8 @@ paths:
       - {$ref: "#/components/parameters/id"}
     get:
       summary: Download a file
-      description: The `ETag` is the file's SHA-256 in quotes. A file that has changed since it was indexed gives its owner 409 `changed`.
+      x-error-codes: [not_found, changed, too_many]
+      description: The `ETag` is the file's SHA-256 in quotes. A file that has changed since it was indexed gives its owner 409 `changed`. At most 5 downloads at once, with those of replaced files.
       responses:
         "200": {description: The file, content: {application/octet-stream: {}}}
         "304": {description: It is what `If-None-Match` names}
@@ -277,6 +315,7 @@ paths:
       - {$ref: "#/components/parameters/id"}
     get:
       summary: The 3D preview of a version
+      x-error-codes: [not_found, not_ready]
       description: Always compressed, as `Content-Encoding` says. It gives 409 `not_ready` unless the conversion's status is `ready`.
       responses:
         "200": {description: The mesh in the viewer's own format, content: {application/octet-stream: {}}}
@@ -287,6 +326,7 @@ paths:
       - {$ref: "#/components/parameters/id"}
     get:
       summary: The picture of a version
+      x-error-codes: [not_found, not_ready]
       description: It gives 409 `not_ready` unless the conversion's status is `ready`.
       responses:
         "200": {description: 400 by 400 pixels, content: {image/png: {}}}
@@ -297,12 +337,14 @@ paths:
       - {$ref: "#/components/parameters/id"}
     post:
       summary: Convert an own version again if that failed
+      x-error-codes: [not_found, not_yours, read_only_token]
       responses:
         "204": {description: Noted}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/replaced:
     get:
       summary: The person's own files that uploads have replaced in the last 30 days, the newest first
+      x-error-codes: [bad_query]
       parameters:
         - {$ref: "#/components/parameters/cursor"}
         - {$ref: "#/components/parameters/limit"}
@@ -331,12 +373,14 @@ paths:
       - {$ref: "#/components/parameters/id"}
     get:
       summary: Download a replaced file
+      x-error-codes: [not_found, too_many]
       responses:
         "200": {description: The file, content: {application/octet-stream: {}}}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/tokens:
     get:
       summary: The person's tokens, the newest first
+      x-error-codes: [browser_only, bad_query]
       security: [{session: []}]
       parameters:
         - {$ref: "#/components/parameters/cursor"}
@@ -364,6 +408,7 @@ paths:
         default: {$ref: "#/components/responses/Error"}
     post:
       summary: Make a token
+      x-error-codes: [browser_only, bad_query, bad_token, too_large, incomplete]
       security: [{session: []}]
       requestBody:
         required: true
@@ -389,6 +434,7 @@ paths:
       - {$ref: "#/components/parameters/id"}
     delete:
       summary: Delete a token
+      x-error-codes: [browser_only, not_found]
       security: [{session: []}]
       responses:
         "204": {description: It no longer works}
@@ -499,4 +545,4 @@ components:
                     type: array
                     items: {type: string}
                     description: "Of a version: links that lead to nothing now. A file that turns up there later will show as well"
-        complete: {type: boolean, description: "False if `linked` and `missing` may lack something, as finding all took over 10 seconds"}
+        complete: {type: boolean, description: "False if `linked` and `missing` may lack something, as one of the files can't be read, or finding all took over 10 seconds"}

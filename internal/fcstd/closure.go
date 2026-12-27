@@ -33,10 +33,17 @@ var ErrTooMuch = errors.New("the design or its links are too large")
 // Closure returns main and every file it links to, directly or not, as paths in root. missing
 // lists the links that lead to nothing in root, or through a symlink.
 func Closure(ctx context.Context, root *os.Root, main string) (files []string, missing []string, err error) {
+	files, missing, _, err = closureWithin(ctx, root, main, maxDocument, maxClosure)
+	return files, missing, err
+}
+
+// ClosureUnread is Closure that also gives those files whose own links can't be read, so that more may
+// be missing from both lists.
+func ClosureUnread(ctx context.Context, root *os.Root, main string) (files, missing, unread []string, err error) {
 	return closureWithin(ctx, root, main, maxDocument, maxClosure)
 }
 
-func closureWithin(ctx context.Context, root *os.Root, main string, document, total int64) (files []string, missing []string, err error) {
+func closureWithin(ctx context.Context, root *os.Root, main string, document, total int64) (files, missing, unread []string, err error) {
 	main = path.Clean(main)
 	files = []string{main}
 	known := map[string]bool{main: true}
@@ -44,11 +51,14 @@ func closureWithin(ctx context.Context, root *os.Root, main string, document, to
 		found, err := links(ctx, root, files[i], document, &total)
 		// A linked file that can't be read is still sent: FreeCAD decides what that means.
 		if err != nil && (i == 0 || errors.Is(err, ErrTooMuch) || ctx.Err() != nil) {
-			return nil, nil, fmt.Errorf("reading the links of %q: %w", main, err)
+			return nil, nil, nil, fmt.Errorf("reading the links of %q: %w", main, err)
+		}
+		if err != nil {
+			unread = append(unread, files[i])
 		}
 		for _, l := range found {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if !path.IsAbs(l) {
 				l = path.Join(path.Dir(files[i]), l)
@@ -57,7 +67,7 @@ func closureWithin(ctx context.Context, root *os.Root, main string, document, to
 				continue
 			}
 			if len(known) == maxLinks {
-				return nil, nil, fmt.Errorf("%w: %q has over %d linked files", ErrTooMuch, main, maxLinks)
+				return nil, nil, nil, fmt.Errorf("%w: %q has over %d linked files", ErrTooMuch, main, maxLinks)
 			}
 			known[l] = true
 			f, err := Open(root, l)
@@ -69,5 +79,5 @@ func closureWithin(ctx context.Context, root *os.Root, main string, document, to
 			files = append(files, l)
 		}
 	}
-	return files, missing, nil
+	return files, missing, unread, nil
 }

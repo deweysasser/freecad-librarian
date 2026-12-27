@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -28,17 +30,63 @@ import (
 
 func cond(ifMatch string) library.Condition { return library.Condition{IfMatch: ifMatch} }
 
-func TestDocument(t *testing.T) {
+// documentedErrors gives the codes that the document names for each route, and under "" those that it
+// explains, and under "any" those that every route can give.
+func documentedErrors(t *testing.T) map[string][]string {
+	t.Helper()
 	var doc struct {
-		Paths map[string]map[string]any
+		Paths    map[string]map[string]yaml.Node
+		Explains map[string]string `yaml:"x-errors"`
+		Any      []string          `yaml:"x-error-codes"`
 	}
 	require.NoError(t, yaml.Unmarshal(document, &doc))
-	var documented, routed []string
+	codes := map[string][]string{"": slices.Collect(maps.Keys(doc.Explains)), "any": doc.Any}
 	for p, methods := range doc.Paths {
-		for m := range methods {
-			if m != "parameters" {
-				documented = append(documented, strings.ToUpper(m)+" "+p)
+		for m, node := range methods {
+			if m == "parameters" {
+				continue
 			}
+			var op struct {
+				Codes []string `yaml:"x-error-codes"`
+			}
+			require.NoError(t, node.Decode(&op))
+			codes[strings.ToUpper(m)+" "+p] = op.Codes
+		}
+	}
+	return codes
+}
+
+// checkError fails the test if the document does not say that this route can give this error.
+func (f *fixture) checkError(r *http.Request, a answer) {
+	f.t.Helper()
+	var e struct{ Error string }
+	if a.StatusCode < 400 || a.Header.Get("Content-Type") != "application/json" || json.Unmarshal([]byte(a.body), &e) != nil {
+		return
+	}
+	mux := http.NewServeMux()
+	for _, route := range f.routes() {
+		mux.HandleFunc(route.Pattern, route.Handle)
+	}
+	_, pattern := mux.Handler(r)
+	if pattern == "" { // no route at all
+		assert.Equal(f.t, "not_found", e.Error)
+		return
+	}
+	codes := documentedErrors(f.t)
+	named, ok := codes[strings.ReplaceAll(pattern, "...}", "}")]
+	if !ok { // TestDocument tells of that
+		return
+	}
+	assert.Contains(f.t, append(codes["any"], named...), e.Error, "openapi.yaml does not name this for %s", pattern)
+}
+
+func TestDocument(t *testing.T) {
+	var documented, routed []string
+	codes := documentedErrors(t)
+	for route, named := range codes {
+		assert.Subset(t, codes[""], named, "%s has codes that x-errors does not explain", route)
+		if strings.Contains(route, " ") {
+			documented = append(documented, route)
 		}
 	}
 	for _, r := range newFixture(t).routes() {
@@ -101,6 +149,71 @@ func TestFileThatChangesWhileItIsSent(t *testing.T) {
 	assert.Zero(t, n)
 	_, err = verified(open, sha("shared"))
 	assert.Error(t, err)
+}
+
+// A program can set back the time of a file that it writes into, but not the time of that.
+func TestFileThatChangesInSecret(t *testing.T) {
+	name, then := filepath.Join(t.TempDir(), "x"), time.Unix(1, 0)
+	require.NoError(t, os.WriteFile(name, []byte("shared"), 0o644))
+	require.NoError(t, os.Chtimes(name, then, then))
+	open, err := os.Open(name)
+	require.NoError(t, err)
+	defer open.Close()
+	s, err := verified(open, sha("shared"))
+	require.NoError(t, err)
+	time.Sleep(20 * time.Millisecond) // the clock of a file system has steps
+	require.NoError(t, os.WriteFile(name, []byte("secret"), 0o644))
+	require.NoError(t, os.Chtimes(name, then, then))
+	n, err := s.Read(make([]byte, 6))
+	assert.ErrorIs(t, err, errChanged)
+	assert.Zero(t, n)
+}
+
+func TestTooManyDownloads(t *testing.T) {
+	f, private, _ := newAccess(t)
+	a := private()
+	targets := []string{"/api/v1/files/" + a.file, "/api/v1/replaced/" + a.replaced}
+	for range 2 * maxDownloads {
+		for _, target := range targets {
+			assert.Equal(t, 200, f.as(f.ann, "GET", target, "").StatusCode, "one after another")
+		}
+	}
+	for range maxDownloads {
+		require.True(t, f.downloads.take(f.ann.ID))
+	}
+	for _, target := range targets {
+		r := f.as(f.ann, "GET", target, "")
+		assert.Equal(t, 429, r.StatusCode)
+		assert.Equal(t, "too_many", r.code())
+		assert.NotEmpty(t, r.Header.Get("Retry-After"))
+	}
+	assert.Equal(t, 200, f.as(f.ann, "GET", targets[0]+"/thumbnail", "").StatusCode, "a page shows many of these")
+	assert.Equal(t, 200, f.as(f.ann, "GET", targets[0]+"/mesh", "").StatusCode)
+	assert.Equal(t, 404, f.as(f.bob, "GET", targets[0], "").StatusCode)
+	assert.Equal(t, maxDownloads, f.downloads.count(f.ann.ID))
+}
+
+// slowly notes each piece that is written, and when it would have had to arrive.
+type slowly struct {
+	recorder
+	pieces    []int
+	deadlines int
+}
+
+func (s *slowly) SetWriteDeadline(time.Time) error { s.deadlines++; return nil }
+func (s *slowly) Write(p []byte) (int, error) {
+	s.pieces = append(s.pieces, len(p))
+	return s.recorder.Write(p)
+}
+
+// The time that a client has is for a piece, not for a whole long list.
+func TestLongAnswerIsSentInPieces(t *testing.T) {
+	w := &slowly{recorder: recorder{header: http.Header{}}}
+	long := strings.Repeat("x", 1_000_000)
+	reply(&response{ResponseWriter: w, control: http.NewResponseController(w), patience: time.Second}, 200, long)
+	assert.Equal(t, len(long)+3, w.body.Len())
+	assert.LessOrEqual(t, slices.Max(w.pieces), 32<<10)
+	assert.GreaterOrEqual(t, w.deadlines, len(w.pieces))
 }
 
 func TestPreview(t *testing.T) {
@@ -353,6 +466,24 @@ func TestSharing(t *testing.T) {
 	}
 	f.as(f.ann, "DELETE", "/api/v1/designs/"+id+"/tags/public", "").json(t, 200, &after)
 	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/designs/"+id, "").StatusCode)
+}
+
+// A list that may lack something says so.
+func TestSharingOfWhatCannotBeRead(t *testing.T) {
+	f := newFixture(t)
+	f.put(f.ann, "Broken.FCStd", "no zip file")
+	f.put(f.ann, "Rack.FCStd", freecad(t, "Broken.FCStd"))
+	f.put(f.ann, "Fine.FCStd", freecad(t, "gone.FCStd"))
+	f.index(f.ann)
+	for name, want := range map[string]bool{"Broken": false, "Rack": false, "Fine": true} {
+		var s sharingJSON
+		f.as(f.ann, "GET", "/api/v1/designs/"+f.design(f.ann, name).ID+"/sharing", "").json(t, 200, &s)
+		assert.Equal(t, want, s.Complete, name)
+		require.Len(t, s.Files, 1)
+		if name == "Rack" {
+			assert.Equal(t, []string{"Broken.FCStd"}, s.Files[0].Linked)
+		}
+	}
 }
 
 // Nothing is shared unless its owner gets the list of what is, and then nothing takes that list away.
@@ -614,6 +745,32 @@ func TestMetrics(t *testing.T) {
 	assert.Equal(t, 404, f.as(f.ann, "GET", "/metrics", "").StatusCode)
 }
 
+// Somebody who does not read must not keep the numbers from others.
+func TestMetricsWithASlowReader(t *testing.T) {
+	f := newFixture(t)
+	site := f.Metrics()
+	stuck, held := make(chan bool), make(chan bool)
+	defer close(held)
+	go site.ServeHTTP(writerFunc(func(p []byte) (int, error) { close(stuck); <-held; return len(p), nil }), f.request("GET", "/metrics", ""))
+	<-stuck
+	done := make(chan bool)
+	w := &slowly{recorder: recorder{header: http.Header{}}}
+	go func() { site.ServeHTTP(w, f.request("GET", "/metrics", "")); close(done) }()
+	select {
+	case <-done:
+		assert.Contains(t, w.body.String(), "freecad_librarian_designs 0\n")
+		assert.NotZero(t, w.deadlines, "such a reader has only so long")
+	case <-time.After(10 * time.Second):
+		assert.Fail(t, "it waits for the other reader")
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (writerFunc) Header() http.Header           { return http.Header{} }
+func (writerFunc) WriteHeader(int)               {}
+func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
+
 type recorder struct {
 	header http.Header
 	body   strings.Builder
@@ -716,12 +873,12 @@ func TestEvents(t *testing.T) {
 	// The index changes, and the queue finds a private file.
 	f.put(f.ann, "Private.FCStd", "2")
 	f.index(f.ann)
-	f.notices.note(f.ann.ID)
+	f.queue.Note(f.ann.ID)
 	ann.want(mine)
 	bob.silent()
 	f.put(f.ann, "Hook v2.FCStd", "3")
 	f.index(f.ann)
-	f.notices.note(f.ann.ID)
+	f.queue.Note(f.ann.ID)
 	ann.want(mine)
 	bob.want(shared)
 
@@ -735,8 +892,37 @@ func TestEvents(t *testing.T) {
 	f.as(f.ann, "PUT", "/api/v1/designs/"+jar+"/tags/y", "")
 	f.put(f.ann, "Private v2.FCStd", "4")
 	f.index(f.ann)
-	f.notices.note(f.ann.ID)
+	f.queue.Note(f.ann.ID)
 	bob.silent()
+}
+
+// Several pages of one person ask once for what the person sees.
+func TestStreamsShareALook(t *testing.T) {
+	f := newFixture(t)
+	f.put(f.ann, "Hook.FCStd", "1")
+	f.index(f.ann)
+	bob := store.Viewer{Account: f.bob.ID}
+	before := time.Now()
+	first, err := f.shared(t.Context(), bob, before)
+	require.NoError(t, err)
+	f.publish(f.ann, "Hook")
+	again, err := f.shared(t.Context(), bob, before)
+	require.NoError(t, err)
+	assert.Equal(t, first, again, "there is one from after what this stream was told")
+	fresh, err := f.shared(t.Context(), bob, time.Now())
+	require.NoError(t, err)
+	assert.NotEqual(t, first, fresh)
+	own, err := f.shared(t.Context(), store.Viewer{Account: f.ann.ID}, before)
+	require.NoError(t, err)
+	assert.Equal(t, first, own, "ann sees nothing of others, as bob did")
+
+	ended, end := context.WithCancel(t.Context())
+	end()
+	_, err = f.shared(ended, bob, time.Now())
+	assert.Error(t, err)
+	after, err := f.shared(t.Context(), bob, before)
+	require.NoError(t, err)
+	assert.Equal(t, fresh, after, "a look that broke off is none")
 }
 
 func TestEventsEnd(t *testing.T) {

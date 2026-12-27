@@ -89,12 +89,12 @@ func TestClosureLimitsBytes(t *testing.T) {
 	require.NoError(t, err)
 	defer root.Close()
 
-	files, _, err := closureWithin(t.Context(), root, "Main.FCStd", 1500, 5000)
+	files, _, _, err := closureWithin(t.Context(), root, "Main.FCStd", 1500, 5000)
 	require.NoError(t, err)
 	assert.Len(t, files, 3)
-	_, _, err = closureWithin(t.Context(), root, "Main.FCStd", 1000, 5000)
+	_, _, _, err = closureWithin(t.Context(), root, "Main.FCStd", 1000, 5000)
 	assert.ErrorIs(t, err, ErrTooMuch, "one document")
-	_, _, err = closureWithin(t.Context(), root, "Main.FCStd", 1500, 3000)
+	_, _, _, err = closureWithin(t.Context(), root, "Main.FCStd", 1500, 3000)
 	assert.ErrorIs(t, err, ErrTooMuch, "all together")
 }
 

@@ -20,22 +20,32 @@ func (s *Server) Metrics() http.Handler {
 	var text string
 	var made time.Time
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+	current := func(ctx context.Context) (string, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if time.Since(made) > 15*time.Second { // it reads a small file for each version
-			fresh, err := s.metrics(r.Context())
+			fresh, err := s.metrics(ctx)
 			if err != nil {
-				s.log.Err(err).Msg("Can't make the metrics")
-				http.Error(w, "the metrics can't be made", http.StatusInternalServerError)
-				return
+				return "", err
 			}
 			text, made = fresh, time.Now()
 		}
+		return text, nil
+	}
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		now, err := current(r.Context())
+		if err != nil {
+			s.log.Err(err).Msg("Can't make the metrics")
+			http.Error(w, "the metrics can't be made", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		_, _ = w.Write([]byte(text))
+		_, _ = w.Write([]byte(now))
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Who does not read the answer has only so long.
+		mux.ServeHTTP(&response{ResponseWriter: w, control: http.NewResponseController(w), patience: s.patience}, r)
+	})
 }
 
 func (s *Server) metrics(ctx context.Context) (string, error) {
