@@ -419,13 +419,13 @@ func TestHiddenVersion(t *testing.T) {
 	mine = l.design(l.ann, id)
 	require.Len(t, mine.Exports, 1)
 	assert.Equal(t, mine.Versions[0].ID, mine.Exports[0].From)
-	assert.True(t, mine.Exports[0].OfHidden)
+	assert.True(t, mine.Exports[0].Withheld)
 	_, err = l.File(ctx, Viewer{l.bob}, mine.Exports[0].ID)
 	assert.Equal(t, ErrNotFound, err)
 }
 
-// Whatever hides a version hides what was made from it, also a reason that names don't give to versions today.
-func TestExportsFollowTheirVersion(t *testing.T) {
+// The index run that finds a version hidden ends what its design shared by itself, whatever hides the version.
+func TestHiddenVersionHoldsExportsBack(t *testing.T) {
 	for reason, change := range map[string]string{
 		"grant":  `DELETE FROM grants WHERE sha256 = (SELECT sha256 FROM files WHERE id = ?)`,
 		"name":   `UPDATE files SET names_private = 1 WHERE id = ?`,
@@ -434,23 +434,40 @@ func TestExportsFollowTheirVersion(t *testing.T) {
 	} {
 		t.Run(reason, func(t *testing.T) {
 			l := newLib(t)
-			had := entries("Jar v1.FCStd", "Jar v2.FCStd", "Jar v2-Lid.stl", "Jar v2.md", "Jar v1-Lid.stl", "Jar-Rim.stl")
+			had := entries("Jar v1.FCStd", "Jar v2.FCStd", "Jar v2-Lid.stl", "Jar v1.md")
 			l.replace(l.ann, had...)
 			id := l.find(l.ann, "", "Jar")
 			l.tag(l.ann, id, Public)
+			had = append(had, entries("Jar v1-Rim.stl", "Jar v2.md")...)
+			l.replace(l.ann, had...)
 			require.Len(t, allFiles(l.design(l.bob, id)), 6)
 			_, err := l.db.Exec(change, l.design(l.ann, id).Versions[0].ID)
 			require.NoError(t, err)
-			assert.ElementsMatch(t, []string{"Jar v1.FCStd", "Jar v1-Lid.stl", "Jar-Rim.stl"}, paths(allFiles(l.design(l.bob, id))), "what was shared as of no version stays")
-
-			// New ones come while the version is as it was, and it is all right in the same run.
-			l.replace(l.ann, append(had, entries("Jar v2-Foot.stl", "Jar-Foot.stl", "Jar v1-Foot.stl")...)...)
-			theirs := paths(allFiles(l.design(l.bob, id)))
-			assert.Contains(t, theirs, "Jar v1-Foot.stl")
-			assert.NotContains(t, theirs, "Jar v2-Foot.stl")
-			assert.NotContains(t, theirs, "Jar-Foot.stl")
+			// The same run makes the version all right again.
+			l.replace(l.ann, append(had, entry("Jar v1-Foot.stl"))...)
+			theirs := l.design(l.bob, id)
+			theirs.Versions = nil
+			assert.ElementsMatch(t, []string{"Jar v2-Lid.stl", "Jar v1.md"}, paths(allFiles(theirs)))
 		})
 	}
+}
+
+// A database of before the grants had kinds: what others see stays, and counts as shared by itself.
+func TestMigrationOfGrants(t *testing.T) {
+	l := newLib(t)
+	had := entries("Jar v1.FCStd", "Jar v1.stl")
+	l.replace(l.ann, had...)
+	id := l.find(l.ann, "", "Jar")
+	l.tag(l.ann, id, Public)
+	_, err := l.db.Exec(`CREATE TABLE old (design TEXT NOT NULL REFERENCES designs (id) ON DELETE CASCADE, sha256 TEXT NOT NULL,
+			PRIMARY KEY (design, sha256)) STRICT, WITHOUT ROWID;
+		INSERT INTO old SELECT design, sha256 FROM grants; DROP TABLE grants; ALTER TABLE old RENAME TO grants;`)
+	require.NoError(t, err)
+	_, err = l.db.Exec(grantsSchema)
+	require.NoError(t, err)
+	assert.Len(t, allFiles(l.design(l.bob, id)), 2)
+	l.replace(l.ann, append(had, linked("Jar v2.FCStd", "2", "Diary.FCStd"))...)
+	assert.Equal(t, []string{"Jar v1.FCStd"}, paths(allFiles(l.design(l.bob, id))))
 }
 
 func TestSameContentPublishedTwice(t *testing.T) {
@@ -501,7 +518,7 @@ func TestPublishStartsAfresh(t *testing.T) {
 	jar, lid := as("Jar.FCStd", "J"), as("Jar.stl", "L")
 	l.replace(l.ann, jar, as("Pot.stl", "L"))
 	id := l.find(l.ann, ".", "Jar")
-	_, err := l.db.Exec(`INSERT INTO grants (design, sha256) VALUES (?, 'L')`, id)
+	_, err := l.db.Exec(`INSERT INTO grants (design, sha256, kind) VALUES (?, 'L', '')`, id)
 	require.NoError(t, err)
 	l.tag(l.ann, id, "public")
 	l.replace(l.ann, jar, lid)

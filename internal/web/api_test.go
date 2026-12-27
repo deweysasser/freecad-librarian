@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,12 +35,21 @@ func cond(ifMatch string) library.Condition { return library.Condition{IfMatch: 
 // explains, and under "any" those that every route can give.
 func documentedErrors(t *testing.T) map[string][]string {
 	t.Helper()
+	codes, err := readErrors()
+	require.NoError(t, err)
+	return codes
+}
+
+// readErrors reads the document once, as every refusal in every test is looked up in it.
+var readErrors = sync.OnceValues(func() (map[string][]string, error) {
 	var doc struct {
 		Paths    map[string]map[string]yaml.Node
 		Explains map[string]string `yaml:"x-errors"`
 		Any      []string          `yaml:"x-error-codes"`
 	}
-	require.NoError(t, yaml.Unmarshal(document, &doc))
+	if err := yaml.Unmarshal(document, &doc); err != nil {
+		return nil, err
+	}
 	codes := map[string][]string{"": slices.Collect(maps.Keys(doc.Explains)), "any": doc.Any}
 	for p, methods := range doc.Paths {
 		for m, node := range methods {
@@ -49,12 +59,14 @@ func documentedErrors(t *testing.T) map[string][]string {
 			var op struct {
 				Codes []string `yaml:"x-error-codes"`
 			}
-			require.NoError(t, node.Decode(&op))
+			if err := node.Decode(&op); err != nil {
+				return nil, err
+			}
 			codes[strings.ToUpper(m)+" "+p] = op.Codes
 		}
 	}
-	return codes
-}
+	return codes, nil
+})
 
 // checkError fails the test if the document does not say that this route can give this error.
 func (f *fixture) checkError(r *http.Request, a answer) {
@@ -77,7 +89,7 @@ func (f *fixture) checkError(r *http.Request, a answer) {
 	if !ok { // TestDocument tells of that
 		return
 	}
-	assert.Contains(f.t, append(codes["any"], named...), e.Error, "openapi.yaml does not name this for %s", pattern)
+	assert.Contains(f.t, slices.Concat(codes["any"], named), e.Error, "openapi.yaml does not name this for %s", pattern)
 }
 
 func TestDocument(t *testing.T) {

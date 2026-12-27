@@ -710,7 +710,7 @@ function drawSharing() {
     missing.length && paths(missing),
     (linked.length || missing.length) && el('p', {}, 'The FreeCAD file of an assembly contains the paths of its linked parts, so others can read those. Later changes to linked parts show too.'),
     (linked.length || missing.length) && !s.public && el('p', {className: 'w'}, 'If somebody else made this design, code in it could give the files that it links to away. Share it only if everybody may have them.'),
-    el('p', {}, 'New versions of this design will be shared as well. If one links to other files than these, others don’t see it, nor its exports and notes, until you remove the tag “public” and add it again.'),
+    el('p', {}, 'New versions of this design will be shared as well. If one links to other files than these, others don’t see it, and of the exports and notes they see only those in this list, until you remove the tag “public” and add it again.'),
     !s.complete && el('p', {className: 'w'}, 'This list may be incomplete, as it can’t be told what every file links to.'),
   ].filter(Boolean));
   $('s-yes').hidden = s.public;

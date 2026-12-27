@@ -112,8 +112,8 @@ func grantAll(ctx context.Context, tx *sql.Tx, design string) error {
 		WHERE d.id = ? AND `+publishable("f"), design); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256)
-		SELECT d.id, f.sha256 FROM files f JOIN designs d ON d.id = f.design
+	_, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256, kind)
+		SELECT d.id, f.sha256, '' FROM files f JOIN designs d ON d.id = f.design
 		WHERE d.id = ? AND `+publishable("f")+` ON CONFLICT DO NOTHING`, design)
 	return err
 }

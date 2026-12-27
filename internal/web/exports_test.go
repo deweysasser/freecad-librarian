@@ -20,13 +20,13 @@ func (f *fixture) seesOf(names ...string) (seen []string) {
 	d := f.design(f.ann, "Rack")
 	theirs := f.as(f.bob, "GET", "/api/v1/designs/"+d.ID, "").body
 	sharing := f.as(f.ann, "GET", "/api/v1/designs/"+d.ID+"/sharing", "").body
-	exports := 0
+	why, exports := f.reasons(), 0
 	for _, x := range slices.Concat(d.Exports, d.LooseExports, d.Notes) {
 		got := f.as(f.bob, "GET", "/api/v1/files/"+x.ID, "").StatusCode == 200
 		assert.Equal(f.t, got, *x.Shared, x.Path)
 		assert.Equal(f.t, got, strings.Contains(theirs, x.ID), x.Path)
 		assert.Equal(f.t, got, strings.Contains(sharing, x.ID), x.Path)
-		assert.Equal(f.t, got, f.why(x.ID) == "", x.Path)
+		assert.False(f.t, got && why[x.ID] != "", x.Path)
 		if x.Kind == store.KindNote {
 			found := f.as(f.bob, "GET", "/api/v1/designs?q="+url.QueryEscape(word(x.Path)), "").body
 			assert.Equal(f.t, got, strings.Contains(found, d.ID), "found by a word in "+x.Path)
@@ -55,8 +55,8 @@ func word(p string) string {
 	}, strings.ToLower(p))
 }
 
-// why is the reason that Ann gets for a file of Rack that others don't see.
-func (f *fixture) why(id string) string {
+// reasons is why Ann is told that others don't see files of Rack, by ID.
+func (f *fixture) reasons() map[string]string {
 	f.t.Helper()
 	type file struct{ ID, Hidden string }
 	var d struct {
@@ -64,13 +64,11 @@ func (f *fixture) why(id string) string {
 		Loose                    []file `json:"loose_exports"`
 	}
 	f.as(f.ann, "GET", "/api/v1/designs/"+f.design(f.ann, "Rack").ID, "").json(f.t, 200, &d)
+	why := map[string]string{}
 	for _, x := range slices.Concat(d.Versions, d.Exports, d.Loose, d.Notes) {
-		if x.ID == id {
-			return x.Hidden
-		}
+		why[x.ID] = x.Hidden
 	}
-	require.Fail(f.t, "not there")
-	return ""
+	return why
 }
 
 func (f *fixture) idOf(name string) string {
@@ -108,152 +106,156 @@ func (f *fixture) shareAgain() {
 	require.Equal(f.t, 200, f.as(f.ann, "PUT", target+"/tags/public", "").StatusCode)
 }
 
-// Exports and notes have no links, but what is in them can come from a hidden version.
-func TestExportsOfAHiddenVersion(t *testing.T) {
-	hidden := []string{"Rack v3.3mf", "Rack v3.md", "Rack v3.step", "Rack v3.stl", "Rack v3-Leg.stl"}
-	loose := []string{"Rack.3mf", "Rack.step", "Rack.stl", "Rack v9.stl"}
-	slices.Sort(hidden)
-	slices.Sort(loose)
-	all := slices.Sorted(slices.Values(slices.Concat(hidden, loose)))
-	unnoted := slices.DeleteFunc(slices.Clone(all), func(name string) bool { return name == "Rack v3.md" }) // a note needs its version
-	private := freecad(t, "parts/Foot.FCStd", "Diary.FCStd")
+// others are the exports and notes of Rack that nobody else may see while a version of it is hidden, whatever their names
+// say. All can be of a version 3.
+var others = []string{"RACK V3.stl", "Rack - v3.3mf", "Rack v1-Leg v3.stl", "Rack v1.3mf", "Rack v1.md", "Rack v3-Leg.stl", "Rack v3.3mf",
+	"Rack v3.md", "Rack v3.step", "Rack-Leg v3.stl", "Rack-v3.stl", "Rack.stl"}
 
-	t.Run("with it", func(t *testing.T) {
-		f := rackFixture(t)
-		f.save(all...)
-		f.save("Rack v1.stl")
-		f.change("Rack v3.FCStd", private)
-		assert.Empty(t, f.seesOf(all...))
-		assert.Equal(t, []string{"Rack v1.stl"}, f.seesOf("Rack v1.stl"), "an ordinary one is shared as before")
-		assert.Equal(t, `Others don't see it, as the version that it was made from links to files that you have not agreed to share: "Diary.FCStd".`, f.why(f.idOf("Rack v3.3mf")))
-		assert.Contains(t, f.why(f.idOf("Rack.stl")), "may be made from a version that they did not see")
-
-		f.shareAgain()
-		assert.Equal(t, all, f.seesOf(all...))
-	})
-	t.Run("after it", func(t *testing.T) {
-		f := rackFixture(t)
-		f.change("Rack v3.FCStd", private)
-		f.save(all...)
-		f.save("Rack v1.3mf", "Rack v1.md")
-		f.index(f.ann)
-		assert.Empty(t, f.seesOf(all...))
-		assert.Equal(t, []string{"Rack v1.3mf", "Rack v1.md"}, f.seesOf("Rack v1.3mf", "Rack v1.md"))
-		f.index(f.ann)
-		assert.Empty(t, f.seesOf(all...), "nor later")
-		f.shareAgain()
-		assert.Equal(t, all, f.seesOf(all...))
-	})
-	t.Run("before it", func(t *testing.T) {
-		f := rackFixture(t)
-		f.save(all...)
-		f.index(f.ann)
-		assert.Equal(t, unnoted, f.seesOf(all...))
-		f.change("Rack v3.FCStd", private)
-		assert.Equal(t, loose, f.seesOf(all...), "what was shared stays so, unless its name says that it is of the hidden version")
-	})
-	// What was made from a hidden version is still that when the version has changed or gone.
-	for name, end := range map[string]func(f *fixture){
-		"the version goes":    func(f *fixture) { f.gone("Rack v3.FCStd") },
-		"the version changes": func(f *fixture) { f.put(f.ann, "Rack v3.FCStd", freecad(t, "parts/Foot.FCStd")) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := rackFixture(t)
-			f.save(all...)
-			f.change("Rack v3.FCStd", private)
-			end(f)
-			f.index(f.ann)
-			f.index(f.ann)
-			assert.Empty(t, f.seesOf(all...))
-			assert.Contains(t, f.why(f.idOf("Rack v3.3mf")), "may be made from")
-			f.save("Rack v1.stl", "Rack v8.stl")
-			f.index(f.ann)
-			assert.Equal(t, []string{"Rack v1.stl", "Rack v8.stl"}, f.seesOf("Rack v1.stl", "Rack v8.stl"), "new ones are shared again")
-			f.shareAgain()
-			assert.Subset(t, f.seesOf(all...), unnoted)
-		})
-	}
-	t.Run("saved while the version goes", func(t *testing.T) {
-		f := rackFixture(t)
-		f.change("Rack v3.FCStd", private)
-		f.save(all...)
-		f.gone("Rack v3.FCStd")
-		f.index(f.ann)
-		assert.Empty(t, f.seesOf(all...))
-	})
-	t.Run("a part links elsewhere", func(t *testing.T) {
-		f := rackFixture(t)
-		f.save("Rack v1.stl", "Rack.stl")
-		f.change("parts/Foot.FCStd", freecad(t, "../Diary.FCStd"), "Rack v2.FCStd", freecad(t, "parts/Gone.FCStd"))
-		assert.Empty(t, f.seesOf("Rack v1.stl", "Rack.stl"))
-		f.save("Rack v2.stl")
-		f.index(f.ann)
-		assert.Equal(t, []string{"Rack v2.stl"}, f.seesOf("Rack v2.stl"))
-	})
-	// The other reasons for which others don't see a version.
+// While others don't see a version of a design, they see only those of its exports and notes that its owner agreed to
+// share, and that does not end by itself.
+func TestExportsWhileAVersionIsHidden(t *testing.T) {
 	secret := freecad(t, "parts/Gone.FCStd")
-	t.Run("the version was elsewhere", func(t *testing.T) {
-		f := rackFixture(t)
-		f.put(f.ann, "Secret.FCStd", secret)
-		f.index(f.ann)
-		f.change("Rack v3.FCStd", secret)
-		f.save(all...)
-		f.save("Rack v1.stl")
-		f.index(f.ann)
-		assert.Empty(t, f.seesOf(all...))
-		assert.Equal(t, []string{"Rack v1.stl"}, f.seesOf("Rack v1.stl"))
-		assert.Equal(t, "Others don't see it, as they don't see the version that it was made from.", f.why(f.idOf("Rack v3.3mf")))
-		f.gone("Rack v3.FCStd")
-		f.index(f.ann)
-		assert.Empty(t, f.seesOf(all...))
-		f.change("Rack v3.FCStd", secret)
-		f.shareAgain()
-		assert.Equal(t, all, f.seesOf(all...))
-	})
-	t.Run("a version is moved there with its exports", func(t *testing.T) {
-		f := rackFixture(t)
-		f.put(f.ann, "Secret.FCStd", secret)
-		f.index(f.ann)
-		f.gone("Secret.FCStd")
-		f.save(all...)
-		f.change("Rack v3.FCStd", secret)
-		assert.Empty(t, f.seesOf(all...))
-	})
-	t.Run("a version that was hidden and is saved anew", func(t *testing.T) {
-		f := rackFixture(t)
-		f.put(f.ann, "Secret.FCStd", secret)
-		f.index(f.ann)
-		f.change("Rack v3.FCStd", secret)
-		f.save("Rack v3.3mf")
-		f.index(f.ann)
-		f.change("Rack v3.FCStd", freecad(t, "parts/Gone.FCStd", "parts/Foot.FCStd", "Rack v3.FCStd"))
-		f.save("Rack v3.stl")
-		f.index(f.ann)
-		assert.Equal(t, []string{"Rack v3.stl"}, f.seesOf("Rack v3.3mf", "Rack v3.stl"), "the older one shows what was there before")
-	})
-	t.Run("a conflicting copy", func(t *testing.T) {
-		f := rackFixture(t)
-		f.put(f.ann, "Rack v1.sync-conflict-20260101-120000-ABCDEFG.FCStd", secret)
-		f.save(all...)
-		f.save("Rack v1.stl")
-		f.save("Rack v1.sync-conflict-20260101-120000-ABCDEFG.stl")
-		f.index(f.ann)
-		assert.Empty(t, f.seesOf(all...))
-		assert.Equal(t, []string{"Rack v1.stl"}, f.seesOf("Rack v1.stl"), "its name says that it is of the version itself")
-		conflicts := f.design(f.ann, "Rack").Conflicts
-		require.Len(t, conflicts, 2)
-		for _, c := range conflicts {
-			assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/files/"+c.ID, "").StatusCode)
+	listed := []string{"Rack v1-Listed.stl", "Rack v2.md", "Rack-Listed v3.stl"}
+	restore := func(f *fixture) { f.put(f.ann, "parts/Foot.FCStd", freecad(t)) }
+	without := func(name string) func(f *fixture) { return func(f *fixture) { f.gone(name) } }
+	save := func(name, content string) func(f *fixture) { return func(f *fixture) { f.put(f.ann, name, content) } }
+	private := save("Rack v3.FCStd", freecad(t, "parts/Foot.FCStd", "Diary.FCStd"))
+	for name, c := range map[string]struct{ hide, end func(f *fixture) }{
+		"links, and it goes": {private, without("Rack v3.FCStd")},
+		"links, and it is renamed": {private, func(f *fixture) {
+			require.NoError(t, os.Rename(filepath.Join(f.root, "ann", "Rack v3.FCStd"), filepath.Join(f.root, "ann", "Shelf.FCStd")))
+		}},
+		"links, and it is fixed":               {private, save("Rack v3.FCStd", freecad(t, "parts/Foot.FCStd"))},
+		"links, beside one without a number":   {save("Rack.FCStd", freecad(t, "Diary.FCStd")), without("Rack.FCStd")},
+		"links, and names differ only in case": {save("RACK v1.FCStd", freecad(t, "Diary.FCStd")), without("RACK v1.FCStd")},
+		"links that can't be read":             {save("Rack v3.FCStd", "no zip file"), without("Rack v3.FCStd")},
+		"links of a part":                      {save("parts/Foot.FCStd", freecad(t, "../Diary.FCStd")), restore},
+		"it was elsewhere":                     {save("Rack v3.FCStd", secret), without("Rack v3.FCStd")},
+		"it was elsewhere, and is saved anew":  {save("Rack v3.FCStd", secret), save("Rack v3.FCStd", freecad(t, "parts/Gone.FCStd", "parts/Foot.FCStd"))},
+		"a conflicting copy": {save("Rack v1.sync-conflict-20260101-120000-ABCDEFG.FCStd", secret),
+			without("Rack v1.sync-conflict-20260101-120000-ABCDEFG.FCStd")},
+	} {
+		orders := []string{"export first"}
+		if strings.HasPrefix(name, "links, and it") { // how it is hidden makes no difference to the order
+			orders = append(orders, "together", "version first", "export as the version goes")
 		}
-	})
-	t.Run("a name for the owner only", func(t *testing.T) {
-		f := rackFixture(t)
-		f.put(f.ann, "Rack-Leg v1.FCStd", freecad(t, "Leg.FCStd")) // private, and "Rack v1-Leg" can be of it
-		f.save("Rack v1-Leg.stl", "Rack v1.stl", "Rack.stl")
-		f.index(f.ann)
-		assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/files/"+f.idOf("Rack v1-Leg.stl"), "").StatusCode)
-		for _, name := range []string{"Rack v1.stl", "Rack.stl"} {
-			assert.Equal(t, 200, f.as(f.bob, "GET", "/api/v1/files/"+f.idOf(name), "").StatusCode, "no version is hidden")
+		for _, order := range orders {
+			t.Run(name+"/"+order, func(t *testing.T) {
+				t.Parallel()
+				f := newFixture(t)
+				f.put(f.ann, "Rack v1.FCStd", freecad(t, "parts/Foot.FCStd", "parts/Gone.FCStd"))
+				f.put(f.ann, "Rack v2.FCStd", freecad(t, "parts/Gone.FCStd", "parts/Gone.FCStd")) // others always see it
+				f.put(f.ann, "Secret.FCStd", secret)
+				restore(f)
+				f.save(listed...)
+				f.index(f.ann)
+				f.publish(f.ann, "Rack")
+
+				if order == "export first" {
+					f.save(others...)
+					f.index(f.ann)
+					assert.Subset(t, f.seesOf(others...), []string{"Rack-v3.stl", "Rack.stl"}, "nothing is hidden yet")
+				}
+				c.hide(f)
+				if order == "together" {
+					f.save(others...)
+				}
+				f.index(f.ann)
+				if order == "version first" {
+					f.save(others...)
+					f.index(f.ann)
+				}
+				check := func(when string) {
+					assert.Empty(t, f.seesOf(others...), when)
+					assert.Equal(t, listed, f.seesOf(listed...), when)
+				}
+				check("hidden")
+
+				c.end(f)
+				if order == "export as the version goes" {
+					f.save(others...)
+				}
+				f.index(f.ann)
+				check("ended")
+				f.index(f.ann)
+				assert.Contains(t, f.reasons()[f.idOf("Rack-v3.stl")], "has or had a version that they don't see")
+				from := filepath.Join(f.root, "ann", "Rack-v3.stl")
+				require.NoError(t, os.Rename(from, filepath.Join(f.root, "ann", "Rack v2-Leg.stl")))
+				f.index(f.ann)
+				assert.Empty(t, f.seesOf("Rack v2-Leg.stl"), "renamed")
+				require.NoError(t, os.Rename(filepath.Join(f.root, "ann", "Rack v2-Leg.stl"), from))
+				f.save("Rack v2-New.stl")
+				f.index(f.ann)
+				check("back")
+				assert.Equal(t, []string{"Rack v2-New.stl"}, f.seesOf("Rack v2-New.stl"), "new ones are shared again")
+
+				c.hide(f)
+				f.index(f.ann)
+				check("hidden again")
+				assert.Empty(t, f.seesOf("Rack v2-New.stl"))
+				f.shareAgain()
+				assert.Subset(t, f.seesOf(others...), []string{"RACK V3.stl", "Rack v1.3mf", "Rack-v3.stl", "Rack.stl"})
+				assert.ElementsMatch(t, append(listed, "Rack v2-New.stl"), f.seesOf(append(listed, "Rack v2-New.stl")...))
+			})
 		}
-	})
+	}
+}
+
+// What is deleted before a version is hidden, and comes back after, is held back too.
+func TestExportAwayWhileAVersionIsHidden(t *testing.T) {
+	f := rackFixture(t)
+	f.save("Rack.stl")
+	f.index(f.ann)
+	assert.Equal(t, []string{"Rack.stl"}, f.seesOf("Rack.stl"))
+	f.gone("Rack.stl")
+	f.index(f.ann)
+	f.change("Rack v3.FCStd", freecad(t, "Diary.FCStd"))
+	f.gone("Rack v3.FCStd")
+	f.index(f.ann)
+	f.save("Rack.stl")
+	f.index(f.ann)
+	assert.Empty(t, f.seesOf("Rack.stl"))
+}
+
+// A copy of a hidden version under the name of an export is no way around either.
+func TestHiddenVersionAsAnExport(t *testing.T) {
+	f := rackFixture(t)
+	private := freecad(t, "Diary.FCStd")
+	f.change("Rack v3.FCStd", private)
+	f.put(f.ann, "Rack.stl", private)
+	f.index(f.ann)
+	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/files/"+f.idOf("Rack.stl"), "").StatusCode)
+}
+
+func TestExportsOfVersionsThatOthersSee(t *testing.T) {
+	f := rackFixture(t)
+	f.change("Rack v2.FCStd", freecad(t, "parts/Foot.FCStd"))
+	f.save("Rack v1.3mf", "Rack v2.md", "Rack v2-Leg.step", "Rack-v3.stl", "Rack.stl")
+	f.index(f.ann)
+	f.shows("Rack v2.FCStd", true)
+	want := []string{"Rack v1.3mf", "Rack v2-Leg.step", "Rack v2.md", "Rack-v3.stl", "Rack.stl"}
+	assert.Equal(t, want, f.seesOf(want...))
+
+	// A name that fits a private design is the owner's alone, and hides nothing else.
+	f.put(f.ann, "Rack-Leg v1.FCStd", freecad(t, "Leg.FCStd"))
+	f.save("Rack v1-Leg.stl")
+	f.index(f.ann)
+	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/files/"+f.idOf("Rack v1-Leg.stl"), "").StatusCode)
+	assert.Equal(t, 200, f.as(f.bob, "GET", "/api/v1/files/"+f.idOf("Rack v1.3mf"), "").StatusCode)
+}
+
+// Between a save and the next index others get what was shared before, or nothing.
+func TestExportSavedButNotIndexed(t *testing.T) {
+	f := rackFixture(t)
+	f.save("Rack.stl")
+	f.index(f.ann)
+	target := "/api/v1/files/" + f.idOf("Rack.stl")
+	assert.Equal(t, 200, f.as(f.bob, "GET", target, "").StatusCode)
+	f.put(f.ann, "Rack v3.FCStd", freecad(t, "Diary.FCStd"))
+	f.put(f.ann, "Rack.stl", "made of v3")
+	r := f.as(f.bob, "GET", target, "")
+	assert.Equal(t, 404, r.StatusCode)
+	assert.NotContains(t, r.body, "made of v3")
+	f.index(f.ann)
+	assert.Equal(t, 404, f.as(f.bob, "GET", target, "").StatusCode)
 }

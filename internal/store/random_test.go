@@ -22,7 +22,9 @@ type model struct {
 	files     map[string]string // content by path
 	places    map[string]set    // by content: the designs it has been on, "" for none
 	published map[string]set    // by design: what it had when the owner added public, or got since as its own
-	promised  map[string]set    // by design: what others must see for as long as it is there
+	listed    map[string]set    // by design: what it had when the owner added public
+	held      map[string]set    // by design: exports and notes it had or got while a version was hidden, and which were not listed
+	promised  map[string]set    // by design: what others must see for as long as it is there; for what is not listed, see auto
 }
 
 type set map[string]bool
@@ -40,6 +42,9 @@ func designOf(p string) string {
 }
 
 func isVersion(p string) bool { return entry(p).Kind == KindDesign }
+
+// auto is content that is promised only for files of this kind.
+func auto(p, content string) string { return entry(p).Kind + " " + content }
 
 // place is the design that the file is on, if that is in its own folder. An export or note is
 // made from the version that it is named for, in whatever folder that is; an export of a
@@ -67,19 +72,10 @@ func (m *model) place(p string) string {
 	return ""
 }
 
-// source is the version in the same folder that an export or note is named for, or "".
-func (m *model) source(p string) string {
-	stem, _, _ := strings.Cut(path.Base(p), ".")
-	version, _, _ := strings.Cut(stem, "-")
-	if v := path.Dir(p) + "/" + version + ".FCStd"; !isVersion(p) && m.files[v] != "" {
-		return v
-	}
-	return ""
-}
-
 // TestSharingAtRandom checks three promises over random changes to a library. Content that was
 // only ever in private designs is not served to others, unless public was added to the design
-// it is on after it got there. No export or note is served without the version it was made from. And
+// it is on after it got there. While a public design has a hidden version, of its exports and notes only those
+// are served that it had when public was added, and the others not later either. And
 // what is new on a public design is served at once, an export or note if the design has nothing hidden.
 //
 // SHARING_SEED=1000 SHARING_TIME=10m starts at another seed and runs for longer.
@@ -111,7 +107,7 @@ func TestSharingAtRandom(t *testing.T) {
 	for ; time.Since(start) < limit || (served == 0 || hidden == 0) && seed < first+50; seed++ {
 		r := rand.New(rand.NewPCG(seed, 4))
 		l := newLib(t)
-		m := &model{map[string]string{}, map[string]set{}, map[string]set{}, map[string]set{}}
+		m := &model{map[string]string{}, map[string]set{}, map[string]set{}, map[string]set{}, map[string]set{}, map[string]set{}}
 		history := []string{}
 		contents := 0
 		fresh := func() string { contents++; return fmt.Sprint("c", contents) }
@@ -167,9 +163,11 @@ func TestSharingAtRandom(t *testing.T) {
 					if !public[d] && r.IntN(2) == 0 {
 						history = append(history, "publish "+d)
 						l.tag(l.ann, ids[d], Public)
+						delete(m.held, d)
 						for p, content := range m.files {
 							if m.place(p) == d && entry(p).Kind != KindConflict {
 								add(m.published, d, content)
+								add(m.listed, d, content)
 								add(m.promised, d, content)
 							}
 						}
@@ -181,6 +179,7 @@ func TestSharingAtRandom(t *testing.T) {
 					history = append(history, "unpublish "+d)
 					require.NoError(t, l.RemoveTag(ctx, l.ann, ids[d], Public))
 					delete(m.published, d)
+					delete(m.listed, d)
 					delete(m.promised, d)
 				}
 			default: // files change, one or two at a time
@@ -240,6 +239,7 @@ func TestSharingAtRandom(t *testing.T) {
 						continue
 					}
 					delete(m.published, d) // what was shared before counts no more
+					delete(m.listed, d)
 					if ids[d] != "" {
 						for p := range m.files {
 							content := m.files[p]
@@ -259,7 +259,7 @@ func TestSharingAtRandom(t *testing.T) {
 					}
 					add(m.published, d, content) // it was never anywhere else
 					if !old[content] && isVersion(p) {
-						add(m.promised, d, content)
+						add(m.promised, d, auto(p, content))
 					} else if !old[content] {
 						made[p] = d
 					}
@@ -276,8 +276,21 @@ func TestSharingAtRandom(t *testing.T) {
 				}
 			}
 			for p, d := range made {
+				add(m.promised, d, auto(p, m.files[p]))
+			}
+			for d := range public {
 				if !had[d] && !secretive[d] {
-					add(m.promised, d, m.files[p])
+					continue
+				}
+				for p, content := range m.files {
+					if m.place(p) == d && !isVersion(p) && !m.listed[d][content] {
+						add(m.held, d, content)
+					}
+				}
+				for promise := range m.promised[d] {
+					if kind, _, one := strings.Cut(promise, " "); one && kind != KindDesign {
+						delete(m.promised[d], promise)
+					}
 				}
 			}
 			var orphans int
@@ -287,12 +300,11 @@ func TestSharingAtRandom(t *testing.T) {
 			for p, content := range before {
 				require.True(t, public[designOf(p)] && m.files[p] == content && m.published[designOf(p)][content],
 					"seed %d: others are served %s=%s: %v", seed, p, content, history)
-				v := m.source(p)
-				require.True(t, v == "" || before[v] != "", "seed %d: others are served %s, but not %s: %v", seed, p, v, history)
+				require.True(t, isVersion(p) || !m.held[designOf(p)][content], "seed %d: others are served %s=%s: %v", seed, p, content, history)
 			}
 			for p, content := range m.files {
 				d := m.place(p)
-				if public[d] && entry(p).Kind != KindConflict && m.promised[d][content] && (m.source(p) == "" || before[m.source(p)] != "") {
+				if public[d] && entry(p).Kind != KindConflict && (m.promised[d][content] || m.promised[d][auto(p, content)]) {
 					require.Equal(t, content, before[p], "seed %d: %s=%s is hidden: %v", seed, p, content, history)
 				}
 			}

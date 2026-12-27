@@ -94,7 +94,7 @@ api -X DELETE "$LIBRARIAN/api/v1/designs/$design/tags/kitchen" | jq -c .tags
 
 The tag `public` shares the design with everybody who can sign in. Show the owner first what that is, and send the
 `ETag` of what they saw. If anything has changed since then, the answer is 412 `changed` and nothing is shared. The list also has all that the
-versions link to. A later version that links to anything else, and what is exported from it, is not shared until its owner removes `public` and adds it
+versions link to. A later version that links to anything else is not shared, nor are exports and notes that were not in the list, until its owner removes `public` and adds it
 again: `hidden` in the design says so.
 
 ```sh

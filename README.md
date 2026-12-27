@@ -75,10 +75,9 @@ the same folder. The page lists what others will see before it adds the tag.
   you see before sharing has all those files, also the missing ones. Share the design only if everybody may have them.
 - **A version that links to something you have not agreed to stays hidden from others**, also if it does so through a
   part that you did agree to. The page says which file it is. Remove `public` and add it again to see the new list and share it.
-- **Exports and notes of a version that others don't see are hidden too**, whatever the reason. So are new ones whose
-  name does not say which version they are of (`Rack.stl`), while the design has a hidden version or a conflicting copy. They
-  stay hidden when that version changes or goes, until you remove `public` and add it again. What was shared before
-  under such a name stays shared.
+- **While others don't see one of the versions, whatever the reason, they see only those exports and notes that were in
+  the list when you added `public`.** The rest stays hidden, also when that version changes or goes, until you remove `public`
+  and add it again. A conflicting copy that Syncthing made of a version counts as such a version.
 - **Names of linked parts are left out of what others see, but not those of parts that an add-on such as A2plus has
   imported.** They look like any other solid.
 - **Taking somebody out of the sign-in group ends their access only with their session (up to 7 days) and their tokens
