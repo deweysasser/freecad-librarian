@@ -875,7 +875,7 @@ async function refresh() {
       refreshAgain = false;
       await whoami();
       await Promise.all([load(), loadIndex(), loadDesign(), followSharing()]);
-      if (view().design && !shown && !leaving) route();
+      if (view().design && !shown) route();
     }
   } catch (e) {
     if (e.status === 401) signedOut();
