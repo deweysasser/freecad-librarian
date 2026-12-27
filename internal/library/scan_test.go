@@ -781,3 +781,34 @@ func TestKindOfAProblem(t *testing.T) {
 	assert.Equal(t, "missing", l.Kind(l.ann.ID), "a file that is too large does not hide it")
 	require.NoError(t, os.Rename(l.dir+".away", l.dir))
 }
+
+// A version that was read before, and then grows too large or can't be read, holds its design back the same way.
+func TestKnownVersionThatCanNoLongerBeRead(t *testing.T) {
+	for name, change := range map[string]func(l *lib, p string){
+		"large":      func(l *lib, p string) { require.NoError(t, os.Truncate(p, fcstd.MaxFile+1)) },
+		"unreadable": func(l *lib, p string) { l.write("Jar v2.FCStd", "2 changed"); require.NoError(t, os.Chmod(p, 0)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLib(t)
+			l.write("Jar v1.FCStd", "1")
+			l.write("Jar v2.FCStd", "2")
+			l.settle()
+			p, err := l.st.Search(t.Context(), store.Viewer{Account: l.ann.ID}, store.Query{})
+			require.NoError(t, err)
+			require.Len(t, p.Designs, 1)
+			id := p.Designs[0].ID
+			require.NoError(t, l.st.AddTag(t.Context(), l.ann.ID, id, store.Public))
+			change(l, filepath.Join(l.dir, "Jar v2.FCStd"))
+			defer func() { _ = os.Chmod(filepath.Join(l.dir, "Jar v2.FCStd"), 0o644) }()
+			l.write("Jar v2-Lid.stl", "lid")
+			l.settle()
+			assert.NotContains(t, l.problem(), "index")
+			theirs, err := l.st.Design(t.Context(), store.Viewer{Account: l.account("bob").ID}, id)
+			require.NoError(t, err)
+			assert.Empty(t, append(theirs.Exports, theirs.LooseExports...))
+			mine, err := l.st.Design(t.Context(), store.Viewer{Account: l.ann.ID}, id)
+			require.NoError(t, err)
+			assert.Len(t, append(mine.Exports, mine.LooseExports...), 1)
+		})
+	}
+}

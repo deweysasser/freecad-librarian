@@ -618,3 +618,32 @@ func TestUnseenVersion(t *testing.T) {
 	theirs.Versions = nil
 	assert.ElementsMatch(t, []string{"Jar v1-Lid.stl"}, paths(allFiles(theirs)))
 }
+
+// A version that could be read before, and a conflict copy, are unseen as well.
+func TestUnseenKnownVersionAndCopy(t *testing.T) {
+	for name, change := range map[string]func(had []Entry) []Entry{
+		"known": func(had []Entry) []Entry {
+			had[1].Unseen = true // Jar v2, as it was read before
+			return had
+		},
+		"copy": func(had []Entry) []Entry {
+			return append(had, Entry{Path: "Jar v2.sync-conflict-20260101-120000-ABCDEFG.FCStd", Kind: KindConflict, Unseen: true})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLib(t)
+			had := entries("Jar v1.FCStd", "Jar v2.FCStd", "Jar v2-Lid.stl")
+			l.replace(l.ann, had...)
+			id := l.find(l.ann, ".", "Jar")
+			l.tag(l.ann, id, Public)
+			had = append(had, entry("Jar v2-Rim.stl")) // shared by itself, as it is new
+			l.replace(l.ann, had...)
+			require.Len(t, allFiles(l.design(l.bob, id)), 4)
+			had = change(append(had, entry("Jar v2-Foot.stl")))
+			l.replace(l.ann, had...)
+			theirs := l.design(l.bob, id)
+			assert.ElementsMatch(t, []string{"Jar v1.FCStd", "Jar v2.FCStd", "Jar v2-Lid.stl"}, paths(allFiles(theirs)))
+			assert.Len(t, l.design(l.ann, id).Versions, 2, "the version stays as it was")
+		})
+	}
+}

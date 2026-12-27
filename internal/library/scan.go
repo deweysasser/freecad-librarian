@@ -154,7 +154,12 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 		return next // ctx has ended
 	}
 	for _, p := range s.unseen {
-		entries = append(entries, store.Entry{Path: p, Kind: store.KindDesign, Unseen: true})
+		kind, _ := kindOf(path.Base(p))
+		if i := slices.IndexFunc(entries, func(e store.Entry) bool { return e.Path == p }); i >= 0 {
+			entries[i].Unseen = true // what it was before it grew so large
+		} else {
+			entries = append(entries, store.Entry{Path: p, Kind: kind, Unseen: true})
+		}
 	}
 	if len(f.since) == 0 {
 		f.unsettled = time.Time{} // and not before, as a file may change at every read
@@ -270,14 +275,17 @@ func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error)
 				if err != nil {
 					return err
 				}
+				if len(s.files)+len(s.unseen) == maxFiles {
+					return errTooMany
+				}
 				if info.Size() > fcstd.MaxFile {
 					s.large++
-					if kind == store.KindDesign {
+					if unseeable(p, kind) {
 						s.unseen = append(s.unseen, p)
 					}
 					return nil
 				}
-				if len(s.files) == maxFiles {
+				if len(s.files)+len(s.unseen) == maxFiles {
 					return errTooMany
 				}
 				s.files[p] = statOf(info)
@@ -329,6 +337,11 @@ func readDir(folder *os.Root, dir string, each func(fs.DirEntry) error) error {
 func ignored(name string) bool {
 	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "~syncthing~") ||
 		strings.EqualFold(path.Ext(name), ".FCBak")
+}
+
+// unseeable is whether a file that can't be read must hold back its design: a version, or a conflict copy of one.
+func unseeable(p, kind string) bool {
+	return kind == store.KindDesign || kind == store.KindConflict && strings.EqualFold(path.Ext(p), ".fcstd")
 }
 
 // kindOf tells what a file is by its name, and whether it belongs in the index at all.
@@ -420,6 +433,7 @@ func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (en
 	for p, is := range f.seen {
 		_, moving := f.since[p]
 		was, known := f.known[p]
+		unreadable := false
 		if !moving && (!known || was.reread || !was.stat.same(is)) {
 			e, err := f.readFile(ctx, folder, p, is)
 			switch {
@@ -432,12 +446,18 @@ func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (en
 				f.since[p] = now
 			default:
 				unread++
+				unreadable = true
 			}
 		}
-		if known {
-			entries = append(entries, was.Entry)
-		} else if kind, _ := kindOf(path.Base(p)); kind == store.KindDesign {
-			// Not read, or not still yet: what is made from it must not be shared as if it were not there.
+		// What is made from a version that can't be read must not be shared as if it were not there. One that is
+		// not still yet is no such case: what it shares by itself ends when it turns out to be hidden.
+		kind, _ := kindOf(path.Base(p))
+		switch {
+		case known:
+			e := was.Entry
+			e.Unseen = unreadable && unseeable(p, kind)
+			entries = append(entries, e)
+		case unreadable && unseeable(p, kind):
 			entries = append(entries, store.Entry{Path: p, Kind: kind, Unseen: true})
 		}
 	}

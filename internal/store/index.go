@@ -44,16 +44,24 @@ type Entry struct {
 	// Links is what a FreeCAD file itself links to, from fcstd.Links. Replace finds the rest.
 	Links []string
 
-	// Unseen is a version that is there but could not be indexed: too large, unreadable, or not
-	// still yet. Only its path is known, and nobody but its owner sees anything made from it.
+	// Unseen is a version, or a conflict copy of one, that is there but can't be read as it is
+	// now: too large, or unreadable. Without SHA256 only its path is known; with it, the entry is
+	// what it was when it could last be read. Nobody but its owner sees anything made from it, and
+	// its design holds back what it shared by itself, as for any version that others don't see.
 	Unseen bool
+}
+
+// unseeable is whether an entry may be Unseen: a version, or a conflict copy of one.
+func unseeable(e Entry) bool {
+	return e.Kind == KindDesign || e.Kind == KindConflict && strings.EqualFold(path.Ext(e.Path), ".fcstd")
 }
 
 // designKey is what makes files one design: their folder, and names.Key of the name.
 type designKey struct{ folder, key string }
 
 func keyOf(p string) designKey {
-	name, _ := names.Split(stem(p))
+	original, _, _ := strings.Cut(stem(p), ".sync-conflict-")
+	name, _ := names.Split(original)
 	return designKey{path.Dir(p), names.Key(name)}
 }
 
@@ -87,7 +95,7 @@ func (s *Store) Replace(ctx context.Context, account string, entries []Entry) (c
 			return false, errors.New("index: a path is there twice")
 		case !slices.Contains([]string{KindDesign, KindExport, KindNote, KindConflict}, e.Kind):
 			return false, fmt.Errorf("index: unknown kind %q", e.Kind)
-		case e.Unseen && e.Kind != KindDesign:
+		case e.Unseen && !unseeable(e):
 			return false, errors.New("index: only a version can be unseen")
 		}
 	}
@@ -96,7 +104,7 @@ func (s *Store) Replace(ctx context.Context, account string, entries []Entry) (c
 		if e.Unseen {
 			unseen = append(unseen, e.Path)
 		}
-		return e.Unseen
+		return e.Unseen && e.SHA256 == "" // what was read before stays in the index
 	})
 	was, arranged := s.arranged.Load(account)
 	err = s.read(ctx, func(tx *sql.Tx) error {
@@ -218,9 +226,11 @@ func arrange(ctx context.Context, entries []Entry, unseen []string) ([]*group, m
 	}
 
 	hidden := map[string]bool{}
-	for _, p := range unseen {
-		hidden[p] = true
-		versions = append(versions, names.Item{ID: p, Folder: path.Dir(p), Stem: stem(p)})
+	for _, p := range unseen { // only by path: what an indexed one had made stays where it was
+		if _, indexed := places[p]; !indexed && !strings.Contains(stem(p), ".sync-conflict-") {
+			hidden[p] = true
+			versions = append(versions, names.Item{ID: p, Folder: path.Dir(p), Stem: stem(p)})
+		}
 	}
 	matcher := names.NewMatcher(versions)
 	for _, e := range entries {
@@ -349,8 +359,11 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 	if err != nil {
 		return err
 	}
-	for _, p := range unseen { // a version that others don't see, as nobody does
-		k := keyOf(p)
+	keys := map[designKey]bool{}
+	for _, p := range unseen {
+		keys[keyOf(p)] = true
+	}
+	for k := range keys { // a version that others don't see, as nobody does
 		rows, err := tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND d.folder = ? AND d.key = ? AND `+isPublic, account, k.folder, k.key)
 		ids, err := collect(rows, err, scanString)
 		if err != nil {
