@@ -307,9 +307,9 @@ func TestExportsOfOnePerson(t *testing.T) {
 
 func TestKeptExports(t *testing.T) {
 	f, hook := newExports(t)
-	first := f.exported(f.ann, hook, `{}`)
-	f.jobs.most = 3*first.Size + 1
 	theirs := f.exported(f.bob, hook, `{}`)
+	first := f.exported(f.ann, hook, `{}`)
+	f.jobs.most = theirs.Size + 2*first.Size // hers are larger, with the longer name
 	second, third := f.exported(f.ann, hook, `{}`), f.exported(f.ann, hook, `{}`)
 	there := func(p *person, x job) bool { return f.as(p, "GET", x.Result, "").StatusCode == 200 }
 	assert.False(t, there(f.ann, first), "the oldest of whoever has the most")
@@ -339,6 +339,25 @@ func TestKeptExports(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(f.jobs.dir, "note"), nil, 0o600))
 	require.NoError(t, other.empty())
 	assert.Equal(t, []string{filepath.Join(f.jobs.dir, "note")}, f.kept(), "only what is its own")
+}
+
+func TestRoomForExports(t *testing.T) {
+	j := &jobs{dir: t.TempDir(), most: 10, life: time.Hour}
+	add := func(id, state string, size int) error {
+		x := &job{ID: id, account: "ann", State: state}
+		j.add(x)
+		return j.keep(x, make([]byte, size))
+	}
+	require.NoError(t, add("a", sending, 6))
+	require.NoError(t, add("b", done, 4))
+	assert.ErrorIs(t, add("c", making, 5), errNoRoom, "what is being sent must stay")
+	assert.NoError(t, add("d", making, 4))
+	assert.NoFileExists(t, j.path("b"))
+	assert.FileExists(t, j.path("a"))
+
+	j = &jobs{dir: filepath.Join(j.dir, "none"), most: 10, life: time.Hour}
+	assert.Error(t, add("a", making, 9))
+	assert.Zero(t, j.all[0].kept, "what was not saved takes no room")
 }
 
 func TestStopDuringAnExport(t *testing.T) {
