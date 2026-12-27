@@ -82,7 +82,14 @@ CHANGELOG.md: .chglog/config.yml
 .chglog/config.yml: go.mod
 	sed -i.bak -e "s|repository_url:.*|repository_url: https://$(REPO)|" $@
 
-hooks: .git/hooks/pre-commit
+HOOKS=$(shell git rev-parse --git-path hooks)
+
+hooks: .git/hooks/pre-commit $(HOOKS)/pre-push
+
+# Refuses a push that would publish private information: see utils/check-private.sh.
+$(HOOKS)/pre-push: utils/check-private.sh
+	printf '#!/bin/sh\nexec "$$(git rev-parse --show-toplevel)/utils/check-private.sh" --hook "$$@"\n' > $@
+	chmod +x $@
 
 .git/hooks/pre-commit: .pre-commit-config.yaml
 	pre-commit install
