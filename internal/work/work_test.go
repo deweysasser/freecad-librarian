@@ -754,8 +754,56 @@ func TestDesignThatBreaksTheConverterAfterAnOutage(t *testing.T) {
 	f.start()
 	f.eventually("doubted", func() bool { return f.state(f.ann, "Bad.FCStd").Reason == notWorking })
 	broken.Store(false)
-	f.becomes(f.ann, "Bad.FCStd", Failed)
-	assert.Equal(t, broke, f.state(f.ann, "Bad.FCStd").Reason)
+	f.idles("the others", 4) // there may be nothing left then to show that the converter works
+	f.blamed("Bad.FCStd")
+}
+
+// In a library where everything else is converted, only a new design shows that the converter works.
+func TestDesignThatBreaksTheConverterAlone(t *testing.T) {
+	f := newFixture(t)
+	f.c.answer = func(r request) answer { return answer{Reason: "empty", drop: r.Main == "Bad.FCStd"} }
+	f.write(f.ann, "Bad.FCStd", saved("bad"))
+	f.index(f.ann)
+	f.recheck = time.Hour
+	f.start()
+	f.blamed("Bad.FCStd")
+}
+
+// idles waits until n designs are converted.
+func (f *fixture) idles(what string, n int) {
+	f.t.Helper()
+	f.eventually(what, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		done := 0
+		for _, it := range f.items {
+			if it.status == Empty {
+				done++
+			}
+		}
+		return done >= n
+	})
+}
+
+// blamed saves new designs, one whenever nothing goes on, until the one with a name is given up. That must not take many.
+func (f *fixture) blamed(name string) {
+	f.t.Helper()
+	for i := 0; ; i++ {
+		f.eventually(name+" is given up or doubted", func() bool {
+			s := f.state(f.ann, name)
+			return s.Status == Failed || s.Reason == notWorking
+		})
+		if s := f.state(f.ann, name); s.Status == Failed {
+			assert.Equal(f.t, broke, s.Reason)
+			return
+		}
+		require.Less(f.t, i, 3, "a converter has worked so often")
+		pot := fmt.Sprintf("Pot%c.FCStd", 'a'+i)
+		f.write(f.ann, pot, saved(pot))
+		f.index(f.ann)
+		f.replan(f.ann)
+		f.becomes(f.ann, pot, Empty)
+	}
 }
 
 func TestRetryOfDoubted(t *testing.T) {
