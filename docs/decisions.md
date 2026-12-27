@@ -9,7 +9,9 @@ Made without asking, on 2026-12-26 and 27, where the design left something open.
 - **While any version is hidden, new exports and notes are hidden too.** Others see only those in the list when `public` was last added.
   Nothing is guessed from file names, as that leaked three times. Cost: harmless exports stay hidden until `public` is added again.
 - **A version that can't be indexed counts as hidden:** over 200 MB, unreadable, or not still yet. What is made from it stays its
-  owner's, without a version. Cost: when it can be read, those exports still need `public` added again.
+  owner's, without a version. A version the index had stays as it was last read, so its design keeps it and stays public.
+  While any version is not still, all new exports and notes wait. A folder where nothing can be read keeps its index. Cost:
+  when it can be read, those exports still need `public` added again.
 - **Others see a file only by a grant** for that design and content. A file moved in from another design needs publishing again.
 - **A public assembly shows its linked parts** in the 3D view, and its FreeCAD file contains their paths. The linked files stay private.
   Parts copied in by an add-on, or as a "simple copy", can carry their names to others.

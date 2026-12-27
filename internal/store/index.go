@@ -45,23 +45,40 @@ type Entry struct {
 	Links []string
 
 	// Unseen is a version, or a conflict copy of one, that is there but can't be read as it is
-	// now: too large, or unreadable. Without SHA256 only its path is known; with it, the entry is
-	// what it was when it could last be read. Nobody but its owner sees anything made from it, and
-	// its design holds back what it shared by itself, as for any version that others don't see.
+	// now: too large, or unreadable. With SHA256 the entry is what it was when it could last be
+	// read. Without it the index keeps what it has for the path, and if it has nothing, the
+	// version is not indexed. Either way nobody but its owner sees anything made from it, and its
+	// design holds back what it shared by itself, as for any version that others don't see.
 	Unseen bool
 }
 
-// unseeable is whether an entry may be Unseen: a version, or a conflict copy of one.
-func unseeable(e Entry) bool {
-	return e.Kind == KindDesign || e.Kind == KindConflict && strings.EqualFold(path.Ext(e.Path), ".fcstd")
+// Conflict reports whether a file's name is that of a copy Syncthing made in a conflict:
+// "Jar v5.sync-conflict-20260101-120000-ABCDEFG.FCStd" is a copy of "Jar v5.FCStd".
+func Conflict(name string) bool {
+	return strings.Contains(name, conflictMark)
 }
+
+const conflictMark = ".sync-conflict-"
+
+// original is the stem of the file that a conflict copy is a copy of, or the stem itself.
+func original(stem string) string {
+	o, _, _ := strings.Cut(stem, conflictMark)
+	return o
+}
+
+// Unseeable is whether a file of this kind may be Unseen: a version, or a conflict copy of one. isUnseeable says the
+// same in SQL, of the files table as f; TestUnseeableInSQL holds them to it.
+func Unseeable(p, kind string) bool {
+	return kind == KindDesign || kind == KindConflict && strings.EqualFold(path.Ext(p), ".fcstd")
+}
+
+const isUnseeable = `(f.kind = '` + KindDesign + `' OR f.kind = '` + KindConflict + `' AND lower(f.path) LIKE '%.fcstd')`
 
 // designKey is what makes files one design: their folder, and names.Key of the name.
 type designKey struct{ folder, key string }
 
 func keyOf(p string) designKey {
-	original, _, _ := strings.Cut(stem(p), ".sync-conflict-")
-	name, _ := names.Split(original)
+	name, _ := names.Split(original(stem(p)))
 	return designKey{path.Dir(p), names.Key(name)}
 }
 
@@ -95,22 +112,28 @@ func (s *Store) Replace(ctx context.Context, account string, entries []Entry) (c
 			return false, errors.New("index: a path is there twice")
 		case !slices.Contains([]string{KindDesign, KindExport, KindNote, KindConflict}, e.Kind):
 			return false, fmt.Errorf("index: unknown kind %q", e.Kind)
-		case e.Unseen && !unseeable(e):
+		case e.Unseen && !Unseeable(e.Path, e.Kind):
 			return false, errors.New("index: only a version can be unseen")
 		}
 	}
 	var unseen []string
-	entries = slices.DeleteFunc(entries, func(e Entry) bool {
+	for _, e := range entries {
 		if e.Unseen {
 			unseen = append(unseen, e.Path)
 		}
-		return e.Unseen && e.SHA256 == "" // what was read before stays in the index
-	})
+	}
 	was, arranged := s.arranged.Load(account)
 	err = s.read(ctx, func(tx *sql.Tx) error {
 		had, err := indexOf(ctx, tx, account)
+		if err != nil {
+			return err
+		}
+		entries, err = lastKnown(ctx, tx, entries, had)
+		if err != nil {
+			return err
+		}
 		changed = !arranged || !same(had, entries) || !slices.Equal(was.([]string), unseen)
-		return err
+		return nil
 	})
 	if err != nil || !changed {
 		return false, err
@@ -129,6 +152,29 @@ func (s *Store) Replace(ctx context.Context, account string, entries []Entry) (c
 	}
 	s.arranged.Store(account, unseen)
 	return true, nil
+}
+
+// lastKnown puts in for each unseen version that comes without its content what the index had for it: its content,
+// text and links. It leaves the version out if the index had nothing.
+func lastKnown(ctx context.Context, tx *sql.Tx, entries []Entry, had map[string]indexed) ([]Entry, error) {
+	out := entries[:0]
+	for _, e := range entries {
+		if e.Unseen && e.SHA256 == "" {
+			f, ok := had[e.Path]
+			if !ok || f.kind != e.Kind {
+				continue
+			}
+			rows, err := tx.QueryContext(ctx, `SELECT path FROM links WHERE file = ? AND direct ORDER BY path`, f.id)
+			links, err := collect(rows, err, scanString)
+			if err != nil {
+				return nil, err
+			}
+			e = Entry{Path: e.Path, Kind: e.Kind, Size: f.size, ModTime: time.Unix(0, f.modified), SHA256: f.sha256,
+				TextUnknown: true, Links: links, Unseen: true}
+		}
+		out = append(out, e)
+	}
+	return out, nil
 }
 
 // indexed is a file that the index has.
@@ -227,7 +273,7 @@ func arrange(ctx context.Context, entries []Entry, unseen []string) ([]*group, m
 
 	hidden := map[string]bool{}
 	for _, p := range unseen { // only by path: what an indexed one had made stays where it was
-		if _, indexed := places[p]; !indexed && !strings.Contains(stem(p), ".sync-conflict-") {
+		if _, indexed := places[p]; !indexed && !Conflict(p) {
 			hidden[p] = true
 			versions = append(versions, names.Item{ID: p, Folder: path.Dir(p), Stem: stem(p)})
 		}
@@ -241,16 +287,13 @@ func arrange(ctx context.Context, entries []Entry, unseen []string) ([]*group, m
 			return nil, nil, err
 		}
 		folder, ext := path.Dir(e.Path), strings.ToLower(path.Ext(e.Path))
-		// "Jar v5.sync-conflict-20260101-120000-ABCDEFG.FCStd" is a copy of "Jar v5.FCStd".
-		original, _, _ := strings.Cut(stem(e.Path), ".sync-conflict-")
-		if e.Kind == KindConflict && ext == ".fcstd" {
-			name, _ := names.Split(original)
-			places[e.Path] = place{design: byKey[folderKey{folder, names.Key(name)}]}
+		if e.Kind == KindConflict && Unseeable(e.Path, e.Kind) {
+			places[e.Path] = place{design: byKey[keyOf(e.Path)]}
 			continue
 		}
 		item := names.Item{ID: e.Path, Folder: folder, Stem: stem(e.Path)}
 		if e.Kind == KindConflict {
-			item.Stem = original
+			item.Stem = original(item.Stem)
 		}
 		m, ok := matcher.Match(item, e.Kind == KindNote || ext == ".md")
 		if !ok {
@@ -494,7 +537,7 @@ func closures(entries []Entry) map[string][]string {
 func withHidden(ctx context.Context, tx *sql.Tx, account string) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT d.id FROM designs d JOIN files f ON f.design = d.id
 		WHERE d.account = ? AND `+isPublic+` AND NOT `+shared("f")+`
-			AND (f.kind = '`+KindDesign+`' OR f.kind = '`+KindConflict+`' AND lower(f.path) LIKE '%.fcstd')`, account)
+			AND `+isUnseeable, account)
 	return collect(rows, err, scanString)
 }
 

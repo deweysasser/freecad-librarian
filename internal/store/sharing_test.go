@@ -647,3 +647,39 @@ func TestUnseenKnownVersionAndCopy(t *testing.T) {
 		})
 	}
 }
+
+// Publishing after a version nobody can read appears shares nothing made from it.
+func TestPublishedAfterAnUnseenVersion(t *testing.T) {
+	l := newLib(t)
+	had := append(entries("Jar v1.FCStd"), Entry{Path: "Jar v2.FCStd", Kind: KindDesign, Unseen: true}, entry("Jar v2-Lid.stl"))
+	l.replace(l.ann, had...)
+	id := l.find(l.ann, ".", "Jar")
+	l.tag(l.ann, id, Public)
+	assert.ElementsMatch(t, []string{"Jar v1.FCStd"}, paths(allFiles(l.design(l.bob, id))))
+}
+
+// A version that the index has stays as it was when the scan no longer knows what it was, as when it grows too
+// large: its design keeps it, and stays public.
+func TestUnseenVersionKeepsItsPlace(t *testing.T) {
+	l := newLib(t)
+	l.replace(l.ann, entries("Jar v1.FCStd", "Jar v1-Lid.stl")...)
+	id := l.find(l.ann, ".", "Jar")
+	l.tag(l.ann, id, Public)
+	assert.True(t, l.replace(l.ann, Entry{Path: "Jar v1.FCStd", Kind: KindDesign, Unseen: true}, entry("Jar v1-Lid.stl")))
+	assert.Equal(t, id, l.find(l.ann, ".", "Jar"))
+	assert.ElementsMatch(t, []string{"Jar v1.FCStd", "Jar v1-Lid.stl"}, paths(allFiles(l.design(l.bob, id))))
+	assert.False(t, l.replace(l.ann, Entry{Path: "Jar v1.FCStd", Kind: KindDesign, Unseen: true}, entry("Jar v1-Lid.stl")))
+}
+
+// isUnseeable says in SQL what Unseeable says.
+func TestUnseeableInSQL(t *testing.T) {
+	l := newLib(t)
+	for _, kind := range []string{KindDesign, KindExport, KindNote, KindConflict} {
+		for _, p := range []string{"Jar.FCStd", "a/Jar v2.fcstd", "Jar.FCStd.stl", "Jar v2.sync-conflict-20260101-120000-ABCDEFG.FCStd",
+			"Jar v2.sync-conflict-20260101-120000-ABCDEFG.stl", "Jar.md", "x.fcstd/Jar.3mf", "Jar.FCSTD"} {
+			var is bool
+			require.NoError(t, l.db.QueryRow(`SELECT `+isUnseeable+` FROM (SELECT ? AS kind, ? AS path) f`, kind, p).Scan(&is))
+			assert.Equal(t, Unseeable(p, kind), is, "%s %s", kind, p)
+		}
+	}
+}

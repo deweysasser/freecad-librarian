@@ -865,3 +865,73 @@ func TestVersionThatChangesWhileRead(t *testing.T) {
 	require.Contains(t, l.read, "Jar v1.FCStd")
 	assert.NotContains(t, l.entries(), "Jar v1-Lid.stl")
 }
+
+// A version that can't be read, as it has never been, holds back what is new of its design.
+func TestNewVersionThatCantBeRead(t *testing.T) {
+	for name, change := range map[string]func(l *lib){
+		"unreadable": func(l *lib) {
+			l.write("Jar v2.FCStd", "2")
+			require.NoError(t, os.Chmod(filepath.Join(l.dir, "Jar v2.FCStd"), 0))
+		},
+		"a large copy of a version": func(l *lib) {
+			p := "Jar v1.sync-conflict-20260101-120000-ABCDEFG.FCStd"
+			l.write(p, "")
+			require.NoError(t, os.Truncate(filepath.Join(l.dir, p), fcstd.MaxFile+1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLib(t)
+			l.write("Jar v1.FCStd", "1")
+			l.settle()
+			p, err := l.st.Search(t.Context(), store.Viewer{Account: l.ann.ID}, store.Query{})
+			require.NoError(t, err)
+			require.Len(t, p.Designs, 1)
+			id := p.Designs[0].ID
+			require.NoError(t, l.st.AddTag(t.Context(), l.ann.ID, id, store.Public))
+			change(l)
+			defer func() { _ = os.Chmod(filepath.Join(l.dir, "Jar v2.FCStd"), 0o644) }()
+			l.write("Jar v2-Lid.stl", "lid")
+			l.write("Jar v1-Rim.stl", "rim")
+			l.settle()
+			theirs, err := l.st.Design(t.Context(), store.Viewer{Account: l.account("bob").ID}, id)
+			require.NoError(t, err)
+			assert.Empty(t, append(theirs.Exports, theirs.LooseExports...))
+		})
+	}
+}
+
+// A folder whose only files can't be read keeps its index, and says why.
+func TestNothingThereCanBeRead(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar v1.FCStd", "1")
+	l.settle()
+	require.NoError(t, os.Truncate(filepath.Join(l.dir, "Jar v1.FCStd"), fcstd.MaxFile+1))
+	l.settle()
+	l.after(2 * time.Minute)
+	assert.Equal(t, []string{"Jar v1.FCStd"}, l.paths())
+	assert.Equal(t, problemUnseen, l.problem())
+}
+
+// A design whose one version grows too large keeps it, and stays public, long after the scan has forgotten what it
+// was.
+func TestOnlyVersionGrowsTooLarge(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar v1.FCStd", "1")
+	l.write("Jar v1-Lid.stl", "lid")
+	l.settle()
+	p, err := l.st.Search(t.Context(), store.Viewer{Account: l.ann.ID}, store.Query{})
+	require.NoError(t, err)
+	require.Len(t, p.Designs, 1)
+	id := p.Designs[0].ID
+	require.NoError(t, l.st.AddTag(t.Context(), l.ann.ID, id, store.Public))
+	require.NoError(t, os.Truncate(filepath.Join(l.dir, "Jar v1.FCStd"), fcstd.MaxFile+1))
+	l.settle()
+	for range 5 {
+		l.after(time.Minute)
+	}
+	bob := l.account("bob")
+	theirs, err := l.st.Design(t.Context(), store.Viewer{Account: bob.ID}, id)
+	require.NoError(t, err)
+	require.Len(t, theirs.Versions, 1)
+	assert.Equal(t, "Jar v1.FCStd", theirs.Versions[0].Path)
+}

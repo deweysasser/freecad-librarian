@@ -32,6 +32,7 @@ const (
 	problemMissing = "Your folder can't be read. The list is kept as it was until the folder is back."
 	problemEmpty   = "Your folder is empty. The list is kept as it was, in case the files are only missing for now. If you removed them all, ask the operator to accept that."
 	problemMany    = "Your folder has too many files. The list is kept as it was."
+	problemUnseen  = "No file in your folder can be read just now: what is there is too large, or not readable. The list is kept as it was."
 	problemIndex   = "The list could not be brought up to date. This is tried again every minute."
 
 	unreadWords = "of your files or folders can't be read."
@@ -108,6 +109,8 @@ func newFollower(l *Library, a store.Account) *follower {
 // The index changes only when every change in the folder has settled, as the store decides from
 // what moves together who may see it. When something never settles, the rest is indexed after
 // pace.patience, and then that often; what is not still keeps its place in the index, or waits.
+// While a version is not still, every new or changed export and note waits too, in every folder,
+// for as long as that lasts.
 func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 	pace := f.l.pace
 	if f.known == nil {
@@ -168,7 +171,10 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 	if f.waits(now) { // something changed while it was read
 		return min(next, f.wait(now))
 	}
-	if !slices.ContainsFunc(entries, func(e store.Entry) bool { return !e.Unseen }) {
+	if len(entries) > 0 && !slices.ContainsFunc(entries, func(e store.Entry) bool { return !e.Unseen }) {
+		return f.hold(ctx, problemUnseen, nil) // and the files may only be missing for now, as for an empty folder
+	}
+	if len(entries) == 0 {
 		if held, err := f.holdsEmpty(ctx); err != nil {
 			return f.hold(ctx, problemIndex, err)
 		} else if held {
@@ -281,7 +287,7 @@ func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error)
 				}
 				if info.Size() > fcstd.MaxFile {
 					s.large++
-					if unseeable(p, kind) {
+					if store.Unseeable(p, kind) {
 						s.unseen = append(s.unseen, p)
 					}
 					return nil
@@ -340,11 +346,6 @@ func ignored(name string) bool {
 		strings.EqualFold(path.Ext(name), ".FCBak")
 }
 
-// unseeable is whether a file that can't be read must hold back its design: a version, or a conflict copy of one.
-func unseeable(p, kind string) bool {
-	return kind == store.KindDesign || kind == store.KindConflict && strings.EqualFold(path.Ext(p), ".fcstd")
-}
-
 // kindOf tells what a file is by its name, and whether it belongs in the index at all.
 func kindOf(name string) (kind string, ok bool) {
 	if ignored(name) {
@@ -360,7 +361,7 @@ func kindOf(name string) (kind string, ok bool) {
 	default:
 		return "", false
 	}
-	if strings.Contains(name, ".sync-conflict-") {
+	if store.Conflict(name) {
 		kind = store.KindConflict
 	}
 	return kind, true
@@ -437,7 +438,7 @@ func (f *follower) wait(now time.Time) time.Duration {
 func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (entries []store.Entry, unread int, err error) {
 	var versions, others []string
 	for p := range f.seen {
-		if kind, _ := kindOf(path.Base(p)); unseeable(p, kind) {
+		if kind, _ := kindOf(path.Base(p)); store.Unseeable(p, kind) {
 			versions = append(versions, p)
 		} else {
 			others = append(others, p)
@@ -445,12 +446,12 @@ func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (en
 	}
 	busy := slices.ContainsFunc(slices.Collect(maps.Keys(f.since)), func(p string) bool {
 		kind, _ := kindOf(path.Base(p))
-		return unseeable(p, kind)
+		return store.Unseeable(p, kind)
 	})
 	for _, p := range append(versions, others...) {
 		is := f.seen[p]
 		kind, _ := kindOf(path.Base(p))
-		version := unseeable(p, kind)
+		version := store.Unseeable(p, kind)
 		_, moving := f.since[p]
 		moving = moving || busy && !version
 		was, known := f.known[p]
