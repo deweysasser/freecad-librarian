@@ -185,6 +185,17 @@ func conditionOf(r *http.Request) (c library.Condition, err error) {
 	return c, nil
 }
 
+// inTheWay gives the answer for an upload that was refused because of the file at its path, or else 0.
+func inTheWay(err error) (status int, code string) {
+	switch {
+	case errors.Is(err, library.ErrExists):
+		return http.StatusConflict, "exists"
+	case errors.Is(err, library.ErrChanged):
+		return http.StatusPreconditionFailed, "changed"
+	}
+	return 0, ""
+}
+
 func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	account := askOf(r).who.Account
 	c, err := conditionOf(r)
@@ -206,9 +217,9 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(err, library.ErrTooLarge) {
 			drain(r)
 		}
-		if errors.Is(err, library.ErrExists) {
+		if status, code := inTheWay(err); status != 0 {
 			if there, unknown := s.lib.Taken(r.Context(), account, r.URL.Query().Get("path")); unknown == nil {
-				reply(w, http.StatusConflict, map[string]any{"error": "exists", "message": err.Error(), "there": map[string]any{
+				reply(w, status, map[string]any{"error": code, "message": err.Error(), "there": map[string]any{
 					"path": there.Path, "sha256": there.SHA256, "size": there.Size, "modified": there.ModTime}})
 				return
 			} // else it is no ordinary file, or has just gone

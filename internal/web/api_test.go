@@ -634,6 +634,9 @@ func TestUploads(t *testing.T) {
 
 	// Who is refused is told what is there, whatever its case and even if it belongs to no design.
 	put(upload("Alone.stl"), "alone").json(t, 201, &saved)
+	var now struct{ There struct{ SHA256 string } }
+	put(upload("Alone.stl"), "6", "If-Match", `"`+sha("x")+`"`).json(t, 412, &now)
+	assert.Equal(t, sha("alone"), now.There.SHA256)
 	for target, there := range map[string][2]string{"Jar v5.FCStd": {"Jar v5.FCStd", "5"}, "jar V5.fcstd": {"Jar v5.FCStd", "5"}, "alone.STL": {"Alone.stl", "alone"}} {
 		var no struct {
 			Error string

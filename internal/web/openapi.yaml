@@ -296,7 +296,7 @@ paths:
       x-error-codes: [exists, changed, bad_path, bad_query, read_only, read_only_token, too_large, too_many, incomplete, disk_full]
       description: |
         Nothing is overwritten silently. If the path is taken the answer is 409 `exists`, unless `If-Match` names the
-        content to replace. The 409 usually says in `there` which file that is: its `path`, `sha256`, `size` and `modified`. If the file has other content by then, it is 412 `changed`. A replaced file is kept for 30 days: see
+        content to replace. The 409, or the 412 if it is another file by now, usually says in `there` what is there: its `path`, `sha256`, `size` and `modified`. If the file has other content by then, it is 412 `changed`. A replaced file is kept for 30 days: see
         `/replaced`. Folders are made as needed. At most 3 uploads at once.
 
         A path is also taken if a file there differs only in case or in how Unicode writes the same letters, such as
