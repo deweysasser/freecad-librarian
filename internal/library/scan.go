@@ -153,13 +153,16 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 	if err != nil {
 		return next // ctx has ended
 	}
+	for _, p := range s.unseen {
+		entries = append(entries, store.Entry{Path: p, Kind: store.KindDesign, Unseen: true})
+	}
 	if len(f.since) == 0 {
 		f.unsettled = time.Time{} // and not before, as a file may change at every read
 	}
 	if f.waits(now) { // something changed while it was read
 		return min(next, f.wait(now))
 	}
-	if len(entries) == 0 {
+	if !slices.ContainsFunc(entries, func(e store.Entry) bool { return !e.Unseen }) {
 		if held, err := f.holdsEmpty(ctx); err != nil {
 			return f.hold(ctx, problemIndex, err)
 		} else if held {
@@ -228,6 +231,7 @@ type sighting struct {
 	files   map[string]stat
 	unread  map[string]bool // folders
 	large   int             // files left out
+	unseen  []string        // versions among them
 	uploads []string        // under way, or left by a crash
 	watched map[string]bool
 }
@@ -248,7 +252,7 @@ func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error)
 				return err
 			}
 			p := path.Join(dir, d.Name())
-			_, wanted := kindOf(d.Name())
+			kind, wanted := kindOf(d.Name())
 			switch {
 			case d.Type().IsRegular() && uploadID(d.Name()) != "":
 				s.uploads = append(s.uploads, p)
@@ -268,6 +272,9 @@ func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error)
 				}
 				if info.Size() > fcstd.MaxFile {
 					s.large++
+					if kind == store.KindDesign {
+						s.unseen = append(s.unseen, p)
+					}
 					return nil
 				}
 				if len(s.files) == maxFiles {
@@ -429,6 +436,9 @@ func (f *follower) read(ctx context.Context, folder *os.Root, now time.Time) (en
 		}
 		if known {
 			entries = append(entries, was.Entry)
+		} else if kind, _ := kindOf(path.Base(p)); kind == store.KindDesign {
+			// Not read, or not still yet: what is made from it must not be shared as if it were not there.
+			entries = append(entries, store.Entry{Path: p, Kind: kind, Unseen: true})
 		}
 	}
 	for p, was := range f.known {

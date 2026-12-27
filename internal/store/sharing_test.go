@@ -588,3 +588,33 @@ func TestPublishOnlyWhatWasListed(t *testing.T) {
 	require.NoError(t, l.Publish(ctx, l.ann, id, nil), "it is public already, and nothing more is shared")
 	assert.ErrorIs(t, l.Publish(ctx, l.bob, id, listed()), ErrNotFound)
 }
+
+// A version that can't be indexed is one that others don't see: what is made from it, and what its design shared by
+// itself, is its owner's alone.
+func TestUnseenVersion(t *testing.T) {
+	l := newLib(t)
+	unseen := func(p string) Entry { return Entry{Path: p, Kind: KindDesign, Unseen: true} }
+	had := entries("Jar v1.FCStd", "Jar v1-Lid.stl", "Kitchen/Jar v1.FCStd")
+	l.replace(l.ann, had...)
+	id, other := l.find(l.ann, ".", "Jar"), l.find(l.ann, "Kitchen", "Jar")
+	l.tag(l.ann, id, Public)
+	l.tag(l.ann, other, Public)
+	had = append(had, entry("Jar v1-Rim.stl")) // shared by itself, as it is new
+	l.replace(l.ann, had...)
+	require.ElementsMatch(t, []string{"Jar v1.FCStd", "Jar v1-Lid.stl", "Jar v1-Rim.stl"}, paths(allFiles(l.design(l.bob, id))))
+
+	// Only that changes, and it is noticed.
+	assert.True(t, l.replace(l.ann, append(had, unseen("Jar v2.FCStd"))...))
+	assert.False(t, l.replace(l.ann, append(had, unseen("Jar v2.FCStd"))...))
+	had = append(had, entry("Jar v2-Lid.stl"), entry("Kitchen/Jar v3-Lid.stl"))
+	l.replace(l.ann, append(had, unseen("Jar v2.FCStd"), unseen("Kitchen/Jar v3.FCStd"))...)
+	assert.ElementsMatch(t, []string{"Jar v1.FCStd", "Jar v1-Lid.stl"}, paths(allFiles(l.design(l.bob, id))))
+	assert.ElementsMatch(t, []string{"Kitchen/Jar v1.FCStd"}, paths(allFiles(l.design(l.bob, other))))
+	assert.Len(t, allFiles(l.design(l.ann, id)), 4, "its owner has all")
+
+	// When it can be read, nothing comes back by itself.
+	l.replace(l.ann, append(had, entry("Jar v2.FCStd"), entry("Kitchen/Jar v3.FCStd"))...)
+	theirs := l.design(l.bob, id)
+	theirs.Versions = nil
+	assert.ElementsMatch(t, []string{"Jar v1-Lid.stl"}, paths(allFiles(theirs)))
+}

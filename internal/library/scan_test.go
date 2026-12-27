@@ -619,6 +619,28 @@ func TestLargeFile(t *testing.T) {
 	assert.Contains(t, l.problem(), "1 of your files are larger than 200 MB")
 }
 
+// A version that is too large to read is still one that others don't see.
+func TestLargeVersionHidesItsExports(t *testing.T) {
+	l := newLib(t)
+	l.write("Jar v1.FCStd", "1")
+	l.settle()
+	p, err := l.st.Search(t.Context(), store.Viewer{Account: l.ann.ID}, store.Query{})
+	require.NoError(t, err)
+	require.Len(t, p.Designs, 1)
+	id := p.Designs[0].ID
+	require.NoError(t, l.st.AddTag(t.Context(), l.ann.ID, id, store.Public))
+	l.write("Jar v2.FCStd", "")
+	require.NoError(t, os.Truncate(filepath.Join(l.dir, "Jar v2.FCStd"), fcstd.MaxFile+1))
+	l.write("Jar v2-Lid.stl", "lid")
+	l.settle()
+	theirs, err := l.st.Design(t.Context(), store.Viewer{Account: l.account("bob").ID}, id)
+	require.NoError(t, err)
+	assert.Empty(t, append(theirs.Exports, theirs.LooseExports...))
+	mine, err := l.st.Design(t.Context(), store.Viewer{Account: l.ann.ID}, id)
+	require.NoError(t, err)
+	require.Len(t, mine.LooseExports, 1, "its owner has it, though not with a version")
+}
+
 func TestTooManyFiles(t *testing.T) {
 	l := newLib(t)
 	l.write("Jar v1.FCStd", "1")

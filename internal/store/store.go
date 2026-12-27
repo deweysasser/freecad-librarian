@@ -41,7 +41,7 @@ type Store struct {
 	Now func() time.Time // the clock; a test may replace it before using the store
 
 	db       *sql.DB
-	arranged sync.Map // accounts whose files this process has matched to designs
+	arranged sync.Map // accounts whose files this process has matched to designs, with their unseen versions
 }
 
 // Open opens the database at path, and creates or updates it as needed.

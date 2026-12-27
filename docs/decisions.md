@@ -8,6 +8,8 @@ Made without asking, on 2026-12-26 and 27, where the design left something open.
   `public` is removed and added again. Renaming a linked part counts as a new link. Cost: adding `public` again.
 - **While any version is hidden, new exports and notes are hidden too.** Others see only those in the list when `public` was last added.
   Nothing is guessed from file names, as that leaked three times. Cost: harmless exports stay hidden until `public` is added again.
+- **A version that can't be indexed counts as hidden:** over 200 MB, unreadable, or not still yet. What is made from it stays its
+  owner's, without a version. Cost: when it can be read, those exports still need `public` added again.
 - **Others see a file only by a grant** for that design and content. A file moved in from another design needs publishing again.
 - **A public assembly shows its linked parts** in the 3D view, and its FreeCAD file contains their paths. The linked files stay private.
   Parts copied in by an add-on, or as a "simple copy", can carry their names to others.
@@ -31,10 +33,6 @@ Made without asking, on 2026-12-26 and 27, where the design left something open.
 - **Accounts belong to the OIDC issuer.** Another issuer means new accounts.
 - **Settings:** `--local-user`; `LIBRARIAN_KEY` is read outside the option parser so that no message can show it.
 - **Limits:** up to 4 converter containers at once, and 6,000,000 triangles for one design.
-
-## Before others use it
-
-- A version that can't be indexed (over 200 MB, or unreadable) doesn't hold back its exports, so they could be shared.
 
 ## Later
 

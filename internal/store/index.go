@@ -43,6 +43,18 @@ type Entry struct {
 
 	// Links is what a FreeCAD file itself links to, from fcstd.Links. Replace finds the rest.
 	Links []string
+
+	// Unseen is a version that is there but could not be indexed: too large, unreadable, or not
+	// still yet. Only its path is known, and nobody but its owner sees anything made from it.
+	Unseen bool
+}
+
+// designKey is what makes files one design: their folder, and names.Key of the name.
+type designKey struct{ folder, key string }
+
+func keyOf(p string) designKey {
+	name, _ := names.Split(stem(p))
+	return designKey{path.Dir(p), names.Key(name)}
 }
 
 // place is where a file belongs.
@@ -75,30 +87,39 @@ func (s *Store) Replace(ctx context.Context, account string, entries []Entry) (c
 			return false, errors.New("index: a path is there twice")
 		case !slices.Contains([]string{KindDesign, KindExport, KindNote, KindConflict}, e.Kind):
 			return false, fmt.Errorf("index: unknown kind %q", e.Kind)
+		case e.Unseen && e.Kind != KindDesign:
+			return false, errors.New("index: only a version can be unseen")
 		}
 	}
-	_, arranged := s.arranged.Load(account)
+	var unseen []string
+	entries = slices.DeleteFunc(entries, func(e Entry) bool {
+		if e.Unseen {
+			unseen = append(unseen, e.Path)
+		}
+		return e.Unseen
+	})
+	was, arranged := s.arranged.Load(account)
 	err = s.read(ctx, func(tx *sql.Tx) error {
 		had, err := indexOf(ctx, tx, account)
-		changed = !arranged || !same(had, entries)
+		changed = !arranged || !same(had, entries) || !slices.Equal(was.([]string), unseen)
 		return err
 	})
 	if err != nil || !changed {
 		return false, err
 	}
 	// Matching is the slow part, so it happens before other writers have to wait.
-	groups, places, err := arrange(ctx, entries)
+	groups, places, err := arrange(ctx, entries, unseen)
 	if err != nil {
 		return false, err
 	}
 	now := s.Now()
 	err = s.write(ctx, func(tx *sql.Tx) error {
-		return replace(ctx, tx, now, account, entries, groups, places)
+		return replace(ctx, tx, now, account, entries, unseen, groups, places)
 	})
 	if err != nil {
 		return false, err
 	}
-	s.arranged.Store(account, true)
+	s.arranged.Store(account, unseen)
 	return true, nil
 }
 
@@ -161,8 +182,10 @@ func same(had map[string]indexed, entries []Entry) bool {
 
 // arrange groups the versions into designs, and finds a place for everything else. The
 // entries must be sorted, so that the result does not depend on the order of a scan.
-func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, error) {
-	type folderKey struct{ folder, key string }
+//
+// The unseen versions take part in matching, so that what was made from one is found as such, and stays its owner's.
+func arrange(ctx context.Context, entries []Entry, unseen []string) ([]*group, map[string]place, error) {
+	type folderKey = designKey
 	var groups []*group
 	byKey := map[folderKey]*group{}
 	first := map[string]*group{} // by key, in any folder
@@ -173,8 +196,7 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 		if e.Kind != KindDesign {
 			continue
 		}
-		name, _ := names.Split(stem(e.Path))
-		k := folderKey{path.Dir(e.Path), names.Key(name)}
+		k := keyOf(e.Path)
 		g := byKey[k]
 		if g == nil {
 			g = &group{folder: k.folder, key: k.key}
@@ -195,6 +217,11 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 		}
 	}
 
+	hidden := map[string]bool{}
+	for _, p := range unseen {
+		hidden[p] = true
+		versions = append(versions, names.Item{ID: p, Folder: path.Dir(p), Stem: stem(p)})
+	}
 	matcher := names.NewMatcher(versions)
 	for _, e := range entries {
 		if e.Kind == KindDesign {
@@ -220,7 +247,9 @@ func arrange(ctx context.Context, entries []Entry) ([]*group, map[string]place, 
 			continue
 		}
 		p := place{namesPrivate: m.OwnerOnly}
-		if m.DesignStem != nil {
+		if m.DesignStem != nil && hidden[m.DesignStem.ID] {
+			p.design, p.namesPrivate = byKey[keyOf(m.DesignStem.ID)], true
+		} else if m.DesignStem != nil {
 			p.design, p.from = places[m.DesignStem.ID].design, m.DesignStem.ID
 		} else {
 			// Only a name is known. The design beside the export is the likely one.
@@ -247,7 +276,7 @@ func (p place) sureOf(e Entry) string {
 	return p.design.id
 }
 
-func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, entries []Entry, groups []*group, places map[string]place) error {
+func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, entries []Entry, unseen []string, groups []*group, places map[string]place) error {
 	exec := func(query string, args ...any) error {
 		_, err := tx.ExecContext(ctx, query, args...)
 		return err
@@ -319,6 +348,15 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 	after, err := withHidden(ctx, tx, account)
 	if err != nil {
 		return err
+	}
+	for _, p := range unseen { // a version that others don't see, as nobody does
+		k := keyOf(p)
+		rows, err := tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND d.folder = ? AND d.key = ? AND `+isPublic, account, k.folder, k.key)
+		ids, err := collect(rows, err, scanString)
+		if err != nil {
+			return err
+		}
+		after = append(after, ids...)
 	}
 	for _, id := range append(secretive, after...) {
 		if err := holdBack(ctx, tx, now, id); err != nil {

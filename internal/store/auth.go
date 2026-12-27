@@ -156,7 +156,7 @@ func (s *Store) EmptyIndex(ctx context.Context, account string, had []Entry, che
 	for i := range had {
 		had[i].TextUnknown = true // Entries leaves the text out
 	}
-	groups, places, err := arrange(ctx, nil)
+	groups, places, err := arrange(ctx, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func (s *Store) EmptyIndex(ctx context.Context, account string, had []Entry, che
 		if err := check(); err != nil {
 			return err
 		}
-		return replace(ctx, tx, s.Now(), account, nil, groups, places)
+		return replace(ctx, tx, s.Now(), account, nil, nil, groups, places)
 	})
 }
 
