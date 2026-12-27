@@ -3,8 +3,13 @@
 
 // parseMesh reads the format that internal/mesh describes.
 export function parseMesh(buf) {
+  const bad = () => Error('The 3D view of this version can’t be read.');
+  if (buf.byteLength < 24) throw bad();
   const [nv, nt] = new Uint32Array(buf, 0, 2), [x, y, z, max] = new Float32Array(buf, 8, 4);
-  return {size: [x, y, z], max, idx: new Uint32Array(buf, 24, nt * 3), pos: new Uint16Array(buf, 24 + nt * 12, nv * 3)};
+  if (buf.byteLength !== 24 + nt * 12 + nv * 6 || !(max > 0 && max < Infinity)) throw bad();
+  const idx = new Uint32Array(buf, 24, nt * 3);
+  for (let i = 0; i < idx.length; i++) if (idx[i] >= nv) throw bad();
+  return {size: [x, y, z], max, idx, pos: new Uint16Array(buf, 24 + nt * 12, nv * 3)};
 }
 
 // slotsFor gives an empty hash table for n entries. Large designs have millions, for which a Map takes seconds.
@@ -114,6 +119,12 @@ export class Viewer {
     this.mesh = null;
     this.sizes.disconnect();
     this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+  }
+
+  // clear takes the model away, as what follows can't be shown.
+  clear() {
+    this.mesh = null;
+    this.gl.clear(this.gl.COLOR_BUFFER_BIT | this.gl.DEPTH_BUFFER_BIT);
   }
 
   home() { this.yaw = homeYaw; this.pitch = homePitch; this.zoom = 1; this.pan = [0, 0]; }

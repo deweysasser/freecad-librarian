@@ -437,6 +437,7 @@ function tests() {
       await page.locator('#d-old button', {hasText: '#kept'}).click();
       await until(async () => (await tagsOf('Again')).includes('kept'), 5);
       assert.deepEqual(await tagsOf('After'), []);
+      await until(() => page.evaluate(() => document.activeElement.id === 'd-tag'), 5); // its button is gone
     };
     await twoWays('After', 'Again', async () => {
       await add();
@@ -554,6 +555,233 @@ function tests() {
     await confirmShare();
     await sees('#note', 'may be shared now');
     assert.deepEqual(await areShared(), []);
+  });
+
+  test('a click right after closing opens the other design', async () => {
+    const ladle = await idOf('Ladle');
+    await open('Hook');
+    await page.evaluate(id => {
+      document.querySelector('#design').addEventListener('close', () => document.querySelector(`.c[data-id="${id}"]`).click(), {once: true});
+      document.querySelector('#design').close();
+    }, ladle);
+    await sees('#d-name', 'Ladle');
+    await page.waitForTimeout(500);
+    assert.equal(await page.textContent('#d-name'), 'Ladle');
+    assert.ok(page.url().includes(ladle));
+    await page.goBack();
+    await until(async () => await page.locator('dialog[open]').count() === 0 && !page.url().includes('design='), 5);
+  });
+
+  test('cards of an earlier search do not mix in', async () => {
+    await page.goto(base);
+    await page.locator('.c').nth(99).waitFor();
+    const search = await hold('**/designs?*q=ladle*'), more = await hold(/designs\?.*cursor=./);
+    await page.fill('#q', 'ladle');
+    await until(() => search.asked());
+    await page.evaluate(() => scrollTo(0, 1e6));
+    await page.waitForTimeout(300);
+    search();
+    await sees('#count', /^1\sdesign$/);
+    more();
+    await page.waitForTimeout(400);
+    assert.deepEqual(await cards(), ['Ladle']);
+  });
+
+  test('long names do not scroll a design sideways', async () => {
+    const long = c => c.repeat(110);
+    put(`ann/${long('f')}/${long('g')}/${long('d')}.FCStd`, 'box 3 3 3');
+    put(`ann/${long('f')}/${long('g')}/${long('d')}.md`, 'x');
+    put(`ann/${long('f')}/${long('g')}/${long('d')}.stl`, 'x');
+    await until(() => idOf(long('d')));
+    for (const width of [390, 1200]) {
+      await page.setViewportSize({width, height: 800});
+      await page.goto(base + '/?design=' + await idOf(long('d')));
+      await sees('.v summary', 'Notes');
+      assert.equal(await page.evaluate(() => { const e = document.querySelector('#design'); return e.scrollWidth - e.clientWidth; }), 0);
+    }
+  });
+
+  test('the focus stays near a tag that is removed', async () => {
+    await tag('Hook', 'wall');
+    await open('Hook');
+    const focused = () => page.evaluate(() => document.activeElement.ariaLabel);
+    await page.getByRole('button', {name: 'Remove the tag home'}).focus();
+    await page.keyboard.press('Enter');
+    await until(async () => !(await page.textContent('#d-has')).includes('home'));
+    assert.equal(await focused(), 'Remove the tag wall');
+    await page.keyboard.press('Enter');
+    await until(async () => !(await page.textContent('#d-has')).includes('wall'));
+    assert.equal(await focused(), 'Add a tag');
+    await tag('Hook', 'home');
+  });
+
+  test('without WebGL it says so once', async () => {
+    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+    let asked = 0;
+    page.on('request', r => { if (r.url().endsWith('/mesh')) asked++; });
+    await open('Jar');
+    await sees('#t-text', 'This browser can’t show 3D');
+    for (const t of ['one', 'two']) {
+      await tag('Jar', t);
+      await sees('#d-has', '#' + t);
+      await fetch(`${base}/api/v1/designs/${await idOf('Jar')}/tags/${t}`, {method: 'DELETE'});
+    }
+    await until(async () => !(await page.textContent('#d-has')).includes('two'));
+    assert.equal(await page.locator('#three canvas').count(), 0);
+    assert.equal(asked, 0);
+  });
+
+  test('a 3D view that makes no sense is refused, once', async () => {
+    let asked = 0;
+    await page.route('**/mesh', r => { asked++; return r.fulfill({body: Buffer.from([1, 0, 0, 0, 255, 255, 255, 0, 1, 2, 3])}); });
+    await open('Jar');
+    await sees('#t-text', 'The 3D view of this version can’t be read.');
+    await tag('Jar', 'one');
+    await sees('#d-has', '#one');
+    assert.equal(asked, 1);
+    await fetch(`${base}/api/v1/designs/${await idOf('Jar')}/tags/one`, {method: 'DELETE'});
+  });
+
+  test('names can not disguise themselves', async () => {
+    put('ann/odd/Good \u202eLTS.FCStd', 'box 3 3 3');
+    put('ann/odd/\u200b\u2800.FCStd', 'box 3 3 3');
+    put('ann/\u3164/v2.FCStd', 'box 3 3 3');
+    await until(async () => (await api('designs?folder=' + encodeURIComponent('\u3164'))).total === 1 && (await api('designs?folder=odd')).total === 2);
+    await page.goto(base + '/?folder=odd');
+    await sees('.c b', 'Good ⟨U+202E⟩LTS');
+    assert.equal((await cards()).filter(n => /[\p{L}\p{N}]/u.test(n)).length, 2); // the other has the name of its folder or file
+    await page.locator('.c', {hasText: 'Good'}).click();
+    await sees('.v .f', 'Good ⟨U+202E⟩LTS.FCStd');
+    assert.ok(!(await page.evaluate(() => document.body.textContent)).includes('\u202e'));
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('#d-about bdi')).unicodeBidi), 'isolate');
+    await page.goto(base + '/?folder=' + encodeURIComponent('\u3164'));
+    await sees('.c b', /^v2\.FCStd$/);
+  });
+
+  test('signed out, an upload says why it can not be', async () => {
+    await open('Hook');
+    await endSession();
+    await page.fill('#d-tag', 'late');
+    await page.keyboard.press('Enter');
+    await sees('#note a', 'Sign in again');
+    await page.keyboard.press('Escape');
+    await until(async () => await page.locator('dialog[open]').count() === 0);
+    assert.equal(await page.isVisible('#note'), false);
+    await page.click('#open-upload');
+    await sees('#note a', 'Sign in again');
+    await page.locator('#note button').click();
+    await page.evaluate(() => {
+      const files = new DataTransfer();
+      files.items.add(new File(['x'], 'A.FCStd'));
+      document.body.dispatchEvent(new DragEvent('drop', {dataTransfer: files, bubbles: true, cancelable: true}));
+    });
+    await sees('#note a', 'Sign in again');
+  });
+
+  test('back from a card leads to the search that found it', async () => {
+    await page.goto(base + '/?sort=name');
+    await page.locator('.c', {has: page.getByText('Ladle', {exact: true})}).waitFor();
+    await page.evaluate(id => {
+      const q = document.querySelector('#q');
+      q.value = 'ladle';
+      q.dispatchEvent(new Event('input'));
+      document.querySelector(`.c[data-id="${id}"]`).click();
+    }, await idOf('Ladle'));
+    await sees('#d-name', 'Ladle');
+    await page.goBack();
+    await sees('#count', /^1\sdesign$/);
+    assert.equal(await page.inputValue('#q'), 'ladle');
+    await page.goBack();
+    await until(async () => await page.inputValue('#q') === '', 5);
+  });
+
+  test('an answer that makes no sense ends an upload', async () => {
+    await page.goto(base);
+    await page.click('#open-upload');
+    await choose(['Sense.stl', 'x']);
+    await page.route('**/files?*', r => r.fulfill({status: 200, contentType: 'text/html', body: '<p>Welcome'}));
+    await page.click('#u-start');
+    await sees('#u-list .w', 'can’t be read');
+    await sees('#u-list button', 'Try again');
+  });
+
+  test('a running upload stays when the dialog is opened again', async () => {
+    await page.goto(base);
+    await page.click('#open-upload');
+    await choose(['Ladle.FCStd', 'box 93 9 9']);
+    await page.fill('#u-folder', 'kitchen');
+    await page.click('#u-start');
+    await page.getByRole('button', {name: 'Save as next version'}).waitFor();
+    const go = await hold('**/files?*', 'PUT');
+    await page.getByRole('button', {name: 'Save as next version'}).click();
+    await page.locator('#upload [data-close]').click();
+    await page.click('#open-upload');
+    await sees('#u-list', 'Sending…');
+    go();
+    await sees('#u-list', 'Saved.');
+  });
+
+  test('any file in the way can be replaced knowingly', async () => {
+    put('ann/kitchen/Alone.stl', 'one');
+    await page.goto(base);
+    await page.click('#open-upload');
+    await page.fill('#u-folder', 'kitchen');
+    await choose(['alone.STL', 'two']);
+    await page.click('#u-start');
+    await sees('#u-list', 'kitchen/Alone.stl');
+    put('ann/kitchen/Alone.stl', 'three'); // and what is there now has not been seen
+    await page.getByRole('button', {name: 'Replace the file there'}).click();
+    await sees('#u-list', 'no longer the one to be replaced');
+    assert.equal(fs.readFileSync(path.join(library, 'ann/kitchen/Alone.stl'), 'utf8'), 'three');
+    await page.getByRole('button', {name: 'Replace the file there'}).click();
+    await sees('#u-list', 'Replaced.');
+    assert.equal(fs.readFileSync(path.join(library, 'ann/kitchen/Alone.stl'), 'utf8'), 'two');
+  });
+
+  test('two clicks make one token, and its secret is always shown', async () => {
+    await page.goto(base);
+    await page.click('#open-account');
+    await page.fill('#a-token', 'twice');
+    await page.evaluate(() => { const f = document.querySelector('#a-new'); f.requestSubmit(); f.requestSubmit(); });
+    await page.locator('#a-secret input').waitFor();
+    await page.waitForTimeout(300);
+    assert.equal((await api('tokens')).tokens.length, 1);
+    await page.getByRole('button', {name: 'Delete the token twice'}).click();
+    await sees('#a-tokens', 'You have no tokens.');
+
+    const go = await hold('**/tokens', 'POST');
+    await page.fill('#a-token', 'unseen');
+    await page.getByRole('button', {name: 'Make a token'}).click();
+    await until(() => go.asked());
+    await page.locator('#account [data-close]').click();
+    go();
+    await page.locator('#account[open]').waitFor();
+    assert.match(await page.locator('#a-secret input').inputValue(), /^fcl_/);
+    await page.getByRole('button', {name: 'Delete the token unseen'}).click();
+    await sees('#a-tokens', 'You have no tokens.');
+  });
+
+  test('cards count exports, and a changed part gives another picture', async () => {
+    put('ann/desk/Desk v3.FCStd', design('box 9 9 8', 'parts/Leg.FCStd'));
+    await until(async () => (await api('designs/' + await idOf('Desk'))).current.conversion.status === 'ready');
+    await page.goto(base + '/?q=desk');
+    const card = page.locator('.c', {hasText: 'Desk'});
+    await sees('.c', /1\sexport/);
+    const picture = () => card.locator('img').getAttribute('src');
+    const before = await picture();
+    put('ann/desk/parts/Leg.FCStd', design('box 3 3 9'));
+    await until(async () => await picture() !== before);
+    // The same after a reload, which knows nothing of how it was before.
+    const after = await picture();
+    await page.reload();
+    assert.equal(await picture(), after);
+  });
+
+  test('a replaced file whose name is not known is explained', async () => {
+    await page.route('**/replaced?*', r => r.fulfill({json: {files: [{id: 'x', path: 'kitchen/unknown name', time: '2026-01-02T03:04:05Z', size: 5}], next: ''}}));
+    await page.goto(base);
+    await page.click('#open-account');
+    await sees('#a-replaced', 'only its folder is known');
   });
 
   // The last, as the server starts again for somebody else.

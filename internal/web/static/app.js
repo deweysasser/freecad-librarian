@@ -25,22 +25,23 @@ const day = time => new Date(time).toLocaleDateString('sv'); // 2026-12-26
 const size = bytes => bytes < 1e5 ? `${Math.ceil(bytes / 1e3)} kB` : `${(bytes / 1e6).toFixed(1)} MB`;
 const base = path => path.slice(path.lastIndexOf('/') + 1);
 const folderOf = path => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.';
-const folderName = folder => folder === '.' ? '(top level)' : folder;
-// A file called just "v2" gives a design no name.
-const nameOf = d => d.name || (d.folder === '.' ? base(d.current.path) : base(d.folder));
+const folderName = folder => folder === '.' ? '(top level)' : visible(folder);
+// A file called just "v2" gives a design no name, and other names have nothing that can be seen.
+const blank = text => !/[\p{L}\p{N}\p{P}\p{S}]/u.test(text.replace(/[\u115f\u1160\u2800\u3164\uffa0]/g, ''));
+const nameOf = d => visible([d.name, d.folder === '.' ? '' : base(d.folder), base(d.current.path)].find(n => !blank(n)) ?? '(no name)');
 const sentence = text => text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? '' : '.');
 
 // ---- The API ----
 
 class Refused extends Error {
-  constructor(status, code, message) { super(sentence(message)); this.status = status; this.code = code; }
+  constructor(status, code, message, there) { super(sentence(message)); Object.assign(this, {status, code, there}); }
 }
 const gone = () => new Refused(0, 'offline', 'The server can’t be reached.');
 
 function refusal(status, text) {
   try {
-    const {error, message} = JSON.parse(text);
-    return new Refused(status, error, message);
+    const {error, message, there} = JSON.parse(text);
+    return new Refused(status, error, message, there);
   } catch { return new Refused(status, 'unknown', `The server can’t do this now (${status}). Try again.`); }
 }
 
@@ -79,9 +80,11 @@ function tell(message, error = false, ...more) { // message can be a list of tex
 // It opens another tab, so that nothing here is lost.
 const signInAgain = () => el('a', {href: '/login?next=/', target: '_blank', rel: 'noopener'}, 'Sign in again');
 
+const tellSignedOut = () => tell('You are signed out.', true, signInAgain());
+
 function failed(e) {
   if (e.name === 'AbortError') return;
-  if (e.status === 401) { signedOut(); tell('You are signed out.', true, signInAgain()); }
+  if (e.status === 401) { signedOut(); tellSignedOut(); }
   else if (e instanceof Refused) tell(e.message, true);
   else { console.error(e); tell('Something went wrong in this page. Reload it.', true); }
 }
@@ -96,7 +99,7 @@ function banner() {
     offline && line('The server can’t be reached. Trying again.'),
     out && me && el('p', {className: 'w'}, 'You are signed out, and this list is no longer kept up to date. ', signInAgain()),
     line(me?.problem), line(me?.server_problem),
-    me?.local && line(`Local mode: nobody has to sign in, and everybody who uses this computer is “${me.name}”.`, 'd'),
+    me?.local && line(`Local mode: nobody has to sign in, and everybody who uses this computer is “${visible(me.name)}”.`, 'd'),
   ].filter(Boolean);
   const text = lines.map(l => l.textContent).join('\n');
   if ($('banner').dataset.text === text) return; // or it would be read out again
@@ -121,7 +124,7 @@ async function whoami() {
   out = offline = false;
   banner();
   $('controls').hidden = $('index').hidden = false;
-  $('open-account').textContent = me.name;
+  $('open-account').textContent = visible(me.name);
   $('open-upload').hidden = me.read_only;
 }
 
@@ -143,8 +146,13 @@ function filterOf(v) {
   return p;
 }
 
+let typing = 0;   // a timer, while what is typed is not in the address yet
+let leaving = null; // what to do once the history has gone back, which takes a moment
+
 // go changes what is shown. The state says how the entry in the history came about.
 function go(change, state = {}, replace = false) {
+  if (leaving) { leaving.push(() => go(change, state, replace)); return; }
+  if (typing) typed(); // so that going back leads to it
   const v = {...view(), q: $('q').value.trim(), ...change}, p = filterOf(v);
   if (v.design) p.set('design', v.design);
   const address = '/' + (p.size ? '?' + p : '');
@@ -164,7 +172,12 @@ function route() {
   if (index.scope !== v.scope) doing(loadIndex)();
   if (v.design !== shown?.id) v.design ? doing(openDesign)(v.design) : $('design').close();
 }
-addEventListener('popstate', route);
+addEventListener('popstate', () => {
+  const then = leaving || [];
+  leaving = null;
+  route();
+  for (const go of then) go();
+});
 
 // ---- Lists ----
 
@@ -174,7 +187,7 @@ addEventListener('popstate', route);
 const kept = new WeakMap();
 function keep(box, items, make) {
   const old = kept.get(box) || new Map(), now = new Map(), focus = document.activeElement, within = box.contains(focus);
-  const id = within && focus.closest('[data-id]')?.dataset.id;
+  const id = within && focus.closest('[data-id]')?.dataset.id, at = [...old.keys()].indexOf(id);
   for (const item of items) {
     const text = JSON.stringify(item);
     let k = old.get(item.id);
@@ -200,8 +213,10 @@ function keep(box, items, make) {
   }
   kept.set(box, now);
   if (within && document.activeElement !== focus) {
-    const node = now.get(id)?.node;
-    (box.contains(focus) ? focus : node?.querySelector(`[data-part="${CSS.escape(focus.dataset.part || '')}"]`) || node)?.focus({preventScroll: true});
+    // What had the focus is made anew, or gone. Then its neighbour gets it, or what the box names for that.
+    const node = (now.get(id) || [...now.values()][Math.min(at, now.size - 1)])?.node, next = $(box.dataset.next);
+    const part = node?.querySelector(`[data-part="${CSS.escape(focus.dataset.part || '')}"]`);
+    (box.contains(focus) ? focus : part || (next?.offsetParent ? next : node))?.focus({preventScroll: true});
   }
 }
 
@@ -209,26 +224,20 @@ function keep(box, items, make) {
 
 const stateText = {waiting: 'Waiting for its 3D view', running: 'Making its 3D view…', empty: 'Nothing to show: only sketches', failed: 'No 3D view'};
 
-// A thumbnail can change while its file stays, when a part it links to does. It is made anew then, which shows
-// here as a time without one.
-const rounds = new Map(), unready = new Set();
-function thumbnail(f) {
-  if (unready.delete(f.id)) rounds.set(f.id, (rounds.get(f.id) || 0) + 1);
-  return `/api/v1/files/${f.id}/thumbnail?content=${f.sha256.slice(0, 16)}-${rounds.get(f.id) || 0}`;
-}
+// A thumbnail can change while its file stays, when a part it links to does. Then the server names another preview.
+const thumbnail = f => `/api/v1/files/${f.id}/thumbnail?preview=${f.conversion.preview}`;
 
 // picture gives what fills a design's square: its thumbnail, or why there is none.
 function picture(f, alt) {
   const {status, reason} = f.conversion;
   if (status === 'ready') return el('img', {loading: 'lazy', alt, src: thumbnail(f)});
-  unready.add(f.id);
   return el('span', {}, stateText[status], status === 'failed' && reason && el('br'), status === 'failed' && reason);
 }
 
 // ---- The cards ----
 
 const pageSize = 100;
-let list = {filter: null, designs: [], total: 0, next: ''}, listTurn = 0, loadingMore = false;
+let list = {filter: null, designs: [], total: 0, next: ''}, listTurn = 0, loading = 0, loadingMore = false; // loading is the turn that runs
 
 const designsAt = (filter, limit, cursor) => get(`designs?${filter}${filter.includes('scope=') ? '' : '&scope=mine'}&limit=${limit}&cursor=${cursor}`);
 
@@ -237,27 +246,30 @@ async function load() {
   const turn = ++listTurn, filter = filterOf(view()).toString();
   const want = filter === list.filter ? Math.max(pageSize, list.designs.length) : pageSize;
   const now = {filter, designs: [], next: ''};
-  do {
-    const page = await designsAt(filter, Math.min(500, want - now.designs.length), now.next);
-    if (turn !== listTurn) return;
-    now.designs.push(...page.designs);
-    now.total = page.total;
-    now.next = page.next;
-  } while (now.next && now.designs.length < want);
+  loading = turn;
+  try {
+    do {
+      const page = await designsAt(filter, Math.min(500, want - now.designs.length), now.next);
+      if (turn !== listTurn) return;
+      now.designs.push(...page.designs);
+      now.total = page.total;
+      now.next = page.next;
+    } while (now.next && now.designs.length < want);
+  } finally { if (loading === turn) loading = 0; }
   list = now;
   drawCards();
 }
 
 async function loadMore() {
-  if (!list.next || loadingMore || out) return;
-  const turn = listTurn;
+  const at = list;
+  if (!at.next || loading || loadingMore || out) return;
   loadingMore = true;
   try {
-    const page = await designsAt(list.filter, pageSize, list.next);
-    if (turn !== listTurn) return;
-    const have = new Set(list.designs.map(d => d.id));
-    list.designs.push(...page.designs.filter(d => !have.has(d.id)));
-    list.next = page.next;
+    const page = await designsAt(at.filter, pageSize, at.next);
+    if (at !== list || loading) return;
+    const have = new Set(at.designs.map(d => d.id));
+    at.designs.push(...page.designs.filter(d => !have.has(d.id)));
+    at.next = page.next;
   } finally { loadingMore = false; }
   drawCards();
 }
@@ -278,13 +290,13 @@ function drawCards() {
 }
 
 function card(d) {
-  const f = d.current, about = [f.version, day(d.modified), d.versions > 1 && plural(d.versions, 'version'), !d.mine && 'by ' + d.owner];
+  const f = d.current, about = [f.version, day(d.modified), d.versions > 1 && plural(d.versions, 'version'), d.exports > 0 && plural(d.exports, 'export'), !d.mine && el('span', {}, 'by ', named(d.owner))];
   return el('a', {className: 'c', href: '/?design=' + encodeURIComponent(d.id), onclick: e => {
     if (e.ctrlKey || e.metaKey || e.shiftKey) return; // in another tab
     e.preventDefault();
     go({design: d.id}, {opened: true});
   }}, el('div', {className: 'p'}, picture(f, 'Preview of ' + nameOf(d))),
-  el('div', {className: 't'}, el('b', {}, nameOf(d)), el('span', {className: 'd'}, about.filter(Boolean).join(' · ')),
+  el('div', {className: 't'}, el('b', {}, nameOf(d)), el('span', {className: 'd'}, ...dotted(about)),
     d.tags.length ? el('div', {}, ...d.tags.map(tagLabel)) : ''));
 }
 
@@ -343,11 +355,14 @@ function pick(tag) {
   else go({tags: tag === '' ? [''] : [...tags.filter(Boolean), tag]});
 }
 
-let typing;
+function typed() {
+  clearTimeout(typing);
+  typing = 0;
+  go({}, {typing: true}, history.state?.typing); // one entry in the history for all of the typing
+}
 $('q').oninput = () => {
   clearTimeout(typing);
-  // One entry in the history for all of the typing.
-  typing = setTimeout(() => go({}, {typing: true}, history.state?.typing), 150);
+  typing = setTimeout(typed, 150);
 };
 $('sort').onchange = () => go({sort: $('sort').value});
 $('folder').onchange = () => go({folder: $('folder').value});
@@ -426,8 +441,10 @@ function closeViewer() {
 }
 
 $('design').addEventListener('close', () => {
+  if ($('design').open) return; // for another one already
   closeViewer();
-  if (view().design) history.state?.opened ? history.back() : go({design: ''}, {}, true);
+  if (!view().design) return;
+  if (history.state?.opened) { leaving = []; history.back(); } else go({design: ''}, {}, true);
 });
 
 async function loadDesign() {
@@ -460,7 +477,7 @@ function drawDesign() {
   const at = shown, {d} = at, isPublic = d.tags.includes('public');
   $('three').hidden = false;
   $('d-name').textContent = nameOf(d);
-  $('d-about').textContent = [d.folder !== '.' && d.folder, plural(d.versions.length, 'version'), !d.mine && 'shared by ' + d.owner].filter(Boolean).join(' · ');
+  $('d-about').replaceChildren(...dotted([d.folder !== '.' && named(d.folder), plural(d.versions.length, 'version'), !d.mine && el('span', {}, 'shared by ', named(d.owner))]));
   $('d-stale').hidden = !d.stale;
 
   keep($('d-has'), d.tags.map(id => ({id, design: d.id, mine: d.mine})), ({id: tag, mine}) => {
@@ -497,7 +514,7 @@ function others(f, {folder, isPublic}) {
   return el('span', {className: 'w'}, `Only you see this, as ${why}. If you remove the tag “public” and add it again, what was elsewhere is shared too.`);
 }
 
-const where = (f, folder) => folderOf(f.path) === folder ? base(f.path) : f.path;
+const where = (f, folder) => named(folderOf(f.path) === folder ? base(f.path) : f.path);
 const hrefOf = f => '/api/v1/files/' + f.id;
 
 function fileList(files, design) {
@@ -515,7 +532,7 @@ function note(f, design) {
     try {
       text.textContent = f.size > longestNote ? 'This note is too long to show here.' : await (await api('files/' + f.id)).text() || '(empty)';
     } catch (e) { text.textContent = e.message; delete text.dataset.asked; }
-  }}, el('summary', {data: {part: 's' + f.id}}, 'Notes: ' + where(f, design.folder)), text, link, ' ', others(f, design));
+  }}, el('summary', {data: {part: 's' + f.id}}, 'Notes: ', where(f, design.folder)), text, link, ' ', others(f, design));
 }
 
 function versionRow(v) {
@@ -575,19 +592,20 @@ async function showVersion(f) {
   $('t-version').textContent = label;
   text.textContent = 'Loading…';
   try {
-    const mesh = parseMesh(await (await api(`files/${f.id}/mesh`, {signal: loading.signal})).arrayBuffer());
-    if (at !== shown || loading.signal.aborted) return;
-    if (!at.viewer) {
+    if (!at.viewer) { // before the download, which is in vain without one
       const canvas = el('canvas', {tabIndex: 0, role: 'img'});
       $('three').prepend(canvas);
-      at.viewer = new Viewer(canvas);
+      try { at.viewer = new Viewer(canvas); } catch (e) { canvas.remove(); throw e; }
     }
+    const mesh = parseMesh(await (await api(`files/${f.id}/mesh`, {signal: loading.signal})).arrayBuffer());
+    if (at !== shown || loading.signal.aborted) return;
     at.viewer.canvas.ariaLabel = `3D model of ${nameOf(at.d)}, ${label}. The arrow keys turn it, plus and minus zoom, 0 resets.`;
     at.viewer.set(mesh);
     text.textContent = `${mesh.size.map(x => x.toFixed(1)).join(' × ')} mm · ${hint}`;
   } catch (e) {
     if (at !== shown || loading.signal.aborted) return;
-    at.source = null; // so that the next change tries again
+    if (e instanceof Refused) at.source = null; // the next change tries again, which would not help otherwise
+    at.viewer?.clear();
     text.textContent = e.message;
     if (e.status === 401) failed(e);
   }
@@ -712,10 +730,11 @@ const largest = () => `${me.max_upload >> 20} MB`;
 let uploads = [], uploading = false;
 
 function openUpload(files = []) {
+  if (out) tellSignedOut();
   if (!me || out) return;
   if (me.read_only) { tell('Your folder is read-only here, so nothing can be uploaded.', true); return; }
   if (!$('upload').open) {
-    if (!uploading) uploads = [];
+    if (!uploading && !uploads.some(u => u.state === 'sending')) uploads = [];
     const folder = shown?.d?.mine ? shown.d.folder : view().scope === 'mine' ? view().folder : '';
     $('u-folder').value = folder === '.' ? '' : folder;
     $('u-files').value = '';
@@ -734,7 +753,7 @@ function openUpload(files = []) {
 function drawUploads() {
   $('u-list').replaceChildren(el('ul', {}, ...uploads.map(u => {
     u.bar = u.state === 'sending' ? el('progress', {max: 1, value: u.part || 0, ariaLabel: 'Sent so far'}) : '';
-    return el('li', {className: 'f'}, el('b', {}, u.path || u.file.name), ' ', u.bar, el('div', {className: u.state === 'saved' || u.state === 'chosen' || u.state === 'sending' ? 'd' : 'w'}, u.text, ' ', u.link || ''),
+    return el('li', {className: 'f'}, el('b', {}, visible(u.path || u.file.name)), ' ', u.bar, el('div', {className: u.state === 'saved' || u.state === 'chosen' || u.state === 'sending' ? 'd' : 'w'}, u.text, ' ', u.link || ''),
       el('div', {className: 'actions'}, ...(u.state === 'exists' ? [button('Save as next version', () => send(u, 'next')), u.there && button('Replace the file there', () => send(u, 'replace'))].filter(Boolean)
         : u.state === 'failed' ? [button('Try again', () => send(u))] : [])));
   })));
@@ -748,21 +767,16 @@ const put = (u, query, headers) => new Promise((resolve, reject) => {
   x.open('PUT', '/api/v1/files?' + new URLSearchParams(query));
   for (const [k, v] of Object.entries(headers)) x.setRequestHeader(k, v);
   x.upload.onprogress = e => { u.part = e.loaded / e.total; if (u.bar) u.bar.value = u.part; };
-  x.onload = () => x.status < 300 ? resolve(JSON.parse(x.responseText)) : reject(refusal(x.status, x.responseText));
+  x.onload = () => {
+    if (x.status >= 300) { reject(refusal(x.status, x.responseText)); return; }
+    let saved;
+    try { saved = JSON.parse(x.responseText); } catch { /* said below */ }
+    if (saved?.path) resolve(saved);
+    else reject(new Refused(x.status, 'unknown', 'The server’s answer can’t be read, so the file may not be saved'));
+  };
   x.onerror = () => reject(new Refused(0, 'offline', 'The upload broke off, or the file can’t be read'));
   x.send(u.file);
 });
-
-// there finds the person's file that has a path, as names that differ only in case or accents are the same.
-async function there(path) {
-  const key = p => p.normalize('NFC').toLowerCase().normalize('NFC');
-  const words = base(path).split(/\s+/).filter(w => w && w.length < 30).slice(0, 20).join(' ');
-  for (const {id} of await all('designs?scope=mine&q=' + encodeURIComponent(words), 'designs')) {
-    const d = await get('designs/' + id);
-    const f = [...d.versions, ...d.exports, ...d.loose_exports, ...d.notes].find(f => key(f.path) === key(path));
-    if (f) return f;
-  }
-}
 
 async function send(u, how) {
   const query = {path: u.path}, headers = {};
@@ -780,16 +794,13 @@ async function send(u, how) {
   } catch (e) {
     Object.assign(u, {state: 'failed', text: e.message});
     if (e.status === 401) { signedOut(); Object.assign(u, {text: 'You are signed out.', link: signInAgain()}); }
-    if (e.code === 'exists' || e.code === 'changed') await exists(u, e);
+    // What can be done about a path that is taken. Replacing needs to name what is there.
+    if (e.code === 'exists' || e.code === 'changed' && e.there) {
+      const {there} = e;
+      Object.assign(u, {state: 'exists', there, text: e.message + (there ? ` It is “${visible(there.path)}”, was saved ${day(there.modified)} and has ${size(there.size)}.` : '')});
+    }
   }
   drawUploads();
-}
-
-// exists offers what can be done about a path that is taken. Replacing needs to name what is there.
-async function exists(u, e) {
-  try { u.there = await there(u.path); } catch { u.there = null; }
-  Object.assign(u, {state: 'exists', text: e.message + (u.there ? ` It was saved ${day(u.there.modified)} and has ${size(u.there.size)}.`
-    : ' It is not in the list, at least not yet, so it can’t be replaced here.')});
 }
 
 $('u-start').onclick = async () => {
@@ -816,8 +827,8 @@ addEventListener('beforeunload', e => { if (uploads.some(u => u.state === 'sendi
 // ---- The person: tokens, replaced files, signing out ----
 
 $('open-account').onclick = doing(async () => {
-  $('a-name').textContent = me.name;
-  $('a-about').textContent = `Your folder in the library is “${me.folder}”.` + (me.read_only ? ' It is read-only here, so nothing can be uploaded.' : '');
+  $('a-name').textContent = visible(me.name);
+  $('a-about').textContent = `Your folder in the library is “${visible(me.folder)}”.` + (me.read_only ? ' It is read-only here, so nothing can be uploaded.' : '');
   $('a-out').hidden = me.local;
   $('a-secret').replaceChildren();
   $('account').showModal();
@@ -827,28 +838,32 @@ $('account').addEventListener('close', () => $('a-secret').replaceChildren()); /
 
 async function loadTokens() {
   const tokens = await all('tokens', 'tokens');
-  $('a-tokens').replaceChildren(tokens.length ? el('ul', {}, ...tokens.map(t => el('li', {className: 'f'}, el('b', {}, t.name), ' ',
+  $('a-tokens').replaceChildren(tokens.length ? el('ul', {}, ...tokens.map(t => el('li', {className: 'f'}, el('b', {}, visible(t.name)), ' ',
     el('span', {className: 'd'}, [t.write ? 'reads and writes' : 'only reads', 'made ' + day(t.created), t.expires ? (new Date(t.expires) < new Date() ? 'ended ' : 'until ') + day(t.expires) : 'without an end',
       t.used ? 'last used ' + day(t.used) : 'never used'].join(' · ')), ' ',
     button('Delete', doing(async () => {
-      if (!confirm(`Delete the token “${t.name}”? What uses it stops working.`)) return;
+      if (!confirm(`Delete the token “${visible(t.name)}”? What uses it stops working.`)) return;
       await api('tokens/' + encodeURIComponent(t.id), {method: 'DELETE'});
       await loadTokens();
-    }), {ariaLabel: 'Delete the token ' + t.name})))) : el('p', {className: 'd'}, 'You have no tokens.'));
+    }), {ariaLabel: 'Delete the token ' + visible(t.name)})))) : el('p', {className: 'd'}, 'You have no tokens.'));
 }
 
+let making = false;
 $('a-new').onsubmit = e => {
   e.preventDefault();
+  if (making) return;
   doing(async () => {
+    making = true;
     const wanted = {name: $('a-token').value, write: !!$('a-write').value};
     if ($('a-until').value) wanted.expires = new Date($('a-until').value + 'T23:59:59').toISOString();
-    const {token} = await (await api('tokens', {method: 'POST', body: JSON.stringify(wanted)})).json();
-    if (!$('account').open) return;
+    let token;
+    try { ({token} = await (await api('tokens', {method: 'POST', body: JSON.stringify(wanted)})).json()); } finally { making = false; }
+    if (!$('account').open) $('account').showModal(); // closed meanwhile, but this is the only time to see the secret
     const field = el('input', {readOnly: true, value: token, ariaLabel: 'The new token', onfocus: () => field.select()});
     const copy = button('Copy', async () => {
       try { await navigator.clipboard.writeText(token); copy.textContent = 'Copied'; } catch { field.focus(); }
     });
-    $('a-secret').replaceChildren(el('div', {}, `The new token “${wanted.name}”. Copy it now, as it is not shown again.`), field, copy);
+    $('a-secret').replaceChildren(el('div', {}, 'The new token “', named(wanted.name), '”. Copy it now, as it is not shown again.'), field, copy);
     e.target.reset();
     await loadTokens();
   })();
@@ -856,8 +871,9 @@ $('a-new').onsubmit = e => {
 
 async function loadReplaced() {
   const files = await all('replaced', 'files');
-  $('a-replaced').replaceChildren(files.length ? el('ul', {}, ...files.map(f => el('li', {className: 'f'},
-    el('a', {href: '/api/v1/replaced/' + encodeURIComponent(f.id), title: 'Download', data: {download: ''}}, f.path),
+  const unknown = files.some(f => base(f.path) === 'unknown name');
+  $('a-replaced').replaceChildren(unknown ? el('p', {className: 'd'}, 'Of a file with “unknown name”, only its folder is known. The server stopped during an upload and saved it here. Download it to see what it is.') : '', files.length ? el('ul', {}, ...files.map(f => el('li', {className: 'f'},
+    el('a', {href: '/api/v1/replaced/' + encodeURIComponent(f.id), title: 'Download', data: {download: ''}}, named(f.path)),
     el('span', {className: 'd'}, ` replaced ${day(f.time)} · ${size(f.size)}`)))) : el('p', {className: 'd'}, 'There are none.'));
 }
 
@@ -875,7 +891,7 @@ async function refresh() {
       refreshAgain = false;
       await whoami();
       await Promise.all([load(), loadIndex(), loadDesign(), followSharing()]);
-      if (view().design && !shown) route();
+      if (view().design && !shown && !leaving) route();
     }
   } catch (e) {
     if (e.status === 401) signedOut();

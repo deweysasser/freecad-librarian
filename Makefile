@@ -73,6 +73,12 @@ test-converter: image-converter
 test:
 	go test -v ./...
 
+# The page in a real browser. internal/web/static/page.spec.js says what PLAYWRIGHT is.
+.PHONY: test-page
+test-page: $(PROGRAM)
+	@test -n "$(PLAYWRIGHT)" || { echo "Set PLAYWRIGHT: see internal/web/static/page.spec.js"; exit 1; }
+	PLAYWRIGHT="$(abspath $(PLAYWRIGHT))" SERVER="$(abspath $(PROGRAM))" node --test internal/web/static/page.spec.js
+
 vet:
 	go vet ./...
 

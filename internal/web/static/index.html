@@ -37,14 +37,14 @@
   <div id="d-about" class="d"></div>
   <div id="d-stale" class="w" hidden>An older version was saved more recently than the highest-numbered one.</div>
   <div id="d-tags">
-    <span id="d-has"></span>
+    <span id="d-has" data-next="d-tag"></span>
     <form id="d-add">
       <input id="d-tag" list="known-tags" placeholder="Add a tag" aria-label="Add a tag" maxlength="50" autocomplete="off" autocapitalize="none" spellcheck="false">
       <button>Add</button>
     </form>
   </div>
-  <div id="d-old" class="d"></div>
-  <div id="d-public" class="d"></div>
+  <div id="d-old" class="d" data-next="d-tag"></div>
+  <div id="d-public" class="d" data-next="d-tag"></div>
   <div id="three"><b id="t-version"></b><span id="t-text"></span></div>
   <div id="d-versions"></div>
   <div id="d-rest"></div>
