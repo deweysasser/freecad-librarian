@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -210,6 +211,173 @@ func TestWriteDuringTheSwap(t *testing.T) {
 	assert.Equal(t, "theirs", l.content("Jar v1.FCStd"))
 }
 
+// theirsAfter saves the file between the check and the swap.
+func theirsAfter(l *lib, then func()) func(string) {
+	return func(moment string) {
+		if moment == "before" {
+			l.write("Jar v1.FCStd", "theirs")
+		} else if then != nil {
+			then()
+		}
+	}
+}
+
+// A file has moved even if its folder can't be synced after that.
+func TestFailedSyncOfTheFolder(t *testing.T) {
+	start := func() *lib {
+		l := newUploads(t)
+		l.write("Jar v1.FCStd", "old")
+		l.syncing = func(*os.File) error { return &os.PathError{Op: "sync", Path: l.dir, Err: syscall.EIO} }
+		t.Cleanup(func() {
+			assert.Contains(t, l.log.String(), "input/output error")
+			assert.NotContains(t, l.log.String(), l.dir)
+		})
+		return l
+	}
+	l := start()
+	_, err := l.upload("Jar v1.FCStd", "new", Condition{IfMatch: sha("old")})
+	require.NoError(t, err)
+	assert.Equal(t, "new", l.content("Jar v1.FCStd"))
+	assert.Equal(t, []string{"Jar v1.FCStd=old"}, l.replaced())
+	assert.Equal(t, []string{"Jar v1.FCStd"}, l.files())
+
+	l = start()
+	_, err = l.upload("Lid.FCStd", "new", Condition{})
+	require.NoError(t, err)
+	saved, err := l.upload("Jar v1.FCStd", "newer", Condition{NextVersion: true})
+	require.NoError(t, err)
+	assert.Equal(t, "Jar v2.FCStd", saved)
+	assert.Equal(t, "new", l.content("Lid.FCStd"))
+	assert.Equal(t, "newer", l.content("Jar v2.FCStd"))
+	assert.Equal(t, []string{"Jar v1.FCStd", "Jar v2.FCStd", "Lid.FCStd"}, l.files())
+
+	l = start()
+	l.swapping = theirsAfter(l, nil)
+	_, err = l.upload("Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
+	assert.ErrorIs(t, err, ErrChanged)
+	assert.Equal(t, "theirs", l.content("Jar v1.FCStd"))
+	assert.Empty(t, l.replaced())
+	assert.Equal(t, []string{"Jar v1.FCStd"}, l.files())
+}
+
+// Syncthing deletes files with a name such as the upload has at first. What somebody else saved must
+// not stay under one, even if the swap can't be undone.
+func TestSwapThatCannotBeUndone(t *testing.T) {
+	l := newUploads(t)
+	l.write("Jar v1.FCStd", "old")
+	l.swapping = theirsAfter(l, func() { require.NoError(t, os.Chmod(l.dir, 0o555)) })
+	defer os.Chmod(l.dir, 0o755)
+	_, err := l.upload("Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
+	assert.ErrorIs(t, err, syscall.EACCES)
+	assert.Equal(t, "mine", l.content("Jar v1.FCStd"))
+	assert.Contains(t, l.replaced(), "Jar v1.FCStd=theirs")
+	assert.Contains(t, l.log.String(), "permission denied")
+	assert.NotContains(t, l.log.String(), "Jar")
+
+	// Nor can it be kept: then it gets a name that people see.
+	l = newUploads(t)
+	l.write("Jar v1.FCStd", "old")
+	kept := filepath.Join(l.ReplacedDir, l.ann.ID)
+	l.swapping = theirsAfter(l, func() {
+		l.write("other", "newest")
+		l.rename("other", "Jar v1.FCStd")
+		require.NoError(t, os.Chmod(kept, 0o500))
+	})
+	defer os.Chmod(kept, 0o700)
+	_, err = l.upload("Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
+	assert.ErrorIs(t, err, ErrChanged)
+	assert.Equal(t, "newest", l.content("Jar v1.FCStd"))
+	files := l.files()
+	require.Len(t, files, 2)
+	kind, _ := kindOf(files[1])
+	assert.Equal(t, store.KindConflict, kind)
+	assert.Equal(t, "theirs", l.content(files[1]))
+}
+
+// What a crash leaves in the folder is dealt with at the next start.
+func TestLeftByACrash(t *testing.T) {
+	crash := func(set func(l *lib)) *lib {
+		l := newUploads(t)
+		l.write("a/Jar v1.FCStd", "old")
+		set(l)
+		func() {
+			defer func() { require.NotNil(t, recover()) }()
+			_, _ = l.upload("a/Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
+		}()
+		require.Len(t, l.files(), 3)
+		dir := l.ReplacedDir
+		l.restart()
+		l.ReplacedDir = dir
+		return l
+	}
+	l := crash(func(l *lib) {
+		l.swapping = func(moment string) {
+			if moment == "undo" {
+				panic("crash")
+			}
+			l.write("a/Jar v1.FCStd", "theirs")
+		}
+	})
+	l.after(0)
+	assert.Equal(t, []string{"a", "a/Jar v1.FCStd"}, l.files())
+	assert.Contains(t, l.replaced(), "a/Jar v1.FCStd=theirs")
+
+	// The swap was over, but for the old file, of which there is a copy.
+	l = crash(func(l *lib) { l.syncing = func(*os.File) error { panic("crash") } })
+	l.after(0)
+	assert.Equal(t, []string{"a", "a/Jar v1.FCStd"}, l.files())
+	assert.Equal(t, "mine", l.content("a/Jar v1.FCStd"))
+	assert.Equal(t, []string{"a/Jar v1.FCStd=old"}, l.replaced())
+
+	// An upload that never came so far is nobody's loss, once it is surely not another server's.
+	l.write("a/.syncthing.upload-LEFT.tmp", "half")
+	l.write("a/.syncthing.Jar v1.FCStd.tmp", "of Syncthing")
+	l.after(time.Hour)
+	assert.Len(t, l.files(), 4)
+	l.after(24 * time.Hour)
+	assert.Equal(t, []string{"a", "a/.syncthing.Jar v1.FCStd.tmp", "a/Jar v1.FCStd"}, l.files())
+	assert.Len(t, l.replaced(), 1)
+}
+
+// A look at the folder must leave alone what is still arriving.
+func TestLookDuringAnUpload(t *testing.T) {
+	l := newUploads(t)
+	l.write("Jar v1.FCStd", "old")
+	l.swapping = func(string) { l.after(48 * time.Hour) }
+	_, err := l.upload("Jar v1.FCStd", "new", Condition{IfMatch: sha("old")})
+	require.NoError(t, err)
+	assert.Equal(t, "new", l.content("Jar v1.FCStd"))
+	assert.Equal(t, []string{"Jar v1.FCStd=old"}, l.replaced())
+}
+
+// Windows and macOS take such names for one, and so does the index.
+func TestNamesThatDifferOnlyInWriting(t *testing.T) {
+	l := newUploads(t)
+	l.write("T\u00fcr v1.FCStd", "1")
+	for _, p := range []string{"t\u00fcr v1.FCStd", "T\u00fcr v1.fcstd", "Tu\u0308r V1.FCStd"} {
+		_, err := l.upload(p, "2", Condition{})
+		assert.ErrorIs(t, err, ErrExists, p)
+		_, err = l.upload(p, "2", Condition{IfMatch: sha("1")})
+		assert.ErrorIs(t, err, ErrChanged, "%s: to replace a file takes its exact name", p)
+	}
+	assert.Len(t, l.files(), 1)
+	for _, p := range []string{"T\u00fcr v1.stl", "T\u00fcr v01.FCStd", "x/t\u00fcr v1.FCStd"} {
+		_, err := l.upload(p, "2", Condition{})
+		assert.NoError(t, err, p)
+	}
+	var won atomic.Int32
+	var all sync.WaitGroup
+	for _, p := range []string{"Lid.FCStd", "lid.FCStd", "LID.FCStd", "liD.FCStd"} {
+		all.Go(func() {
+			if _, err := l.upload(p, "2", Condition{}); err == nil {
+				won.Add(1)
+			}
+		})
+	}
+	all.Wait()
+	assert.EqualValues(t, 1, won.Load())
+}
+
 func TestNextVersion(t *testing.T) {
 	next := Condition{NextVersion: true}
 	for _, c := range []struct {
@@ -262,6 +430,7 @@ func TestUploadRefusals(t *testing.T) {
 		"linked/x.FCStd", "linked/new/x.FCStd", "linked/Jar v1.FCStd", "Link.FCStd", "a/Jar v1.FCStd/x.FCStd",
 		"x\n.FCStd", "x\x00.FCStd", "x\xff.FCStd", "Jar v1.sync-conflict-20260101-000000-AAAAAAA.FCStd",
 		strings.Repeat("x", 300) + ".FCStd", strings.Repeat("d/", fcstd.MaxDepth+1) + "x.FCStd",
+		strings.Repeat(strings.Repeat("d", 199)+"/", 4) + strings.Repeat("x", 195) + ".FCStd",
 	} {
 		for _, c := range []Condition{{}, {IfMatch: sha("1")}, {NextVersion: true}} {
 			_, err := l.upload(p, "2", c)
@@ -300,6 +469,8 @@ func TestUploadThatFails(t *testing.T) {
 	}
 	_, _, err := l.Upload(t.Context(), l.ann, "x.FCStd", io.LimitReader(zeros{}, fcstd.MaxFile), Condition{})
 	assert.NoError(t, err, "just the limit")
+	_, err = l.upload(strings.Repeat(strings.Repeat("d", 199)+"/", 4)+strings.Repeat("x", 194)+".FCStd", "1", Condition{})
+	assert.NoError(t, err, "just the longest path")
 }
 
 type errReader struct{ err error }
@@ -366,4 +537,39 @@ func TestReplacedFiles(t *testing.T) {
 	left, err := os.ReadDir(filepath.Join(l.ReplacedDir, l.ann.ID))
 	require.NoError(t, err)
 	assert.Empty(t, left)
+}
+
+// A crash or a bad disk may leave a description that can't be read. That must not hide the others.
+func TestUnreadableDescription(t *testing.T) {
+	l := newUploads(t)
+	l.write("Jar v1.FCStd", "old")
+	_, err := l.upload("Jar v1.FCStd", "new", Condition{IfMatch: sha("old")})
+	require.NoError(t, err)
+	dir := filepath.Join(l.ReplacedDir, l.ann.ID)
+	for name, content := range map[string]string{"EMPTY.json": "", "EMPTY": "x", "NULL.json": "null", "HALF.json": `{"ID":"HA`, "HALF.json.tmp": ""} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+	assert.Equal(t, []string{"Jar v1.FCStd=old"}, l.replaced())
+	assert.Contains(t, l.log.String(), "EMPTY")
+	_, _, err = l.OpenReplaced(l.ann, "EMPTY")
+	assert.ErrorIs(t, err, store.ErrNotFound)
+
+	l.cleanReplaced(time.Now().Add(29 * 24 * time.Hour))
+	assert.FileExists(t, filepath.Join(dir, "EMPTY"), "perhaps somebody wants it back")
+	l.cleanReplaced(time.Now().Add(31 * 24 * time.Hour))
+	left, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, left)
+}
+
+// The description gets its name only when it is complete.
+func TestDescriptionIsWrittenApart(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "X.json")
+	assert.Error(t, writeWhole(name, func(w io.Writer) error {
+		_, _ = io.WriteString(w, "half")
+		assert.NoFileExists(t, name)
+		return errors.New("full")
+	}))
+	assert.NoFileExists(t, name)
+	assert.NoFileExists(t, name+".tmp")
 }

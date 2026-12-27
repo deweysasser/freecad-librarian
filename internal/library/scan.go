@@ -124,6 +124,11 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 	if err != nil {
 		return f.hold(ctx, problemMissing, err)
 	}
+	for _, p := range s.uploads {
+		if err := f.l.sweep(ctx, f.account, folder, p, now); err != nil && !errors.Is(err, fs.ErrNotExist) && ctx.Err() == nil {
+			f.l.log.Err(cause(err)).Str("account", f.account.ID).Msg("Can't clean up after an upload that a crash has ended")
+		}
+	}
 	next := pace.rescan
 	if f.watcher != nil && f.unwatch(s.watched) {
 		next = pace.debounce
@@ -218,6 +223,7 @@ type sighting struct {
 	files   map[string]stat
 	unread  map[string]bool // folders
 	large   int             // files left out
+	uploads []string        // under way, or left by a crash
 	watched map[string]bool
 }
 
@@ -239,6 +245,8 @@ func (f *follower) look(ctx context.Context, folder *os.Root) (*sighting, error)
 			p := path.Join(dir, d.Name())
 			_, wanted := kindOf(d.Name())
 			switch {
+			case d.Type().IsRegular() && uploadID(d.Name()) != "":
+				s.uploads = append(s.uploads, p)
 			case d.IsDir() && !ignored(d.Name()):
 				if strings.Count(p, "/") >= fcstd.MaxDepth {
 					s.unread[p] = true

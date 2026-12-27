@@ -3,11 +3,11 @@ package library
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -39,12 +39,12 @@ func (l *Library) replacedName(a store.Account, id string) string {
 	return filepath.Join(l.ReplacedDir, a.ID, id)
 }
 
-// keep copies a file to where replaced files are.
-func (l *Library) keep(ctx context.Context, a store.Account, p string, from io.Reader) (Replaced, error) {
+// keep copies a file to where replaced files are. id is new.
+func (l *Library) keep(ctx context.Context, a store.Account, id, p string, from io.Reader) (Replaced, error) {
 	if l.ReplacedDir == "" {
 		return Replaced{}, errors.New("there is no folder for replaced files")
 	}
-	r := Replaced{ID: rand.Text(), Path: p, Time: time.Now().UTC()}
+	r := Replaced{ID: id, Path: p, Time: time.Now().UTC()}
 	name := l.replacedName(a, r.ID)
 	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
 		return Replaced{}, err
@@ -56,7 +56,7 @@ func (l *Library) keep(ctx context.Context, a store.Account, p string, from io.R
 	})
 	r.SHA256 = hex.EncodeToString(hash.Sum(nil))
 	if err == nil {
-		err = writeSynced(name+infoExt, func(w io.Writer) error { return json.NewEncoder(w).Encode(r) })
+		err = writeWhole(name+infoExt, func(w io.Writer) error { return json.NewEncoder(w).Encode(r) })
 	}
 	if err == nil {
 		err = syncDir(filepath.Dir(name))
@@ -78,6 +78,19 @@ func writeSynced(name string, write func(io.Writer) error) error {
 		err = f.Sync()
 	}
 	return errors.Join(err, f.Close())
+}
+
+// writeWhole writes a file that has its name only once it is complete.
+func writeWhole(name string, write func(io.Writer) error) error {
+	tmp := name + ".tmp"
+	err := writeSynced(tmp, write)
+	if err == nil {
+		err = os.Rename(tmp, name)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 func syncDir(name string) error {
@@ -110,17 +123,19 @@ func (l *Library) Replaced(a store.Account) ([]Replaced, error) {
 			continue
 		}
 		r, err := l.replacedInfo(a, id)
-		if errors.Is(err, store.ErrNotFound) {
-			continue // removed in the meantime
+		switch {
+		case err == nil:
+			list = append(list, r)
+		case errors.Is(err, errDescription) || !errors.Is(err, store.ErrNotFound): // else it was removed in the meantime
+			l.log.Warn().Err(cause(err)).Str("account", a.ID).Str("id", id).Msg("The description of a replaced file can't be read")
 		}
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, r)
 	}
 	slices.SortFunc(list, func(r, s Replaced) int { return cmp.Or(s.Time.Compare(r.Time), cmp.Compare(r.ID, s.ID)) })
 	return list, nil
 }
+
+// errDescription is for a file whose description a crash or the disk has spoiled.
+var errDescription = fmt.Errorf("it is not whole: %w", store.ErrNotFound)
 
 func (l *Library) replacedInfo(a store.Account, id string) (r Replaced, err error) {
 	// IDs are of capital letters and digits. An ID with anything else could lead elsewhere.
@@ -134,8 +149,8 @@ func (l *Library) replacedInfo(a store.Account, id string) (r Replaced, err erro
 	if err != nil {
 		return r, err
 	}
-	if err := json.Unmarshal(b, &r); err != nil {
-		return r, err
+	if json.Unmarshal(b, &r) != nil || r.ID != id {
+		return Replaced{}, errDescription
 	}
 	return r, nil
 }
@@ -172,7 +187,11 @@ func (l *Library) cleanReplaced(now time.Time) {
 			case err == nil && now.Sub(r.Time) > keepReplaced:
 				l.drop(a, r)
 			case errors.Is(err, store.ErrNotFound):
-				if info, err := f.Info(); err == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+				most := 24 * time.Hour
+				if errors.Is(err, errDescription) {
+					most = keepReplaced // the content may still be wanted
+				}
+				if info, err := f.Info(); err == nil && now.Sub(info.ModTime()) > most {
 					_ = os.Remove(filepath.Join(l.ReplacedDir, a.ID, f.Name()))
 				}
 			}

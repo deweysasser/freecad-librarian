@@ -52,13 +52,15 @@ type Library struct {
 	notes   chan string // from followers, for deliver
 	warned  sync.Once   // that not everything can be watched
 
-	replacers sync.Map // by account ID, a *sync.Mutex for replacing its files
+	turns    sync.Map // by account ID, a *sync.Mutex for giving uploads their names
+	arriving sync.Map // the IDs of uploads that are under way
 
 	// For tests.
-	deaf      bool                // to events
-	reading   func(path string)   // called while a file is open to be read
-	replacing func()              // called before each store.Replace
-	swapping  func(moment string) // called "before" an upload is swapped in, and before that is undone
+	deaf      bool                 // to events
+	reading   func(path string)    // called while a file is open to be read
+	replacing func()               // called before each store.Replace
+	swapping  func(moment string)  // called "before" an upload is swapped in, and before that is undone
+	syncing   func(*os.File) error // instead of (*os.File).Sync, for a folder that got a file
 
 	mu        sync.Mutex
 	followers map[string]*follower // by account ID
