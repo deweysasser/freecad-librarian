@@ -1,0 +1,60 @@
+# The converter takes long to build, so this runs only when something that it is made of, or that holds it, changes.
+name: Converter
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - converter/**
+      - deploy/freecad-convert*
+      - deploy/until-hangup
+      - .github/workflows/converter.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build it, and check that it holds hostile designs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Start a systemd for this user
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+
+      - name: Build and test
+        run: make test-converter
+
+  # A job of its own, so that nothing of the test has the right to publish. release.yml gives the image its version.
+  publish:
+    name: Publish it under the commit that last changed it
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Build
+        run: make image-converter
+
+      - name: Push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          podman push localhost/freecad-librarian-converter \
+            "docker://ghcr.io/${GITHUB_REPOSITORY,,}-converter:$(git log -1 --format=%H -- converter)"

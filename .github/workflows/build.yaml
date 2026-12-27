@@ -1,23 +1,28 @@
+# Checks each push. It publishes nothing: release.yml does, and converter.yaml has the converter.
+name: Build
+
 on:
   push:
-    branches:
-      - "**"
+    branches: ["**"]
 
-name: Build
-env:
-  REPO: ${{github.repository}}
+permissions:
+  contents: read
 
 jobs:
-  build:
-    name: Run checks and build
-    runs-on: ubuntu-latest
+  test:
+    name: Check and test
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
+
+      - name: Format
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
 
       - name: Vet
         run: make vet
@@ -28,42 +33,13 @@ jobs:
       - name: Build
         run: make
 
-  docker-build:
-    runs-on: ubuntu-latest
-    name: Build the docker image
-    env:
-      TAG: ${{ github.ref_name }}
+  image:
+    name: Build and start the server's image
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Sanitize tag
-        run: echo "TAG=${TAG//\//-}" >> $GITHUB_ENV
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
 
-      - name: Build Image
-        run: make image IMAGE=ghcr.io/${{env.REPO}}:${{env.TAG}}
-
-      - name: Push
-        run: docker push ghcr.io/${{env.REPO}}:${{env.TAG}}
-
-  format:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-
-      - run: go fmt ./...
-
-      - name: Verify No Differences after format
-        run: test -z "$(git diff)"
+      - name: Build it and start it with a read-only root, as different users
+        run: make test-image
