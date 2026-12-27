@@ -145,7 +145,6 @@ type item struct {
 	held           bool // it waits for the next recheck
 	drops          int  // connections that ended while it was converted, since one last worked
 	dropped        int  // what Queue.replies was at the last of them
-	rounds         int  // how often a converter has worked again after they had ended like that
 	unread         bool // its result is there but can't be read, which the log has
 	doubted        bool // it broke connections, but perhaps because no converter works
 }
@@ -738,7 +737,6 @@ func (q *Queue) answered(j job, sent []*sentFile, r convert.Reply) bool {
 		for _, it := range q.items {
 			if it.doubted { // a converter works, so what happened before proves nothing
 				it.reason, it.doubted, it.drops = "", false, 0
-				it.rounds++
 				q.note(it.account)
 				paused = true
 			}
@@ -820,15 +818,14 @@ func (q *Queue) hold(j job, err error) {
 func (q *Queue) settle(it *item, o outcome, held bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	it.status, it.reason, it.detail, it.held, it.drops, it.rounds = o.Status, o.Reason, o.Detail, held, 0, 0
+	it.status, it.reason, it.detail, it.held, it.drops = o.Status, o.Reason, o.Detail, held, 0
 	q.note(it.account)
 }
 
 // disconnected deals with a connection that failed, or ended without a reply for j. If the files
 // of j were being sent, the design may be the cause, so it gets one more try. It is given up for
 // good only if a converter has answered something between the two: otherwise the converter itself
-// may be broken, and no design must be blamed for that; see release. One that was doubted for that, twice, while
-// converters worked again after each time, is no victim of an outage either. The others of the batch just
+// may be broken, and no design must be blamed for that; see release. The others of the batch just
 // wait again. After a connection without any reply, the account's previews pause.
 func (q *Queue) disconnected(ctx context.Context, account string, j *job, sending, idle bool, err error) {
 	if j != nil && !sending {
@@ -868,7 +865,7 @@ func (q *Queue) disconnected(ctx context.Context, account string, j *job, sendin
 	it := j.item
 	it.status = Waiting
 	if sending && !stopping {
-		proven := it.drops > 0 && q.replies > it.dropped || it.rounds >= 2
+		proven := it.drops > 0 && q.replies > it.dropped
 		it.drops++
 		it.dropped = q.replies
 		switch {
@@ -947,7 +944,7 @@ func (q *Queue) Retry(file store.File) {
 		return
 	}
 	q.drop(it)
-	it.status, it.reason, it.detail, it.held, it.drops, it.rounds, it.doubted = Waiting, "", "", false, 0, 0, false
+	it.status, it.reason, it.detail, it.held, it.drops, it.doubted = Waiting, "", "", false, 0, false
 	delete(q.pauses, it.account)
 	q.note(it.account)
 	q.wake()

@@ -693,8 +693,11 @@ func TestConverterRecovers(t *testing.T) {
 	f.becomes(f.ann, "Jar.FCStd", Ready)
 }
 
-// One success between two outages is no proof against designs that met both.
-func TestSecondOutage(t *testing.T) {
+// One success between two outages is no proof against designs that met both, nor is one more after that.
+func TestSecondOutage(t *testing.T) { testOutages(t, 6, 2) }
+func TestThirdOutage(t *testing.T)  { testOutages(t, 8, 3) }
+
+func testOutages(t *testing.T, designs, outages int) {
 	f := newFixture(t)
 	var broken atomic.Bool
 	broken.Store(true)
@@ -707,7 +710,7 @@ func TestSecondOutage(t *testing.T) {
 			return answer{Reason: "empty", drop: broken.Load()}
 		}
 	}
-	for i := range 6 {
+	for i := range designs {
 		f.write(f.ann, fmt.Sprintf("Jar%c.FCStd", 'a'+i), saved(fmt.Sprint(i)))
 	}
 	f.index(f.ann)
@@ -723,19 +726,21 @@ func TestSecondOutage(t *testing.T) {
 		return n
 	}
 	doubted := func(it *item) bool { return it.doubted }
-	f.eventually("first outage", func() bool { return count(doubted) == 6 })
-	works <- struct{}{}
-	f.release() // as a recheck does
+	f.eventually("first outage", func() bool { return count(doubted) == designs })
 	failed := func(it *item) bool { return it.status == Failed }
 	empty := func(it *item) bool { return it.status == Empty }
-	f.eventually("second outage", func() bool { return count(empty) == 1 && count(doubted)+count(failed) == 5 })
-	assert.Zero(t, count(failed))
+	for i := 1; i < outages; i++ {
+		works <- struct{}{}
+		f.release() // as a recheck does
+		f.eventually("another outage", func() bool { return count(empty) == i && count(doubted)+count(failed) == designs-i })
+		assert.Zero(t, count(failed))
+	}
 
 	broken.Store(false)
 	f.release()
 	f.idle()
 	stop()
-	assert.Equal(t, 6, count(empty))
+	assert.Equal(t, designs, count(empty))
 }
 
 func TestDesignThatBreaksTheConverterAfterAnOutage(t *testing.T) {
@@ -754,56 +759,14 @@ func TestDesignThatBreaksTheConverterAfterAnOutage(t *testing.T) {
 	f.start()
 	f.eventually("doubted", func() bool { return f.state(f.ann, "Bad.FCStd").Reason == notWorking })
 	broken.Store(false)
-	f.idles("the others", 4) // there may be nothing left then to show that the converter works
-	f.blamed("Bad.FCStd")
-}
-
-// In a library where everything else is converted, only a new design shows that the converter works.
-func TestDesignThatBreaksTheConverterAlone(t *testing.T) {
-	f := newFixture(t)
-	f.c.answer = func(r request) answer { return answer{Reason: "empty", drop: r.Main == "Bad.FCStd"} }
-	f.write(f.ann, "Bad.FCStd", saved("bad"))
-	f.index(f.ann)
-	f.recheck = time.Hour
-	f.start()
-	f.blamed("Bad.FCStd")
-}
-
-// idles waits until n designs are converted.
-func (f *fixture) idles(what string, n int) {
-	f.t.Helper()
-	f.eventually(what, func() bool {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		done := 0
-		for _, it := range f.items {
-			if it.status == Empty {
-				done++
-			}
-		}
-		return done >= n
-	})
-}
-
-// blamed saves new designs, one whenever nothing goes on, until the one with a name is given up. That must not take many.
-func (f *fixture) blamed(name string) {
-	f.t.Helper()
-	for i := 0; ; i++ {
-		f.eventually(name+" is given up or doubted", func() bool {
-			s := f.state(f.ann, name)
-			return s.Status == Failed || s.Reason == notWorking
-		})
-		if s := f.state(f.ann, name); s.Status == Failed {
-			assert.Equal(f.t, broke, s.Reason)
-			return
-		}
-		require.Less(f.t, i, 3, "a converter has worked so often")
-		pot := fmt.Sprintf("Pot%c.FCStd", 'a'+i)
-		f.write(f.ann, pot, saved(pot))
-		f.index(f.ann)
-		f.replan(f.ann)
-		f.becomes(f.ann, pot, Empty)
+	for i := range 4 {
+		f.becomes(f.ann, fmt.Sprintf("Jar%c.FCStd", 'a'+i), Empty)
 	}
+	// It is given up only if one of the others was converted between its two tries. Otherwise it waits, and says why.
+	f.eventually("given up or doubted", func() bool {
+		s := f.state(f.ann, "Bad.FCStd")
+		return s.Status == Failed && s.Reason == broke || s.Status == Waiting && s.Reason == notWorking
+	})
 }
 
 func TestRetryOfDoubted(t *testing.T) {
