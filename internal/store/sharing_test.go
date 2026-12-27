@@ -497,6 +497,20 @@ func TestContentIsForgotten(t *testing.T) {
 	assert.Len(t, l.design(l.bob, id).Exports, 1)
 }
 
+// A card counts the exports that the viewer sees.
+func TestExportCount(t *testing.T) {
+	l := newLib(t)
+	l.replace(l.ann, as("a/Jar v2.FCStd", "J"), as("a/Jar v2.stl", "1"), as("a/Jar v1.stl", "2"), as("b/Jar v2.stl", "3"), as("a/Jar v2.md", "4"))
+	id := l.find(l.ann, "a", "Jar")
+	l.tag(l.ann, id, "public")
+	for viewer, want := range map[string]int{l.ann: 3, l.bob: 2} {
+		page, err := l.Search(ctx, Viewer{viewer}, Query{})
+		require.NoError(t, err)
+		require.Len(t, page.Designs, 1)
+		assert.Equal(t, want, page.Designs[0].Exports)
+	}
+}
+
 // What arrives between looking at the list and publishing must not go out unseen.
 func TestPublishOnlyWhatWasListed(t *testing.T) {
 	l := newLib(t)

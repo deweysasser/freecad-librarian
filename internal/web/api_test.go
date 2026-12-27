@@ -632,6 +632,25 @@ func TestUploads(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "5", string(b))
 
+	// Who is refused is told what is there, whatever its case and even if it belongs to no design.
+	put(upload("Alone.stl"), "alone").json(t, 201, &saved)
+	for target, there := range map[string][2]string{"Jar v5.FCStd": {"Jar v5.FCStd", "5"}, "jar V5.fcstd": {"Jar v5.FCStd", "5"}, "alone.STL": {"Alone.stl", "alone"}} {
+		var no struct {
+			Error string
+			There struct {
+				Path, SHA256 string
+				Size         int
+				Modified     time.Time
+			}
+		}
+		put(upload(target), "6").json(t, 409, &no)
+		assert.Equal(t, "exists", no.Error)
+		assert.Equal(t, there[0], no.There.Path)
+		assert.Equal(t, sha(there[1]), no.There.SHA256)
+		assert.Equal(t, len(there[1]), no.There.Size)
+		assert.WithinDuration(t, time.Now(), no.There.Modified, time.Minute)
+	}
+
 	put(upload("Jar v5.FCStd"), "6", "If-Match", `"`+sha("5")+`"`).json(t, 200, &saved)
 	put(upload("Jar v5.FCStd")+"&as=next-version", "7").json(t, 201, &saved)
 	assert.Equal(t, "Jar v6.FCStd", saved.Path)
@@ -1029,4 +1048,44 @@ func TestTooManyStreams(t *testing.T) {
 		f.listen(bySession(f.ann))
 	}
 	assert.Equal(t, 429, f.as(f.ann, "GET", "/api/v1/events", "").StatusCode)
+}
+
+// Whoever shows a preview learns from the list when there is another one, even if the file is the same
+// because only a part it links to has changed. Nothing in that tells of the part.
+func TestPreviewAddress(t *testing.T) {
+	f := newFixture(t)
+	f.put(f.ann, "Rack.FCStd", freecad(t, "hidden/Foot.FCStd"))
+	f.put(f.ann, "Rack.stl", "x")
+	f.put(f.ann, "hidden/Foot.FCStd", freecad(t))
+	f.index(f.ann)
+	f.publish(f.ann, "Rack")
+	f.convert()
+	look := func(p *person, last string) (now string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			var list struct {
+				Designs []struct {
+					Name    string
+					Exports int
+					Current struct{ Conversion struct{ Preview string } }
+				}
+			}
+			f.as(p, "GET", "/api/v1/designs?q=rack", "").json(t, 200, &list)
+			require.Len(t, list.Designs, 1)
+			assert.Equal(t, 1, list.Designs[0].Exports)
+			now = list.Designs[0].Current.Conversion.Preview
+			return now != "" && now != last
+		}, 20*time.Second, 5*time.Millisecond)
+		return now
+	}
+	first := look(f.ann, "")
+	assert.Equal(t, first, look(f.bob, ""))
+	assert.Equal(t, first, look(f.ann, ""), "it stays while nothing changes")
+	f.put(f.ann, "hidden/Foot.FCStd", freecad(t, "x.FCStd"))
+	ctx, cancel := context.WithCancel(t.Context())
+	followed := make(chan error)
+	go func() { followed <- f.lib.Run(ctx) }() // it finds the change and tells the queue
+	defer func() { cancel(); assert.NoError(t, <-followed) }()
+	second := look(f.ann, first)
+	assert.Equal(t, second, look(f.bob, first))
 }

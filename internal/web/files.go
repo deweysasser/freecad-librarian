@@ -206,6 +206,13 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(err, library.ErrTooLarge) {
 			drain(r)
 		}
+		if errors.Is(err, library.ErrExists) {
+			if there, unknown := s.lib.Taken(r.Context(), account, r.URL.Query().Get("path")); unknown == nil {
+				reply(w, http.StatusConflict, map[string]any{"error": "exists", "message": err.Error(), "there": map[string]any{
+					"path": there.Path, "sha256": there.SHA256, "size": there.Size, "modified": there.ModTime}})
+				return
+			} // else it is no ordinary file, or has just gone
+		}
 		s.fail(w, r, err)
 		return
 	}

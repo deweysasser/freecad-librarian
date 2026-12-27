@@ -52,6 +52,7 @@ var (
 	newestVersion = `(SELECT v.id FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + ` ORDER BY v.rank LIMIT 1)`
 	lastSaved     = `(SELECT max(v.modified) FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + `)`
 	versionCount  = `(SELECT count(*) FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + `)`
+	exportCount   = `(SELECT count(*) FROM files e WHERE e.design = d.id AND e.kind = '` + KindExport + `' AND ` + visibleFile("e") + `)`
 	madeFrom      = `ifnull((SELECT v.id FROM files v WHERE v.id = f.made_from AND ` + visibleFile("v") + `), '')`
 )
 
@@ -110,6 +111,7 @@ type Card struct {
 	Modified time.Time // when any version was last saved
 	Stale    bool      // an older version was saved after the current one
 	Versions int
+	Exports  int
 	Current  File
 }
 
@@ -168,7 +170,7 @@ func scanFile(rows *sql.Rows) (f File, err error) {
 	return f, err
 }
 
-var cardColumns = `d.id, d.account = :viewer, d.folder, d.key, ` + lastSaved + `, ` + versionCount + `,
+var cardColumns = `d.id, d.account = :viewer, d.folder, d.key, ` + lastSaved + `, ` + versionCount + `, ` + exportCount + `,
 	(SELECT name FROM accounts a WHERE a.id = d.account),
 	(SELECT ifnull(group_concat(tag, ' '), '') FROM tags t WHERE t.design = d.id), ` + fileColumns(`1`, `''`)
 
@@ -184,7 +186,7 @@ func scanCard(rows *sql.Rows) (c cardRow, err error) {
 	var modified int64
 	var tags string
 	dest, done := c.Current.into()
-	err = rows.Scan(append([]any{&c.ID, &c.Mine, &c.Folder, &c.key, &modified, &c.Card.Versions, &c.Owner, &tags}, dest...)...)
+	err = rows.Scan(append([]any{&c.ID, &c.Mine, &c.Folder, &c.key, &modified, &c.Card.Versions, &c.Card.Exports, &c.Owner, &tags}, dest...)...)
 	done()
 	c.Name, _ = names.Split(stem(c.Current.Path))
 	c.Modified = fromNanos(modified)

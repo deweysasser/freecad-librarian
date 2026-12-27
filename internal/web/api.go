@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"path"
@@ -22,6 +23,7 @@ import (
 	"github.com/deweysasser/freecad-librarian/internal/convert"
 	"github.com/deweysasser/freecad-librarian/internal/fcstd"
 	"github.com/deweysasser/freecad-librarian/internal/store"
+	"github.com/deweysasser/freecad-librarian/internal/work"
 )
 
 //go:embed openapi.yaml
@@ -73,10 +75,12 @@ type file struct {
 }
 
 type conversion struct {
-	Status string         `json:"status"`
-	Reason string         `json:"reason,omitempty"`
-	Detail string         `json:"detail,omitempty"` // for the owner only
-	Bodies []convert.Body `json:"bodies,omitempty"`
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+	// Another one for each new preview, as the file can stay the same while a part it links to changes.
+	Preview string         `json:"preview,omitempty"`
+	Detail  string         `json:"detail,omitempty"` // for the owner only
+	Bodies  []convert.Body `json:"bodies,omitempty"`
 }
 
 func (s *Server) file(f store.File, mine bool) file {
@@ -85,6 +89,9 @@ func (s *Server) file(f store.File, mine bool) file {
 	if f.Kind == store.KindDesign {
 		state := s.queue.State(f)
 		out.Conversion = &conversion{Status: state.Status, Reason: state.Reason, Bodies: state.Bodies}
+		if state.Status == work.Ready {
+			out.Conversion.Preview = s.previewID(f)
+		}
 		if mine {
 			out.Conversion.Detail = state.Detail
 		} else {
@@ -92,6 +99,26 @@ func (s *Server) file(f store.File, mine bool) file {
 		}
 	}
 	return out
+}
+
+// previewID tells one preview of a file from the next. It comes only from the size of the converter's result
+// and when that was saved, so it can't be checked against a guess of what is in a private part.
+func (s *Server) previewID(f store.File) string {
+	mesh, err := s.queue.Mesh(f)
+	if err != nil {
+		return ""
+	}
+	defer mesh.Close()
+	file, ok := mesh.(fs.File)
+	if !ok {
+		return ""
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(fmt.Append(nil, info.ModTime().UnixNano(), " ", info.Size()))
+	return hex.EncodeToString(sum[:8])
 }
 
 // bodiesForOthers leaves out what links are called, as FreeCAD names them after the parts that they
@@ -202,10 +229,11 @@ func (s *Server) designs(w http.ResponseWriter, r *http.Request) {
 	type counted struct {
 		card
 		Versions int `json:"versions"`
+		Exports  int `json:"exports"`
 	}
 	list := make([]counted, len(page.Designs))
 	for i, c := range page.Designs {
-		list[i] = counted{s.card(c), c.Versions}
+		list[i] = counted{s.card(c), c.Versions, c.Exports}
 	}
 	reply(w, http.StatusOK, map[string]any{"designs": list, "total": page.Total, "next": page.Next})
 }
