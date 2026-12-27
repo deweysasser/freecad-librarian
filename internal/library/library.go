@@ -54,6 +54,7 @@ type Library struct {
 
 	turns    sync.Map // by account ID, a *sync.Mutex for giving uploads their names
 	arriving sync.Map // the IDs of uploads that are under way
+	stuck    sync.Map // the IDs of uploads left by a crash that can't be dealt with, once that is logged
 	spoiled  sync.Map // the IDs of replaced files whose description can't be read, once that is logged
 
 	// For tests.

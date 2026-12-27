@@ -126,7 +126,9 @@ func (f *follower) scan(ctx context.Context, now time.Time) time.Duration {
 	}
 	for _, p := range s.uploads {
 		if err := f.l.sweep(ctx, f.account, folder, p, now); err != nil && !errors.Is(err, fs.ErrNotExist) && ctx.Err() == nil {
-			f.l.log.Err(cause(err)).Str("account", f.account.ID).Msg("Can't clean up after an upload that a crash has ended")
+			if _, logged := f.l.stuck.LoadOrStore(uploadID(path.Base(p)), true); !logged {
+				f.l.log.Err(cause(err)).Str("account", f.account.ID).Msg("Can't clean up after an upload that a crash has ended. This is tried again at each scan")
+			}
 		}
 	}
 	next := pace.rescan

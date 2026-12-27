@@ -284,9 +284,14 @@ func TestSwapThatCannotBeUndone(t *testing.T) {
 	_, err := l.upload("Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
 	assert.ErrorIs(t, err, syscall.EACCES)
 	assert.Equal(t, "mine", l.content("Jar v1.FCStd"))
-	assert.Contains(t, l.replaced(), "Jar v1.FCStd=theirs")
+	assert.Equal(t, []string{"Jar v1.FCStd=old"}, l.replaced(), "no copy of what stays, or there would be one more each time")
+	assert.Equal(t, "theirs", l.content(l.files()[0]))
 	assert.Contains(t, l.log.String(), "permission denied")
 	assert.NotContains(t, l.log.String(), "Jar")
+	require.NoError(t, os.Chmod(l.dir, 0o755))
+	l.after(0)
+	assert.Equal(t, []string{"Jar v1.FCStd"}, l.files())
+	assert.Equal(t, []string{"Jar v1.FCStd=theirs", "Jar v1.FCStd=old"}, l.replaced())
 
 	// Nor can it be kept: then it gets a name that people see.
 	l = newUploads(t)
@@ -392,6 +397,61 @@ func TestLeftByACrashWithoutADescription(t *testing.T) {
 	l.after(0)
 	assert.Equal(t, []string{"a"}, l.files())
 	assert.Equal(t, []string{"a/unknown name=theirs"}, l.replaced())
+}
+
+// What can't be removed stays for as long as that is so. A copy at each look would fill the disk.
+func TestLeftoverThatCannotBeRemoved(t *testing.T) {
+	const id = "ABCDEFGHIJKLMNOPQRSTUVW234"
+	const left = "a/.syncthing.upload-" + id + ".tmp"
+	describe := func(l *lib, id, content string) {
+		_, err := l.keep(t.Context(), l.ann, id, "a/Jar v1.FCStd", strings.NewReader(content))
+		require.NoError(t, err)
+	}
+	for name, c := range map[string]struct {
+		before        func(l *lib)
+		held, handled []string // with the folder read-only, and then not
+	}{
+		"other content": {func(l *lib) { describe(l, id, "old") },
+			[]string{"a/Jar v1.FCStd=old"}, []string{"a/Jar v1.FCStd=theirs", "a/Jar v1.FCStd=old"}},
+		"same content": {func(l *lib) { describe(l, id, "theirs") },
+			[]string{"a/Jar v1.FCStd=theirs"}, []string{"a/Jar v1.FCStd=theirs"}},
+		"spoiled description": {func(l *lib) {
+			describe(l, id, "old")
+			require.NoError(t, os.Truncate(filepath.Join(l.ReplacedDir, l.ann.ID, id+".json"), 0))
+		}, nil, []string{"a/unknown name=theirs"}},
+		"no description": {func(*lib) {}, nil, []string{"a/unknown name=theirs"}},
+		"a crash after the copy": {func(l *lib) {
+			describe(l, id, "old")
+			describe(l, "COPY", "theirs")
+		}, []string{"a/Jar v1.FCStd=theirs", "a/Jar v1.FCStd=old"}, []string{"a/Jar v1.FCStd=theirs", "a/Jar v1.FCStd=old"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newUploads(t)
+			l.write(left, "theirs")
+			c.before(l)
+			folder := filepath.Join(l.dir, "a")
+			require.NoError(t, os.Chmod(folder, 0o500))
+			defer os.Chmod(folder, 0o755)
+			l.now = l.now.Add(48 * time.Hour)
+			kept := filepath.Join(l.ReplacedDir, l.ann.ID)
+			before, _ := os.ReadDir(kept)
+			for range 3 {
+				l.after(10 * time.Minute)
+				assert.Equal(t, c.held, l.replaced())
+				after, _ := os.ReadDir(kept)
+				assert.Len(t, after, len(before))
+				assert.Equal(t, "theirs", l.content(left))
+			}
+			assert.Equal(t, 1, strings.Count(l.log.String(), "Can't clean up"), "once for each run")
+
+			require.NoError(t, os.Chmod(folder, 0o755))
+			for range 2 {
+				l.after(10 * time.Minute)
+				assert.Equal(t, c.handled, l.replaced())
+				assert.Equal(t, []string{"a"}, l.files())
+			}
+		})
+	}
 }
 
 // Syncthing names its own temporary files after those of people.

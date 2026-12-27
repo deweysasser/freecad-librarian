@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -89,7 +90,7 @@ func (l *Library) Upload(ctx context.Context, a store.Account, p string, body io
 	target := home
 	if dir != there {
 		if c.IfMatch != "" {
-			u.remove()
+			_ = u.remove()
 			return "", "", ErrChanged
 		}
 		// Only now, so that an upload that fails leaves no folders.
@@ -103,7 +104,7 @@ func (l *Library) Upload(ctx context.Context, a store.Account, p string, body io
 			target, err = openFolder(home, missing)
 		}
 		if err != nil {
-			u.remove()
+			_ = u.remove()
 			undo()
 			return "", "", badName(err)
 		}
@@ -240,14 +241,15 @@ func (l *Library) receive(ctx context.Context, a store.Account, id string, home 
 		u.info, err = f.Stat()
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
-		u.remove()
+		_ = u.remove()
 		return nil, err
 	}
 	u.sha = hex.EncodeToString(hash.Sum(nil))
 	return u, nil
 }
 
-func (u *upload) remove() { _ = u.home.Remove(u.tmp) }
+// remove removes what is at u.tmp. If that fails, sweep tries again.
+func (u *upload) remove() error { return u.home.Remove(u.tmp) }
 
 // rename moves the upload to a name in target, with the flags of renameat2.
 func (u *upload) rename(target *os.Root, name string, flags uint) error {
@@ -289,7 +291,7 @@ func (u *upload) create(target *os.Root, name string) error {
 		err = u.rename(target, name, unix.RENAME_NOREPLACE)
 	}
 	if err != nil {
-		u.remove()
+		_ = u.remove()
 	}
 	if errors.Is(err, fs.ErrExist) {
 		return ErrExists
@@ -318,7 +320,7 @@ func (u *upload) next(target *os.Root, name string) (string, error) {
 		return nil
 	})
 	if err != nil {
-		u.remove()
+		_ = u.remove()
 		return "", err
 	}
 	after := func(name string) string {
@@ -336,7 +338,7 @@ func (u *upload) next(target *os.Root, name string) (string, error) {
 		name = after(name)
 	}
 	if err != nil {
-		u.remove()
+		_ = u.remove()
 		return "", badName(err)
 	}
 	return name, nil
@@ -347,7 +349,7 @@ func (u *upload) next(target *os.Root, name string) (string, error) {
 func (l *Library) replace(ctx context.Context, a store.Account, u *upload, p, name, want string) (err error) {
 	old, err := fcstd.Open(u.home, name)
 	if err != nil {
-		u.remove()
+		_ = u.remove()
 		if errors.Is(err, fs.ErrNotExist) {
 			return ErrChanged
 		}
@@ -363,13 +365,13 @@ func (l *Library) replace(ctx context.Context, a store.Account, u *upload, p, na
 		err = u.home.Chmod(u.tmp, info.Mode().Perm())
 	}
 	if err != nil {
-		u.remove()
+		_ = u.remove()
 		l.drop(a, kept)
 		return err
 	}
 	l.swap("before")
 	if err := u.rename(u.home, name, unix.RENAME_EXCHANGE); err != nil {
-		u.remove()
+		_ = u.remove()
 		l.drop(a, kept)
 		if errors.Is(err, fs.ErrNotExist) {
 			return ErrChanged
@@ -378,7 +380,7 @@ func (l *Library) replace(ctx context.Context, a store.Account, u *upload, p, na
 	}
 	// From here on it does not matter whether the uploader is still there.
 	if got, err := u.hash(); err == nil && got == want {
-		u.remove()
+		_ = u.remove()
 		return nil
 	}
 
@@ -405,7 +407,7 @@ func (u *upload) undo(ctx context.Context, p, name string) error {
 		}
 	case err == nil:
 		if u.mine() {
-			u.remove()
+			_ = u.remove()
 			return ErrChanged
 		}
 		// It was saved once more, over the upload. That is the newest, so it goes back to its place.
@@ -414,29 +416,51 @@ func (u *upload) undo(ctx context.Context, p, name string) error {
 	if err != nil {
 		u.l.log.Err(cause(err)).Str("account", u.a.ID).Msg("Can't undo a replacement. The file that it replaced is kept with the replaced ones")
 	}
-	return cmp.Or(err, u.rescue(ctx, p), ErrChanged)
+	rescued := u.rescue(ctx, p)
+	if rescued != nil {
+		u.l.log.Err(cause(rescued)).Str("account", u.a.ID).Msg("A file that was saved during an upload has a hidden name for now, as it can't be moved")
+	}
+	return cmp.Or(err, rescued, ErrChanged)
 }
 
 // rescue keeps what is at u.tmp, which somebody else has saved as p, with the replaced files. If that
-// fails it gets a name that its owner sees among the conflicts, or stays if its name is not known.
+// fails it gets a name that its owner sees among the conflicts, or stays if its name is not known. If
+// it can't be removed it stays too, and no copy is kept, as each further try would add another.
 func (u *upload) rescue(ctx context.Context, p string) error {
 	f, err := fcstd.Open(u.home, u.tmp)
+	var copied Replaced
 	if err == nil {
-		_, err = u.l.keep(context.WithoutCancel(ctx), u.a, rand.Text(), p, f)
+		copied, err = u.l.keep(context.WithoutCancel(ctx), u.a, rand.Text(), p, f)
 		err = errors.Join(err, f.Close())
 	}
 	if err == nil {
-		u.remove()
+		if err = u.remove(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			u.l.drop(u.a, copied)
+			return err
+		}
 		return nil
 	}
 	if _, ok := kindOf(path.Base(p)); !ok {
 		return err
 	}
-	u.l.log.Err(cause(err)).Str("account", u.a.ID).Msg("Can't keep a file that was saved during an upload. It stays in its folder as a conflict")
 	name := path.Base(p)
 	ext := path.Ext(name)
 	name = strings.TrimSuffix(name, ext) + time.Now().Format(".sync-conflict-20060102-150405-") + u.id[:min(7, len(u.id))] + ext
-	return u.rename(u.home, name, unix.RENAME_NOREPLACE)
+	if renamed := u.rename(u.home, name, unix.RENAME_NOREPLACE); renamed != nil {
+		return renamed
+	}
+	u.l.log.Err(cause(err)).Str("account", u.a.ID).Msg("Can't keep a file that was saved during an upload. It stays in its folder as a conflict")
+	return nil
+}
+
+// writable gives an error if nothing can be removed from u.home.
+func (u *upload) writable() error {
+	d, err := u.home.Open(".")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return os.NewSyscallError("faccessat", unix.Faccessat(int(d.Fd()), ".", unix.W_OK|unix.X_OK, 0))
 }
 
 // sweep deals with a file that a crash has left at p, under the name of an upload under way.
@@ -454,14 +478,6 @@ func (l *Library) sweep(ctx context.Context, a store.Account, folder *os.Root, p
 	r, err := l.replacedInfo(a, id)
 	switch {
 	case err == nil:
-		got, err := u.hash()
-		if err != nil {
-			return err
-		}
-		if got == r.SHA256 { // which is kept already
-			u.remove()
-			return nil
-		}
 	case errors.Is(err, errDescription):
 		r.Path = path.Join(path.Dir(p), unknownName)
 	case errors.Is(err, store.ErrNotFound):
@@ -473,6 +489,20 @@ func (l *Library) sweep(ctx context.Context, a store.Account, folder *os.Root, p
 		r.Path = path.Join(path.Dir(p), unknownName)
 	default:
 		return err
+	}
+	if err := u.writable(); err != nil { // before a large file is read for nothing at each look
+		return err
+	}
+	got, err := u.hash()
+	if err != nil {
+		return err
+	}
+	kept, err := l.Replaced(a)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(kept, func(r Replaced) bool { return r.SHA256 == got }) {
+		return u.remove()
 	}
 	// Either an upload before the swap, or what somebody else saved, after it. Nothing tells which.
 	if err := u.rescue(ctx, r.Path); err != nil {
