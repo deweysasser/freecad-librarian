@@ -928,6 +928,21 @@ func TestStreamsShareALook(t *testing.T) {
 	assert.Equal(t, fresh, after, "a look that broke off is none")
 }
 
+// What is shared when a stream begins, and no longer soon after, must give an event. A look from before
+// would be the same as the one after it.
+func TestStreamBeginsWithAFreshLook(t *testing.T) {
+	f := newFixture(t)
+	f.put(f.ann, "Hook.FCStd", "1")
+	f.index(f.ann)
+	target := "/api/v1/designs/" + f.design(f.ann, "Hook").ID + "/tags/public"
+	_, err := f.shared(t.Context(), store.Viewer{Account: f.bob.ID}, time.Now())
+	require.NoError(t, err)
+	f.as(f.ann, "PUT", target, "")
+	bob := f.listen(bySession(f.bob))
+	f.as(f.ann, "DELETE", target, "")
+	bob.want(`{"scope":"shared"}`)
+}
+
 func TestEventsEnd(t *testing.T) {
 	f := newFixture(t)
 	f.recheck, f.patience = 50*time.Millisecond, 100*time.Millisecond

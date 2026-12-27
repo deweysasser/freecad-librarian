@@ -127,7 +127,9 @@ func (l *Library) Replaced(a store.Account) ([]Replaced, error) {
 		case err == nil:
 			list = append(list, r)
 		case errors.Is(err, errDescription) || !errors.Is(err, store.ErrNotFound): // else it was removed in the meantime
-			l.log.Warn().Err(cause(err)).Str("account", a.ID).Str("id", id).Msg("The description of a replaced file can't be read")
+			if _, logged := l.spoiled.LoadOrStore(id, true); !logged {
+				l.log.Warn().Err(cause(err)).Str("account", a.ID).Str("id", id).Msg("The description of a replaced file can't be read")
+			}
 		}
 	}
 	slices.SortFunc(list, func(r, s Replaced) int { return cmp.Or(s.Time.Compare(r.Time), cmp.Compare(r.ID, s.ID)) })

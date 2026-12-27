@@ -366,14 +366,44 @@ func TestLeftByACrash(t *testing.T) {
 	assert.Equal(t, "mine", l.content("a/Jar v1.FCStd"))
 	assert.Equal(t, []string{"a/Jar v1.FCStd=old"}, l.replaced())
 
-	// An upload that never came so far is nobody's loss, once it is surely not another server's.
-	l.write("a/.syncthing.upload-LEFT.tmp", "half")
-	l.write("a/.syncthing.Jar v1.FCStd.tmp", "of Syncthing")
+	// Without a description it may be half an upload, or have been there for so long that the description
+	// is gone. It is kept, once it is surely not another server's.
+	l.write("a/.syncthing.upload-ABCDEFGHIJKLMNOPQRSTUVW234.tmp", "left")
 	l.after(time.Hour)
-	assert.Len(t, l.files(), 4)
+	assert.Len(t, l.files(), 3)
 	l.after(24 * time.Hour)
-	assert.Equal(t, []string{"a", "a/.syncthing.Jar v1.FCStd.tmp", "a/Jar v1.FCStd"}, l.files())
-	assert.Len(t, l.replaced(), 1)
+	assert.Equal(t, []string{"a", "a/Jar v1.FCStd"}, l.files())
+	assert.Equal(t, []string{"a/unknown name=left", "a/Jar v1.FCStd=old"}, l.replaced())
+	assert.Contains(t, l.log.String(), "left by a crash")
+}
+
+// A spoiled description does not tell whose the content is, so that stays.
+func TestLeftByACrashWithoutADescription(t *testing.T) {
+	const id = "ABCDEFGHIJKLMNOPQRSTUVW234"
+	l := newUploads(t)
+	l.write("a/.syncthing.upload-"+id+".tmp", "theirs")
+	kept := filepath.Join(l.ReplacedDir, l.ann.ID)
+	require.NoError(t, os.MkdirAll(kept, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(kept, id+".json"), nil, 0o600))
+	require.NoError(t, os.Chmod(kept, 0o500))
+	l.after(48 * time.Hour)
+	assert.Equal(t, []string{"a", "a/.syncthing.upload-" + id + ".tmp"}, l.files(), "it can't be kept elsewhere")
+	require.NoError(t, os.Chmod(kept, 0o700))
+	l.after(0)
+	assert.Equal(t, []string{"a"}, l.files())
+	assert.Equal(t, []string{"a/unknown name=theirs"}, l.replaced())
+}
+
+// Syncthing names its own temporary files after those of people.
+func TestFilesOfSyncthingStay(t *testing.T) {
+	l := newUploads(t)
+	for _, name := range []string{"upload-bracket.stl", "upload-", "upload-LEFT", "upload-abcdefghijklmnopqrstuvw234",
+		"upload-ABCDEFGHIJKLMNOPQRSTUVW2345", "upload-ABCDEFGHIJKLMNOPQRSTUVW231", "Jar v1.FCStd"} {
+		l.write(".syncthing."+name+".tmp", "x")
+	}
+	l.after(48 * time.Hour)
+	assert.Len(t, l.files(), 7)
+	assert.Empty(t, l.replaced())
 }
 
 // A look at the folder must leave alone what is still arriving.
@@ -587,7 +617,8 @@ func TestUnreadableDescription(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
 	}
 	assert.Equal(t, []string{"Jar v1.FCStd=old"}, l.replaced())
-	assert.Contains(t, l.log.String(), "EMPTY")
+	l.replaced()
+	assert.Equal(t, 1, strings.Count(l.log.String(), "EMPTY"), "not at each request")
 	_, _, err = l.OpenReplaced(l.ann, "EMPTY")
 	assert.ErrorIs(t, err, store.ErrNotFound)
 

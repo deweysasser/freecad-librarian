@@ -33,7 +33,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	changed := s.queue.Watch(ctx)
 	began := time.Now()
-	shown, err := s.shared(ctx, a.viewer(), began.Add(-s.pause)) // slightly old means at most one event too many
+	shown, err := s.shared(ctx, a.viewer(), began) // none older, or what ends right after it was shared would look like no change
 	if err != nil {
 		s.fail(w, r, err)
 		return

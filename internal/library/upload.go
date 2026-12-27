@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -208,14 +209,16 @@ type upload struct {
 // Syncthing sends no files with such names, and deletes them after a day. The scanner ignores them.
 const tmpPrefix, tmpSuffix = ".syncthing.upload-", ".tmp"
 
+// Only just what rand.Text makes, as Syncthing calls its own part of a file "upload-x.stl"
+// ".syncthing.upload-x.stl.tmp".
+var tmpName = regexp.MustCompile(`^` + regexp.QuoteMeta(tmpPrefix) + `([A-Z2-7]{26})` + regexp.QuoteMeta(tmpSuffix) + `$`)
+
 // uploadID is the ID in the name of a file that is, or was, an upload under way, or "".
 func uploadID(name string) string {
-	id, ok := strings.CutPrefix(name, tmpPrefix)
-	id, ok2 := strings.CutSuffix(id, tmpSuffix)
-	if !ok || !ok2 {
-		return ""
+	if m := tmpName.FindStringSubmatch(name); m != nil {
+		return m[1]
 	}
-	return id
+	return ""
 }
 
 // receive writes body to a new file in home.
@@ -415,7 +418,7 @@ func (u *upload) undo(ctx context.Context, p, name string) error {
 }
 
 // rescue keeps what is at u.tmp, which somebody else has saved as p, with the replaced files. If that
-// fails it gets a name that its owner sees among the conflicts.
+// fails it gets a name that its owner sees among the conflicts, or stays if its name is not known.
 func (u *upload) rescue(ctx context.Context, p string) error {
 	f, err := fcstd.Open(u.home, u.tmp)
 	if err == nil {
@@ -425,6 +428,9 @@ func (u *upload) rescue(ctx context.Context, p string) error {
 	if err == nil {
 		u.remove()
 		return nil
+	}
+	if _, ok := kindOf(path.Base(p)); !ok {
+		return err
 	}
 	u.l.log.Err(cause(err)).Str("account", u.a.ID).Msg("Can't keep a file that was saved during an upload. It stays in its folder as a conflict")
 	name := path.Base(p)
@@ -446,28 +452,38 @@ func (l *Library) sweep(ctx context.Context, a store.Account, folder *os.Root, p
 	defer home.Close()
 	u := &upload{l: l, a: a, id: id, home: home, tmp: path.Base(p)}
 	r, err := l.replacedInfo(a, id)
-	if errors.Is(err, store.ErrNotFound) {
-		// It was about to replace nothing, so it is only an upload that nobody was told is saved.
-		info, err := home.Lstat(u.tmp)
-		if err == nil && now.Sub(time.Unix(0, statOf(info).changed)) > 24*time.Hour {
-			u.remove()
-		}
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	got, err := u.hash()
 	switch {
-	case err != nil:
+	case err == nil:
+		got, err := u.hash()
+		if err != nil {
+			return err
+		}
+		if got == r.SHA256 { // which is kept already
+			u.remove()
+			return nil
+		}
+	case errors.Is(err, errDescription):
+		r.Path = path.Join(path.Dir(p), unknownName)
+	case errors.Is(err, store.ErrNotFound):
+		// Most likely half an upload, but the description may also have been removed for its age.
+		info, err := home.Lstat(u.tmp)
+		if err != nil || now.Sub(time.Unix(0, statOf(info).changed)) < 24*time.Hour { // or of another server
+			return err
+		}
+		r.Path = path.Join(path.Dir(p), unknownName)
+	default:
 		return err
-	case got == r.SHA256: // which is kept already
-		u.remove()
-		return nil
 	}
-	// Either the upload before the swap, or what somebody else saved, after it. Nothing tells which.
-	return u.rescue(ctx, r.Path)
+	// Either an upload before the swap, or what somebody else saved, after it. Nothing tells which.
+	if err := u.rescue(ctx, r.Path); err != nil {
+		return err
+	}
+	l.log.Warn().Str("account", a.ID).Msg("A file left by a crash during an upload is kept with the replaced ones")
+	return nil
 }
+
+// unknownName stands for the name of a file of which only the folder is known.
+const unknownName = "unknown name"
 
 func (l *Library) swap(moment string) {
 	if l.swapping != nil {

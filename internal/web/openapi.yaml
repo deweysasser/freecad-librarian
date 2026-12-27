@@ -305,7 +305,7 @@ paths:
     get:
       summary: Download a file
       x-error-codes: [not_found, changed, too_many]
-      description: The `ETag` is the file's SHA-256 in quotes. A file that has changed since it was indexed gives its owner 409 `changed`. At most 5 downloads at once, with those of replaced files.
+      description: The `ETag` is the file's SHA-256 in quotes. A file that has changed since it was indexed gives its owner 409 `changed`. At most 5 downloads at once, with those of replaced files. If the file is changed, renamed or replaced meanwhile, the download breaks off, short of its `Content-Length`.
       responses:
         "200": {description: The file, content: {application/octet-stream: {}}}
         "304": {description: It is what `If-None-Match` names}
@@ -362,7 +362,7 @@ paths:
                       type: object
                       properties:
                         id: {type: string}
-                        path: {type: string, description: Where it was}
+                        path: {type: string, description: "Where it was. The name is `unknown name` for a file that was found after a crash"}
                         sha256: {type: string}
                         size: {type: integer}
                         time: {type: string, format: date-time, description: When it was replaced}
