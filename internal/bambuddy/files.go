@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,14 +74,18 @@ func (c *Client) File(ctx context.Context, key string, id int) (File, error) {
 	return File{f.Name, value(f.Folder), value(f.FolderName), *f.Size, value(f.SHA256), value(f.User), external}, nil
 }
 
-// Remove moves a file to Bambuddy's trash. It is ErrGone if it is there already. An ErrFailed may come after the file was
-// moved. Look at the File before, as for an external one there is no trash; then trashed is false.
+// Remove moves a file to Bambuddy's trash. It is ErrGone if it is there already. After an error that is
+// Unclear the file may be gone. Look at the File before, as for an external one there is no trash; then trashed is false.
 func (c *Client) Remove(ctx context.Context, key string, id int) (trashed bool, err error) {
 	var answer struct {
 		Trashed *bool `json:"trashed"`
 	}
+	left := false
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { left = true }})
 	err = c.ask(ctx, http.MethodDelete, filePath(id), key, &answer)
 	switch {
+	case !left && Unclear(err):
+		return false, fmt.Errorf("%w: it could not be asked in time", ErrFailed)
 	case errors.Is(err, errNotFound):
 		return false, ErrGone
 	case errors.Is(err, ErrRights):

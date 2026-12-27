@@ -972,7 +972,11 @@ async function startExport(x, to) {
   try {
     const job = await finished(await begun(file, wanted), say);
     name = named(job.name);
-    if (push) end(['“', name, '” is in Bambuddy now', ...folder ? [', in the folder “', named(folder), '”'] : [], '.', ...removed(job, ticked)], false, null, !!job.not_removed);
+    const where = folder ? [', in the folder “', named(folder), '”'] : [];
+    if (push && job.unconfirmed) {
+      end(['Bambuddy says that it has “', name, '”', ...where, '. ', el('span', {className: 'w'}, 'That could not be confirmed: ', job.unconfirmed, ' So look there. ',
+        ticked.length ? 'Nothing was removed, and this file' : 'This file', ' will not be in the list of what you have sent.')], false, null, true);
+    } else if (push) end(['“', name, '” is in Bambuddy now', ...where, '.', ...removed(job, ticked)], false, null, !!job.removals?.some(r => r.state !== 'trashed'));
     if (push && choosing?.file.id === file.id) loadSent(choosing);
     if (!push) end(['“', name, '” is ready.'], false, el('a', {className: 'button', href: job.result, data: {download: ''}}, 'Save it'));
   } catch (e) {
@@ -982,7 +986,7 @@ async function startExport(x, to) {
     const parts = ['“', name, push ? '” was not sent. ' : '” was not made. ', why];
     if (e.unclear && push) parts.splice(2, 2, `”: it is not known what came of it. ${why} ${lookFirst}`);
     else if (e.code === 'bambuddy_failed') parts[2] = '”: '; // the message says if it may have arrived
-    if (ticked.length) parts.push(e.unclear ? ' What you ticked may be in Bambuddy’s trash.' : ' Nothing was removed.');
+    if (ticked.length) parts.push(e.unclear ? ' What you ticked may have been removed.' : ' Nothing was removed.');
     if (e.detail) parts.push(el('details', {}, el('summary', {}, 'Details'), el('pre', {}, e.detail)));
     end(parts, true, e.status === 401 ? signInAgain() : push && keyRefused(e) ? changeKey() : null);
     const at = choosing?.file.id === file.id && choosing;
@@ -996,9 +1000,10 @@ async function startExport(x, to) {
 // removed tells what became of the files that were ticked, by the names they had then. Those that were gone before are not mentioned.
 function removed(job, ticked) {
   const name = f => ['“', named(ticked.find(t => t.id === f.id).name), '”'];
-  const gone = job.removed || [], kept = job.not_removed || [];
+  const all = job.removals || [], gone = all.filter(f => f.state === 'trashed');
+  const words = {deleted: f => [' Removed for good: ', ...name(f), '. '], unknown: f => [' It is not known whether ', ...name(f), ' was removed. '], kept: f => [' Not removed: ', ...name(f), '. ']};
   return [...gone.length ? [' Moved to Bambuddy’s trash: ', ...gone.flatMap((f, i) => i ? [', ', ...name(f)] : name(f)), '.'] : [],
-    ...kept.map(f => el('span', {className: 'w'}, ' Not removed: ', ...name(f), '. ', f.reason))];
+    ...all.filter(f => words[f.state]).map(f => el('span', {className: 'w'}, ...words[f.state](f), f.reason))];
 }
 
 // begun asks for a job. If no answer comes, the server may have started it.

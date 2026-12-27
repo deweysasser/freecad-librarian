@@ -45,10 +45,13 @@ func TestSent(t *testing.T) {
 	require.NoError(t, s.ForgetSent(ctx, ann.ID, "a", 1))
 	has(ann.ID, two)
 	has(bob.ID, theirs)
-	add(ann.ID, "a", "lid", 2, nil)
-	got, err := s.SentOf(ctx, ann.ID, "a", "hook")
-	require.NoError(t, err)
-	assert.Empty(t, got, "Bambuddy has used the ID again")
+	assert.Error(t, s.AddSent(ctx, Sent{Account: ann.ID, Server: "a", ID: 2, Design: "lid"}), "it does not replace another")
+	has(ann.ID, two)
+	for id, want := range map[int]bool{1: false, 2: true, 3: true} {
+		got, err := s.HasSent(ctx, ann.ID, "a", id)
+		require.NoError(t, err)
+		assert.Equal(t, want, got, id)
+	}
 
 	older := func(account string) bool {
 		on, err := s.RemoveOlder(ctx, account)

@@ -110,6 +110,7 @@ function tests() {
     const content = body.subarray(body.indexOf('\r\n\r\n') + 4, body.lastIndexOf('\r\n--')), folder = Number(new URL(r.url, 'http://x').searchParams.get('folder_id'));
     prints.files.set(prints.next, {filename: body.toString().match(/filename="([^"]*)"/)[1], file_path: 'archive/library/files/x.3mf', file_size: content.length,
       file_hash: require('node:crypto').createHash('sha256').update(content).digest('hex'), folder_id: folder || null, folder_name: null, created_by_id: 3, is_external: false});
+    if (prints.forget) prints.files.delete(prints.next); // it says that it has it, but no
     answer(200, {id: prints.next++});
   });
 
@@ -1266,6 +1267,24 @@ function tests() {
     await ready();
     await shot('removed');
     assert.ok((await lines()).every(l => l[0].startsWith('Flask v2.3mf')));
+
+    // Each end of a removal has its own words, and so has an arrival that can't be confirmed.
+    while (await page.locator('#export .sent li').count() < 4) await send();
+    const ids = (await api(`files/${(await api('designs/' + await idOf('Flask'))).current.id}/sent`)).sent.map(f => f.id);
+    for (const b of await page.locator('#export .sent input').all()) await b.check();
+    await page.route('**/jobs/*', r => r.fulfill({json: {state: 'done', name: 'Flask v2.3mf', removals: ['trashed', 'deleted', 'unknown', 'kept'].map((state, i) => ({id: ids[i], state, reason: i ? `Reason ${i}.` : ''}))}}));
+    await sendIt().click();
+    await sees(status, 'is in Bambuddy now. Moved to Bambuddy’s trash: “Flask v2.3mf”. Removed for good: “Flask v2.3mf”. Reason 1. It is not known whether “Flask v2.3mf” was removed. Reason 2. Not removed: “Flask v2.3mf”. Reason 3.');
+    await page.unroute('**/jobs/*');
+    await ready();
+    prints.gone = [];
+    prints.forget = true;
+    await page.locator('#export .sent input').first().check();
+    await sendIt().click();
+    await sees(status, 'Bambuddy says that it has “Flask v2.3mf”. That could not be confirmed: Bambuddy has no such file. So look there. Nothing was removed');
+    await shot('unconfirmed');
+    assert.deepEqual(prints.gone, []);
+    prints.forget = false;
 
     // Without the list nothing is removed, but a file can be sent.
     await page.route('**/sent', r => r.fulfill({status: 502, contentType: 'application/json', body: '{"error":"bambuddy_failed","message":"No answer."}'}));

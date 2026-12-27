@@ -1,9 +1,12 @@
 package bambuddy
 
 import (
+	"context"
 	"io"
+	"net"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -65,11 +68,11 @@ func TestRemove(t *testing.T) {
 	answer = `{"SECRET":1}`
 	_, err = c.Remove(t.Context(), key, 5)
 	assert.True(t, Unclear(err))
-	for code, want := range map[int]error{401: ErrKey, 403: ErrDelete, 404: ErrGone, 302: ErrFailed, 500: ErrFailed, 502: ErrFailed} {
+	for code, want := range map[int]error{401: ErrKey, 403: ErrDelete, 404: ErrGone, 302: ErrFailed, 429: ErrFailed, 500: ErrFailed, 502: ErrFailed, 503: ErrFailed} {
 		status = code
 		_, err = c.Remove(t.Context(), key, 5)
 		assert.ErrorIs(t, err, want, code)
-		assert.Equal(t, code == 502, Unclear(err), code)
+		assert.Equal(t, code >= 500, Unclear(err), code)
 		assert.NotContains(t, err.Error(), "SECRET")
 	}
 	for code, want := range map[int]error{401: ErrKey, 403: ErrRead, 404: ErrGone, 500: ErrFailed} {
@@ -77,6 +80,24 @@ func TestRemove(t *testing.T) {
 		_, err = c.File(t.Context(), key, 5)
 		assert.ErrorIs(t, err, want, code)
 	}
+}
+
+// What never left can't have removed anything.
+func TestRemoveThatNeverLeft(t *testing.T) {
+	c := start(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("it was asked") }))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := c.Remove(ctx, key, 5)
+	assert.ErrorIs(t, err, ErrFailed)
+	assert.False(t, Unclear(err))
+	c.HTTP = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}}
+	c.limit = 20 * time.Millisecond
+	_, err = c.Remove(t.Context(), key, 5)
+	assert.ErrorIs(t, err, ErrFailed)
+	assert.False(t, Unclear(err))
 }
 
 func TestAddress(t *testing.T) {

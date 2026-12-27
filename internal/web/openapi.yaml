@@ -416,7 +416,7 @@ paths:
                 remove:
                   type: array
                   maxItems: 500
-                  description: "Only to Bambuddy: files that the person has sent of this design, from `/files/{id}/sent`. Each goes to Bambuddy's trash once the new file has surely arrived, if it is still as in that list. Without this nothing is removed, whatever the person's setting is"
+                  description: "Only to Bambuddy: files that the person has sent of this design, from `/files/{id}/sent`. Each goes to Bambuddy's trash once the server has found the new file in Bambuddy, if it is still as in that list. Without this nothing is removed, whatever the person's setting is"
                   items: {type: object, required: [id, seen], additionalProperties: false, properties: {id: {type: integer, minimum: 1}, seen: {type: string, description: As in the list}}}
       responses:
         "202":
@@ -456,7 +456,7 @@ paths:
                         folder_name: {type: string, description: "Without the folders above it"}
                         moved: {type: boolean, description: It is in another folder than it was sent to}
                         problem: {type: string, description: "Why it can't be removed from here, for people"}
-                        ticked: {type: boolean, description: "The person wants older versions to be removed, and this one is older, and was not renamed or moved"}
+                        ticked: {type: boolean, description: "The person wants older versions to be removed, this one has a version that is older, and it was not renamed or moved"}
                         seen: {type: string, description: "Stands for the file as it is now. To remove it, send this with the `id`. Not there if it can't be removed"}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/jobs/{id}:
@@ -712,9 +712,18 @@ components:
         state: {type: string, enum: [making, sending, removing, done, failed], description: "`removing` comes after the file has arrived in Bambuddy"}
         size: {type: integer}
         result: {type: string, description: "Where to download it, once it is done"}
-        bambuddy_id: {type: integer, description: "The new file's ID in Bambuddy. Files that were sent before stay there, but for those in `removed`"}
-        removed: {type: array, description: "What was moved to Bambuddy's trash, of what `remove` named. What was gone before is in neither list", items: {type: object, properties: {id: {type: integer}, name: {type: string}}}}
-        not_removed: {type: array, description: "What was not. The new file was sent all the same", items: {type: object, properties: {id: {type: integer}, name: {type: string}, reason: {type: string, description: For people}}}}
+        bambuddy_id: {type: integer, description: "The new file's ID in Bambuddy. Files that were sent before stay there, but for what `removals` says"}
+        unconfirmed: {type: string, description: "Bambuddy said that it has the file, but looking it up there did not confirm that. This says why, for people. Then the server doesn't remember the file for `/files/{id}/sent`, and removes nothing"}
+        removals:
+          type: array
+          description: What became of the files that `remove` named. Those that were gone before are not in it
+          items:
+            type: object
+            properties:
+              id: {type: integer}
+              name: {type: string, description: "The name it was sent with, or empty if the person has not sent it"}
+              state: {type: string, enum: [trashed, deleted, unknown, kept], description: "`trashed`: it is in Bambuddy's trash. `deleted`: it is gone for good. `unknown`: it may be gone or not. `kept`: it was not removed"}
+              reason: {type: string, description: "For people, if it is not `trashed`"}
         until: {type: string, format: date-time, description: When it is forgotten at the latest}
         error:
           type: string

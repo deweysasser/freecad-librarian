@@ -25,10 +25,9 @@ type Sent struct {
 	Time    time.Time
 }
 
-// AddSent remembers a file that has surely arrived. If there is one with that ID already, Bambuddy has
-// forgotten the file and used its ID again.
+// AddSent remembers a file that has surely arrived. It is an error if there is one with that ID already: see HasSent.
 func (s *Store) AddSent(ctx context.Context, f Sent) error {
-	return one(s.db.ExecContext(ctx, `INSERT OR REPLACE INTO sent (account, server, id, design, file, name, folder, size, sha256, user, time)
+	return one(s.db.ExecContext(ctx, `INSERT INTO sent (account, server, id, design, file, name, folder, size, sha256, user, time)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, f.Account, f.Server, f.ID, f.Design, f.File, f.Name, f.Folder, f.Size, f.SHA256, f.User, f.Time.UnixNano()))
 }
 
@@ -42,6 +41,12 @@ func (s *Store) SentOf(ctx context.Context, account, server, design string) ([]S
 		f.Time = time.Unix(0, at)
 		return f, err
 	})
+}
+
+// HasSent tells whether a file with that ID is remembered already, of any design.
+func (s *Store) HasSent(ctx context.Context, account, server string, id int) (has bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sent WHERE account = ? AND server = ? AND id = ?)`, account, server, id).Scan(&has)
+	return has, err
 }
 
 // ForgetSent is for a file that Bambuddy does not have any more.

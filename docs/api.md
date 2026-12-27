@@ -177,7 +177,8 @@ A program should give up after a while: a 3MF may take 5 minutes, and may have t
 is there for an hour at most. With `"to": "bambuddy"` the server sends the file to Bambuddy, with the key that the
 person has saved on the web page, and there is no `result`. `GET /files/{id}/sent` lists what the person has sent of
 that design and Bambuddy still has. `"remove": [{"id": …, "seen": …}]`, with values from that list, moves these files to
-Bambuddy's trash once the new one has arrived. Show people what you are going to remove.
+Bambuddy's trash once the new one is found there. The job's `removals` says what became of each. Show people what you
+are going to remove.
 
 The 3MF has every body in its place in the design. Bambu Studio puts each object on the plate by itself, so there the
 heights between bodies are lost.

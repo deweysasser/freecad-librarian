@@ -71,8 +71,8 @@ type job struct {
 	Message    string    `json:"message,omitempty"`
 	Detail     string    `json:"detail,omitempty"` // for the design's owner only
 
-	Removed    []outcome `json:"removed,omitempty"` // from Bambuddy, of what the person asked for
-	NotRemoved []outcome `json:"not_removed,omitempty"`
+	Unconfirmed string    `json:"unconfirmed,omitempty"` // why it is not sure that Bambuddy has the file, though it said so
+	Removals    []outcome `json:"removals,omitempty"`    // what became of what the person ticked
 
 	account   string // who asked
 	mine      bool   // the design is the person's own
@@ -377,7 +377,7 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 // run does a job. It calls made when the 3MF is made, or can't be.
 func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *int, remove []removal, made func()) {
 	id := 0
-	var removed, kept []outcome
+	unconfirmed, removals := "", []outcome(nil)
 	data, err := s.queue.Export(s.life, x.account, file, chosen)
 	if err == nil {
 		err = s.jobs.keep(x, data)
@@ -387,8 +387,8 @@ func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *i
 	if err == nil && x.To == "bambuddy" {
 		s.jobs.change(x, func() { x.State = sending })
 		var key string
-		if key, id, err = s.push(x, folder); err == nil { // only now it is sure that the new file is there
-			removed, kept = s.afterwards(x, key, id, folder, remove)
+		if key, id, err = s.push(x, folder); err == nil {
+			unconfirmed, removals = s.afterwards(x, key, id, folder, remove)
 		}
 	}
 	code, message, detail := "", "", ""
@@ -406,7 +406,7 @@ func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *i
 			}
 			return
 		}
-		x.State, x.BambuddyID, x.Removed, x.NotRemoved = done, id, removed, kept
+		x.State, x.BambuddyID, x.Unconfirmed, x.Removals = done, id, unconfirmed, removals
 		if x.To == "download" {
 			x.Result = "/api/v1/jobs/" + x.ID + "/file"
 		}

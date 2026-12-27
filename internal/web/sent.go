@@ -1,7 +1,6 @@
 package web
 
 import (
-	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -25,6 +24,7 @@ import (
 const (
 	maxRemovals = 500
 	sentLimit   = 45 * time.Second // to look up all that somebody has sent of a design
+	grace       = 3 * time.Second  // to write down what Bambuddy has done, once the server is to stop
 )
 
 // removal is a file in Bambuddy that a person wants to be removed, as they saw it.
@@ -37,8 +37,17 @@ type removal struct {
 type outcome struct {
 	ID     int    `json:"id"`
 	Name   string `json:"name"`
-	Reason string `json:"reason,omitempty"` // why not
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"` // why it is not in the trash
 }
+
+// What can become of a removal.
+const (
+	trashed = "trashed"
+	deleted = "deleted" // for good
+	unknown = "unknown" // if it is still there
+	kept    = "kept"
+)
 
 // removable tells whether a request to remove files makes sense.
 func removable(all []removal, push bool) bool {
@@ -76,7 +85,11 @@ const (
 	notSent      = "You have not sent this file of this design from here."
 	otherNow     = "It has changed in Bambuddy since you saw it."
 	isNew        = "It is the file that was just sent."
+	outOfDate    = "The list is out of date. Load it again."
+	notConfirmed = "It could not be confirmed that the new file has arrived."
 )
+
+var errForGood = errors.New("Bambuddy has just removed a file for good, so nothing more was tried")
 
 // look compares a file with what was sent. It is bambuddy.ErrGone if it isn't there any more.
 func (s *Server) look(ctx context.Context, key string, user bambuddy.User, was store.Sent) (sentFile, error) {
@@ -104,13 +117,20 @@ func (s *Server) look(ctx context.Context, key string, user bambuddy.User, was s
 	case !user.CanDelete:
 		f.Problem = bambuddy.ErrDelete.Error() + "."
 	default:
-		state, _ := json.Marshal([]any{"sent", was.Account, was.Server, was.ID, was.Design, now}) // these can't fail
-		h := hmac.New(sha256.New, s.secret)
-		_, _ = h.Write(state)
-		f.Seen = hex.EncodeToString(h.Sum(nil)[:16])
+		f.Seen = s.thisRun() + s.sign("sent", was.Account, was.Server, was.ID, was.Design, now)
 	}
 	return f, nil
 }
+
+func (s *Server) sign(all ...any) string {
+	b, _ := json.Marshal(all) // these can't fail
+	h := hmac.New(sha256.New, s.secret)
+	_, _ = h.Write(b)
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+// thisRun begins each sentFile.Seen, and is another one after each start of the server, as the secret is.
+func (s *Server) thisRun() string { return s.sign("run")[:8] + "." }
 
 func stemOf(file string) string { return strings.TrimSuffix(path.Base(file), path.Ext(file)) }
 
@@ -169,102 +189,164 @@ func (s *Server) sentOf(ctx context.Context, account string, file store.File) ([
 		}
 		_, version := names.Split(stemOf(was.File))
 		f.Order = [...]string{"older", "same", "newer"}[1+names.Compare(version, this)]
-		f.Ticked = older && f.Order == "older" && f.Seen != "" && f.SentAs == "" && !f.Moved
+		// Without a version it can be the current file, for all that its name tells.
+		f.Ticked = older && f.Order == "older" && f.Version != "" && f.Seen != "" && f.SentAs == "" && !f.Moved
 		list = append(list, f)
 	}
 	return list, nil
 }
 
-// afterwards remembers a file that has arrived in Bambuddy, and then removes there what the person asked for.
-// Whatever goes wrong here, the file was sent.
-func (s *Server) afterwards(x *job, key string, id int, folder *int, remove []removal) (removed, kept []outcome) {
+// outlast is a context that goes on for a while after another has ended.
+func outlast(life context.Context, by time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(life))
+	stop := context.AfterFunc(life, func() {
+		select {
+		case <-time.After(by):
+			cancel()
+		case <-ctx.Done():
+		}
+	})
+	return ctx, func() { stop(); cancel() }
+}
+
+// confirm looks whether Bambuddy has the file that it has just given an ID, as any 2xx could say so. If not, or if that
+// can't be found out, it gives the reason.
+func (s *Server) confirm(ctx context.Context, x *job, key string, id int) (user bambuddy.User, reason string) {
+	const message = "It could not be confirmed that Bambuddy has a file"
+	user, err := s.bambuddy.User(ctx, key)
+	if err != nil {
+		return user, s.why(x, err, message)
+	}
+	f, err := s.bambuddy.File(ctx, key, id)
+	before := false
+	if err == nil {
+		before, err = s.st.HasSent(ctx, x.account, s.bambuddy.Address(), id)
+	}
+	switch {
+	case before: // also with the same content, it is not known to be the new one
+		reason = "Bambuddy names a file that you had sent before."
+	case errors.Is(err, bambuddy.ErrGone):
+		reason = "Bambuddy has no such file."
+	case err != nil:
+		return user, s.why(x, err, message)
+	case f.Size != x.Size || f.SHA256 != x.sha256:
+		reason = "The file that Bambuddy names has other content."
+	case f.User != user.ID:
+		reason = "The file that Bambuddy names belongs to another user there."
+	case f.External:
+		reason = "Bambuddy has put it on an external disk, and such files are not checked here."
+	default:
+		return user, ""
+	}
+	s.log.Warn().Str("account", x.account).Str("reason", reason).Msg(message)
+	return user, reason
+}
+
+// afterwards remembers a file that Bambuddy says has arrived, and then removes there what the person asked for. If it
+// can't be confirmed that the file is there, it does neither and gives the reason. The file counts as sent in any case.
+func (s *Server) afterwards(x *job, key string, id int, folder *int, remove []removal) (unconfirmed string, removals []outcome) {
+	ctx, cancel := outlast(s.life, grace)
+	defer cancel()
+	user, unconfirmed := s.confirm(ctx, x, key, id)
+	if unconfirmed != "" {
+		for _, r := range remove {
+			removals = append(removals, outcome{ID: r.ID, State: kept, Reason: notConfirmed})
+		}
+		return unconfirmed, removals
+	}
 	server := s.bambuddy.Address()
-	before, err := s.st.SentOf(s.life, x.account, server, x.exported.Design)
+	before, stop := s.st.SentOf(ctx, x.account, server, x.exported.Design) // stop is why nothing more is tried
 	known := map[int]store.Sent{}
 	for _, was := range before {
 		known[was.ID] = was
 	}
-	user, unknown := s.bambuddy.User(s.life, key)
 	now := store.Sent{Account: x.account, Server: server, ID: id, Design: x.exported.Design, File: path.Base(x.exported.Path), Name: bambuddy.Accepted(x.Name),
-		Size: x.Size, SHA256: x.sha256, Time: time.Now()}
+		Size: x.Size, SHA256: x.sha256, User: &user.ID, Time: time.Now()}
 	if folder != nil {
 		now.Folder = *folder
 	}
-	if unknown == nil {
-		now.User = &user.ID
-	}
-	if err := s.st.AddSent(s.life, now); err != nil {
+	if err := s.st.AddSent(ctx, now); err != nil {
 		s.log.Error().Err(err).Str("account", x.account).Msg("A file that was sent to Bambuddy is not remembered")
 	}
 	if len(remove) == 0 {
-		return nil, nil
+		return "", nil
 	}
 	s.jobs.change(x, func() { x.State = removing })
-	stop := cmp.Or(err, unknown) // why nothing more is tried
 	for _, r := range remove {
 		was, ok := known[r.ID]
-		o := outcome{ID: r.ID, Name: was.Name}
+		o, gone := outcome{ID: r.ID, Name: was.Name, State: kept}, false
 		switch {
 		case r.ID == id: // Bambuddy uses the ID of a file again that it has forgotten
 			o.Reason = isNew
 		case stop != nil:
-			o.Reason = s.why(x, stop)
+			o.Reason = s.why(x, stop, notRemoved)
 		case !ok:
 			o.Reason = notSent
 		default:
-			var gone bool
-			gone, o.Reason, stop = s.remove(x, key, user, was, r.Seen)
-			if gone {
-				continue
-			}
+			gone, o, stop = s.remove(x, key, user, was, r.Seen)
 		}
-		if o.Reason == "" {
-			removed = append(removed, o)
-		} else {
-			kept = append(kept, o)
+		if !gone {
+			removals = append(removals, o)
 		}
 	}
-	return removed, kept
+	return "", removals
 }
 
 // remove moves one file to Bambuddy's trash, if it is still as the person saw it. It tells whether it was gone before, or
-// the reason why it is still there, and stop if there is no use in trying others.
-func (s *Server) remove(x *job, key string, user bambuddy.User, was store.Sent, seen string) (gone bool, reason string, stop error) {
+// what became of it, and stop if no other may be tried.
+func (s *Server) remove(x *job, key string, user bambuddy.User, was store.Sent, seen string) (gone bool, o outcome, stop error) {
+	o = outcome{ID: was.ID, Name: was.Name, State: kept}
 	f, err := s.look(s.life, key, user, was)
-	var trashed bool
-	switch {
-	case err != nil:
-	case f.Problem != "":
-		return false, f.Problem, nil
-	case !hmac.Equal([]byte(f.Seen), []byte(seen)):
-		return false, otherNow, nil
-	default:
-		trashed, err = s.bambuddy.Remove(s.life, key, was.ID)
-		if bambuddy.Unclear(err) {
-			s.why(x, err)
-			return false, "It is not known whether it is in the trash now: " + strings.TrimPrefix(err.Error(), bambuddy.ErrFailed.Error()+": ") + ".", err
+	if err == nil {
+		switch {
+		case f.Problem != "":
+			o.Reason = f.Problem
+			return false, o, nil
+		case !strings.HasPrefix(seen, s.thisRun()):
+			o.Reason = outOfDate
+			return false, o, nil
+		case !hmac.Equal([]byte(f.Seen), []byte(seen)):
+			o.Reason = otherNow
+			return false, o, nil
+		}
+		var toTrash bool
+		if err = s.life.Err(); err == nil {
+			toTrash, err = s.bambuddy.Remove(s.life, key, was.ID)
+		}
+		switch {
+		case bambuddy.Unclear(err):
+			o.State = unknown
+		case err == nil && toTrash:
+			o.State = trashed
+		case err == nil:
+			o.State, o.Reason, stop = deleted, "Bambuddy did not put it into its trash.", errForGood
 		}
 	}
 	gone = errors.Is(err, bambuddy.ErrGone)
 	if err != nil && !gone {
-		return false, s.why(x, err), err
+		o.Reason = s.why(x, err, notRemoved)
+		return false, o, err
 	}
-	if err := s.st.ForgetSent(s.life, x.account, was.Server, was.ID); err != nil {
+	ctx, cancel := outlast(s.life, grace)
+	defer cancel()
+	if err := s.st.ForgetSent(ctx, x.account, was.Server, was.ID); err != nil {
 		s.log.Error().Err(err).Str("account", x.account).Msg("A file that was removed from Bambuddy is not forgotten")
 	}
-	if !gone && !trashed {
-		return false, "Bambuddy has removed it without its trash, as it had just become an external file.", nil
-	}
-	return gone, "", nil
+	return gone, o, stop
 }
 
+const notRemoved = "A file was not removed from Bambuddy, or it is not known"
+
 // why is an error in words for the person, and in the log.
-func (s *Server) why(x *job, err error) string {
-	s.log.Warn().Err(pathless(err)).Str("account", x.account).Msg("A file was not removed from Bambuddy")
-	for _, known := range []error{bambuddy.ErrKey, bambuddy.ErrRights, bambuddy.ErrRead, bambuddy.ErrDelete, bambuddy.ErrFailed} {
+func (s *Server) why(x *job, err error, message string) string {
+	s.log.Warn().Err(pathless(err)).Str("account", x.account).Msg(message)
+	for _, known := range []error{errForGood, bambuddy.ErrKey, bambuddy.ErrRights, bambuddy.ErrRead, bambuddy.ErrDelete, bambuddy.ErrFailed} {
 		if errors.Is(err, known) {
 			return err.Error() + "."
 		}
+	}
+	if s.life.Err() != nil {
+		return "The server was stopped."
 	}
 	return wentWrong
 }

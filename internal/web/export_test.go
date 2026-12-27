@@ -43,6 +43,9 @@ type prints struct {
 	noDelete   bool                  // the user there may not
 	refuse     int                   // the answer to a DELETE, if not 0
 	failUpload int                   // the answer to an upload, if not 0
+	claim      string                // the answer to an upload that stores nothing, if not ""
+	claimed    int                   // and its status
+	forGood    bool                  // a DELETE bypasses the trash
 	lose       bool                  // the answer to an upload never comes
 	hangUp     bool                  // after a DELETE was done
 	asked      []string              // everything but uploads and folders, as method and path
@@ -117,7 +120,7 @@ func (p *prints) aboutFile(w http.ResponseWriter, r *http.Request, key string) {
 		if p.hangUp {
 			panic(http.ErrAbortHandler)
 		}
-		say(200, map[string]any{"status": "success", "trashed": !strings.HasPrefix(f.path, "/")})
+		say(200, map[string]any{"status": "success", "trashed": !p.forGood && !strings.HasPrefix(f.path, "/")})
 	}
 }
 
@@ -177,6 +180,11 @@ func (p *prints) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.claim != "" {
+		w.WriteHeader(p.claimed)
+		_, _ = io.WriteString(w, p.claim)
+		return
+	}
 	p.uploaded = append(p.uploaded, key+" "+r.URL.RawQuery+" "+h.Filename)
 	p.content = string(b)
 	if p.files == nil {

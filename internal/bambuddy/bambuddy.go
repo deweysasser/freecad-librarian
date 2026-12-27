@@ -226,6 +226,8 @@ func (c *Client) do(r *http.Request, key string, v any) error {
 		return errNotFound
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
 		return fmt.Errorf("%w: it sends requests on to another address, which is not followed", ErrFailed)
+	case r.Method == http.MethodDelete && resp.StatusCode >= 500: // it can have failed after the file was gone
+		return unclearError{fmt.Sprintf("it answered %d", resp.StatusCode)}
 	case resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout: // of a proxy before it
 		return unclearError{fmt.Sprintf("it answered %d", resp.StatusCode)}
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
