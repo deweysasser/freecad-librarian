@@ -90,6 +90,9 @@ func TestDocument(t *testing.T) {
 		}
 	}
 	for _, r := range newFixture(t).routes() {
+		if r.Pattern == "GET /{$}" || strings.HasPrefix(r.Pattern, "GET /static/") {
+			continue // the page is not part of the API
+		}
 		routed = append(routed, strings.ReplaceAll(r.Pattern, "...}", "}"))
 	}
 	assert.ElementsMatch(t, documented, routed)

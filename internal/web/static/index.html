@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FreeCAD designs</title>
+<link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header>
+  <h1>FreeCAD designs</h1>
+  <div id="controls" hidden>
+    <input id="q" type="search" placeholder="Search names, files, notes and tags" aria-label="Search" title="Press / to get here">
+    <select id="sort" aria-label="Sort"><option value="recent">Recently saved</option><option value="name">Name</option></select>
+    <select id="folder" aria-label="Folder"></select>
+    <span id="count" role="status"></span>
+    <button id="open-upload" type="button">Upload</button>
+    <button id="open-account" type="button" title="Tokens, replaced files, sign out"></button>
+  </div>
+</header>
+<div id="banner" role="status"></div>
+<div id="index" hidden>
+  <span id="scope" role="group" aria-label="Whose designs">
+    <button type="button" data-scope="mine">Mine</button><button type="button" data-scope="shared">Shared with me</button>
+  </span>
+  <span id="tags" role="group" aria-label="Tags"></span>
+</div>
+<main id="cards"></main>
+<div id="none"></div>
+<div id="more"></div>
+
+<dialog id="design" aria-labelledby="d-name">
+  <button class="x" type="button" data-close>Close</button>
+  <h2 id="d-name"></h2>
+  <div id="d-about" class="d"></div>
+  <div id="d-stale" class="w" hidden>An older version was saved more recently than the highest-numbered one.</div>
+  <div id="d-tags">
+    <span id="d-has"></span>
+    <form id="d-add">
+      <input id="d-tag" list="known-tags" placeholder="Add a tag" aria-label="Add a tag" maxlength="50" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <button>Add</button>
+    </form>
+  </div>
+  <div id="d-old" class="d"></div>
+  <div id="d-public" class="d"></div>
+  <div id="three"><b id="t-version"></b><span id="t-text"></span></div>
+  <div id="d-versions"></div>
+  <div id="d-rest"></div>
+</dialog>
+
+<dialog id="sharing" aria-labelledby="s-title">
+  <h2 id="s-title"></h2>
+  <div id="s-list"></div>
+  <div class="actions"><button id="s-yes" type="button" class="main">Share with everybody</button><button id="s-no" type="button" data-close></button></div>
+</dialog>
+
+<dialog id="upload" aria-labelledby="u-title">
+  <button class="x" type="button" data-close>Close</button>
+  <h2 id="u-title">Upload</h2>
+  <p class="d" id="u-hint"></p>
+  <p><label>Folder <input id="u-folder" list="known-folders" placeholder="(top level)" autocomplete="off"></label></p>
+  <p><label>Files <input id="u-files" type="file" multiple accept=".FCStd,.3mf,.stl,.step,.stp,.md"></label></p>
+  <div id="u-list"></div>
+  <div class="actions"><button id="u-start" type="button" class="main" hidden>Upload</button></div>
+</dialog>
+
+<dialog id="account" aria-labelledby="a-name">
+  <button class="x" type="button" data-close>Close</button>
+  <h2 id="a-name"></h2>
+  <div id="a-about" class="d"></div>
+  <section>
+    <h3>Tokens</h3>
+    <p class="d">A token lets a program use your library, such as a script or a plugin. Describe each by what uses it.</p>
+    <div id="a-tokens"></div>
+    <form id="a-new">
+      <label>Name <input id="a-token" maxlength="100" required autocomplete="off"></label>
+      <label>It may <select id="a-write"><option value="">only read</option><option value="1">read and write</option></select></label>
+      <label>Until <input id="a-until" type="date"> (empty for no end)</label>
+      <button>Make a token</button>
+    </form>
+    <div id="a-secret"></div>
+  </section>
+  <section>
+    <h3>Replaced files</h3>
+    <p class="d">What an upload has replaced is kept here for 30 days.</p>
+    <div id="a-replaced"></div>
+  </section>
+  <section>
+    <h3>Take your tags with you</h3>
+    <a href="/api/v1/tags/export" data-download>Download all your tags</a>
+  </section>
+  <form id="a-out" method="post" action="/logout"><button>Sign out</button></form>
+</dialog>
+
+<datalist id="known-tags"></datalist>
+<datalist id="known-folders"></datalist>
+<div id="note" role="alert" hidden></div>
+<noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

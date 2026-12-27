@@ -1,4 +1,4 @@
-// Package web is the HTTP API. Every handler is in routes, with who may use it.
+// Package web is the HTTP API and the page. Every handler is in routes, with who may use it.
 package web
 
 import (
@@ -49,6 +49,8 @@ const uploadRoute = "PUT /api/v1/files"
 // The tests check who may use each, so add none in another way.
 func (s *Server) routes() []Route {
 	return []Route{
+		{"GET /{$}", Anyone, s.page},
+		{"GET /static/{name}", Anyone, s.static},
 		{"GET /healthz", Anyone, s.health},
 		{"GET /login", Anyone, s.auth.Login},
 		{"GET " + auth.CallbackPath, Anyone, s.auth.Callback},
