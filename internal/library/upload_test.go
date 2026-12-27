@@ -310,14 +310,16 @@ func TestSwapThatCannotBeUndone(t *testing.T) {
 	// Nothing works at all. Then the next look at the folder deals with it.
 	l = newUploads(t)
 	l.write("Jar v1.FCStd", "old")
-	kept2 := filepath.Join(l.ReplacedDir, l.ann.ID)
+	setTheirs := func(mode os.FileMode) {
+		require.NoError(t, os.Chmod(filepath.Join(l.dir, l.files()[0]), mode))
+	}
 	l.swapping = theirsAfter(l, func() {
+		setTheirs(0)
 		require.NoError(t, os.Chmod(l.dir, 0o555))
-		require.NoError(t, os.Chmod(kept2, 0o500))
 	})
 	_, err = l.upload("Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
 	require.NoError(t, os.Chmod(l.dir, 0o755))
-	require.NoError(t, os.Chmod(kept2, 0o700))
+	setTheirs(0o644)
 	assert.ErrorIs(t, err, syscall.EACCES)
 	assert.Len(t, l.files(), 2)
 	l.f.account.ReadOnly = true
