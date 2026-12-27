@@ -149,7 +149,7 @@ type item struct {
 
 type export struct {
 	design design
-	bodies []string
+	bodies []convert.Chosen
 	tries  int
 	gone   bool // nobody waits for it any more
 	done   chan result
@@ -907,10 +907,11 @@ func (q *Queue) Retry(file store.File) {
 	q.wake()
 }
 
-// Export makes a 3MF of some bodies of a file, named as in State. The result can be hundreds of
+// Export makes a 3MF of some bodies of a file, named as in State. It has their labels, which for a link
+// is often the name of the part it leads to, unless bodies has others. The result can be hundreds of
 // megabytes, and is not kept. An error is ctx's, one of those above, or an *ExportError. Account is
 // the owner's here too, so ErrBusy counts the exports of everyone who asks for that owner's files.
-func (q *Queue) Export(ctx context.Context, file store.File, bodies []string) ([]byte, error) {
+func (q *Queue) Export(ctx context.Context, file store.File, bodies []convert.Chosen) ([]byte, error) {
 	if len(bodies) == 0 {
 		return nil, &ExportError{noExport, "No bodies were chosen."}
 	}

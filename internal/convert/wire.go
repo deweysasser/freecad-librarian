@@ -30,7 +30,15 @@ type requestHeader struct {
 	Op     string       `json:"op"`
 	Main   string       `json:"main,omitempty"`
 	Files  []fileHeader `json:"files,omitempty"`
-	Bodies []string     `json:"bodies,omitempty"`
+	Bodies []any        `json:"bodies,omitempty"` // a name, or a chosenHeader
+
+}
+
+// chosenHeader is a body with another label. A converter that doesn't know of these fails, and does
+// not make a 3MF with the label that must not be in it.
+type chosenHeader struct {
+	Name  string `json:"name"`
+	Label string `json:"label"`
 }
 
 type replyHeader struct {

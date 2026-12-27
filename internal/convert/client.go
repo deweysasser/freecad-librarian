@@ -28,7 +28,13 @@ type File struct {
 type Request struct {
 	ID, Op, Main string   // Op: "preview" or "3mf"; Main is one of Files
 	Files        []File   // Main and everything it links to
-	Bodies       []string // object names; only for "3mf"
+	Bodies       []Chosen // only for "3mf"
+}
+
+// Chosen is a body that goes into a 3MF.
+type Chosen struct {
+	Name  string // as in Body
+	Label string // what the 3MF calls it instead of its own label, or ""
 }
 
 // Body is something in a design that can be printed.
@@ -172,7 +178,14 @@ func (c *Client) Batch(ctx context.Context, reqs iter.Seq[Request], got func(Rep
 }
 
 func (req Request) header() (requestHeader, int64) {
-	h := requestHeader{ID: req.ID, Op: req.Op, Main: req.Main, Bodies: req.Bodies}
+	h := requestHeader{ID: req.ID, Op: req.Op, Main: req.Main}
+	for _, b := range req.Bodies {
+		if b.Label == "" {
+			h.Bodies = append(h.Bodies, b.Name)
+		} else {
+			h.Bodies = append(h.Bodies, chosenHeader(b))
+		}
+	}
 	var size int64
 	for _, f := range req.Files {
 		h.Files = append(h.Files, fileHeader{Path: f.Path, Size: f.Size})

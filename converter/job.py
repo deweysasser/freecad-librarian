@@ -89,11 +89,13 @@ def preview(doc):
             + array.array('H', [round((p[i] - lo[i]) / m * 65535) for p in V for i in range(3)]).tobytes())
 
 
-def export(doc, names):
-    """A 3MF with one named object for each body, where it stands in the design."""
+def export(doc, bodies):
+    """A 3MF with one named object for each body, where it stands in the design. A body is a name, or a dict of
+    a name and the label to give it: then its own must not show anywhere, as whoever asks may not know it."""
     out = App.newDocument('export', hidden=True)
     copies = []
-    for n in names:
+    for b in bodies:
+        n, label = (b, None) if isinstance(b, str) else (b['name'], b['label'])
         o = doc.getObject(n)
         s = o and shape(o)
         if not s:
@@ -103,7 +105,7 @@ def export(doc, names):
         if parent:
             s.Placement = parent.getGlobalPlacement() * s.Placement
         copy = out.addObject('Part::Feature', 'Body')
-        copy.Shape, copy.Label = s, o.Label
+        copy.Shape, copy.Label = s, label or o.Label
         copies.append(copy)
     path = JOB + '/export.3mf'
     Mesh.export(copies, path, 0.05)

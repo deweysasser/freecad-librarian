@@ -54,7 +54,7 @@ func TestTooLargeRequestFailsAlone(t *testing.T) {
 
 func TestTooLargeHeaderFailsAlone(t *testing.T) {
 	big := preview("big")
-	big.Bodies = []string{strings.Repeat("x", maxHeader)}
+	big.Bodies = []Chosen{{Name: strings.Repeat("x", maxHeader)}}
 	replies, err := run(fake(t, echo), big, preview("b"))
 	require.NoError(t, err)
 	require.Len(t, replies, 2)

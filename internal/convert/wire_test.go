@@ -99,11 +99,11 @@ func TestRoundTrip(t *testing.T) {
 		_ = writeFrame(w, encode(replyHeader{ID: "a", Bodies: []Body{{Name: "Body", Label: "Lid ü", Kind: "body", Visible: true}}}), file("", "mesh"))
 		last, _, _ = readFrame[requestHeader](r, maxBody)
 	})
-	replies, err := run(c, Request{ID: "a", Op: "3mf", Main: "Box/Lid v2.FCStd", Bodies: []string{"Body"},
+	replies, err := run(c, Request{ID: "a", Op: "3mf", Main: "Box/Lid v2.FCStd", Bodies: []Chosen{{Name: "Body"}, {"Link", "Part 2"}},
 		Files: []File{file("Box/Lid v2.FCStd", "main file"), file("Parts/Empty.FCStd", "")}})
 	require.NoError(t, err)
 	<-done
-	assert.Equal(t, requestHeader{ID: "a", Op: "3mf", Main: "Box/Lid v2.FCStd", Bodies: []string{"Body"},
+	assert.Equal(t, requestHeader{ID: "a", Op: "3mf", Main: "Box/Lid v2.FCStd", Bodies: []any{"Body", map[string]any{"name": "Link", "label": "Part 2"}},
 		Files: []fileHeader{{Path: "Box/Lid v2.FCStd", Size: 9}, {Path: "Parts/Empty.FCStd", Size: 0}}}, header)
 	assert.Equal(t, "main file", string(body))
 	assert.Equal(t, []Reply{{ID: "a", Bodies: []Body{{Name: "Body", Label: "Lid ü", Kind: "body", Visible: true}}, Data: []byte("mesh")}}, replies)

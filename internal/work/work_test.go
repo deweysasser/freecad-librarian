@@ -39,7 +39,7 @@ import (
 // request is what the fake converter got.
 type request struct {
 	ID, Op, Main string
-	Bodies       []string
+	Bodies       []any // names, or a name with a label
 	Files        []struct {
 		Path string
 		Size int64
@@ -53,6 +53,8 @@ func (r request) paths() (paths []string) {
 	}
 	return paths
 }
+
+var body = []convert.Chosen{{Name: "Body"}}
 
 type answer struct {
 	Reason string         `json:"reason,omitempty"`
@@ -755,7 +757,7 @@ func TestPauseIsForOneAccount(t *testing.T) {
 	f.index(f.ann)
 	f.start()
 	f.eventually("dropped", func() bool { return len(f.c.got()) == 1 && f.state(f.ann, "Bad.FCStd").Status == Waiting })
-	_, err := f.Export(t.Context(), f.file(f.ann, "Bad.FCStd"), []string{"Body"})
+	_, err := f.Export(t.Context(), f.file(f.ann, "Bad.FCStd"), body)
 	require.NoError(t, err)
 
 	f = newFixture(t)
@@ -798,7 +800,7 @@ func TestExportsLeaveOnePlace(t *testing.T) {
 	for range 4 {
 		askers.Go(func() {
 			for stopAsking.Err() == nil {
-				if _, err := f.Export(stopAsking, jar, []string{"Body"}); errors.Is(err, ErrBusy) {
+				if _, err := f.Export(stopAsking, jar, body); errors.Is(err, ErrBusy) {
 					time.Sleep(time.Millisecond)
 				}
 			}
@@ -853,7 +855,7 @@ func TestExportsOfTwoOwnersLeaveOnePlace(t *testing.T) {
 	for i := range 6 {
 		askers.Go(func() {
 			for asking.Err() == nil {
-				if _, err := f.Export(asking, []store.File{jar, jug}[i%2], []string{"Body"}); errors.Is(err, ErrBusy) {
+				if _, err := f.Export(asking, []store.File{jar, jug}[i%2], body); errors.Is(err, ErrBusy) {
 					time.Sleep(time.Millisecond)
 				}
 			}
@@ -908,7 +910,7 @@ func TestCacheThatCannotBeWritten(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	assert.Len(t, f.c.got(), 1, "nothing is converted only to be thrown away")
 	assert.Equal(t, State{Status: Waiting, Reason: unsaved}, f.state(f.ann, "Jard.FCStd"))
-	_, err := f.Export(t.Context(), f.file(f.ann, "Jara.FCStd"), []string{"Body"})
+	_, err := f.Export(t.Context(), f.file(f.ann, "Jara.FCStd"), body)
 	assert.NoError(t, err)
 
 	require.NoError(t, os.Chmod(dir, 0o700))
@@ -984,7 +986,7 @@ func TestExportEndsWithTheQueue(t *testing.T) {
 	<-arrived
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.Export(context.Background(), f.file(f.ann, "Jar.FCStd"), []string{"Body"})
+		_, err := f.Export(context.Background(), f.file(f.ann, "Jar.FCStd"), body)
 		done <- err
 	}()
 	f.eventually("export waits", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == 1 })
@@ -1015,7 +1017,7 @@ func TestDroppedExportWithoutAsker(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.Export(ctx, f.file(f.ann, "Jar.FCStd"), []string{"Body"})
+		_, err := f.Export(ctx, f.file(f.ann, "Jar.FCStd"), body)
 		done <- err
 	}()
 	<-arrived
@@ -1285,7 +1287,7 @@ func TestExportGoesFirst(t *testing.T) {
 	arrived, proceed := make(chan struct{}, 100), make(chan struct{})
 	f.c.answer = func(r request) answer {
 		if r.Op == "3mf" {
-			return answer{data: []byte("PK\x03\x04 " + strings.Join(r.Bodies, ","))}
+			return answer{data: []byte(fmt.Sprint("PK\x03\x04 ", r.Bodies))}
 		}
 		arrived <- struct{}{}
 		<-proceed
@@ -1306,14 +1308,14 @@ func TestExportGoesFirst(t *testing.T) {
 	results := make(chan result, 1)
 	hook := f.file(f.bob, "Hook.FCStd")
 	go func() {
-		b, err := f.Export(t.Context(), hook, []string{"Body", "Box"})
+		b, err := f.Export(t.Context(), hook, []convert.Chosen{{Name: "Body"}, {Name: "Box", Label: "Part 2"}})
 		results <- result{b, err}
 	}()
 	f.eventually("export waits", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == 1 })
 	close(proceed)
 	r := <-results
 	require.NoError(t, r.err)
-	assert.Equal(t, "PK\x03\x04 Body,Box", string(r.data))
+	assert.Equal(t, "PK\x03\x04 [Body map[label:Part 2 name:Box]]", string(r.data))
 	got := f.c.requests()
 	assert.Len(t, got[0], 1)
 	assert.Equal(t, "3mf", got[1][0].Op)
@@ -1336,7 +1338,7 @@ func TestExportErrors(t *testing.T) {
 	f.start()
 	f.idle()
 	export := func() error {
-		b, err := f.Export(t.Context(), jar, []string{"Body"})
+		b, err := f.Export(t.Context(), jar, body)
 		assert.Empty(t, b)
 		return err
 	}
@@ -1354,7 +1356,7 @@ func TestExportErrors(t *testing.T) {
 	assert.ErrorContains(t, err, noExport)
 	other := jar
 	other.SHA256 = "x"
-	_, err = f.Export(t.Context(), other, []string{"Body"})
+	_, err = f.Export(t.Context(), other, body)
 	assert.ErrorIs(t, err, ErrNotReady)
 
 	f.write(f.ann, "Jar.FCStd", saved("2"))
@@ -1370,10 +1372,10 @@ func TestTooManyExports(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context()) // the queue is not running
 	var askers sync.WaitGroup
 	for range maxExports {
-		askers.Go(func() { _, _ = f.Export(ctx, jar, []string{"Body"}) })
+		askers.Go(func() { _, _ = f.Export(ctx, jar, body) })
 	}
 	f.eventually("full", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == maxExports })
-	_, err := f.Export(ctx, jar, []string{"Body"})
+	_, err := f.Export(ctx, jar, body)
 	assert.ErrorIs(t, err, ErrBusy)
 	cancel()
 	askers.Wait()
@@ -1395,7 +1397,7 @@ func TestExportCanBeGivenUp(t *testing.T) {
 	f.index(f.ann)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	_, err := f.Export(ctx, f.file(f.ann, "Jar.FCStd"), []string{"Body"}) // the queue is not running
+	_, err := f.Export(ctx, f.file(f.ann, "Jar.FCStd"), body) // the queue is not running
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Empty(t, f.exports)
 }
