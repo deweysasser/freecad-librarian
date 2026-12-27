@@ -107,3 +107,25 @@ func TestReport(t *testing.T) {
 		})
 	}
 }
+
+// Without a baseline it only tells whether the converter works at all, as someone's designs may be broken.
+func TestReportWithoutBaseline(t *testing.T) {
+	good, failed := checked{reply: convert.Reply{Data: box(t, 1, 2, 3)}}, checked{reply: convert.Reply{Reason: "failed"}}
+	for name, c := range map[string]struct {
+		designs []checked
+		pass    bool
+	}{
+		"one works":     {[]checked{failed, good, failed}, true},
+		"one is empty":  {[]checked{failed, {reply: convert.Reply{Reason: "empty"}}}, true},
+		"all fail":      {[]checked{failed, failed}, false},
+		"bad mesh":      {[]checked{{reply: convert.Reply{Data: []byte("junk")}}}, false},
+		"empty library": {nil, false},
+	} {
+		results := make(chan checked, len(c.designs))
+		for _, d := range c.designs {
+			results <- d
+		}
+		close(results)
+		assert.Equal(t, c.pass, report(results, nil, time.Now()) == nil, name)
+	}
+}

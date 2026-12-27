@@ -26,10 +26,10 @@ import (
 // allowedFailures is how many designs of the baseline may fail before the converter is not good enough.
 const allowedFailures = 6
 
-// CheckConverter converts a whole library and compares the outer dimensions with recorded ones.
+// CheckConverter converts a whole library, and can compare the outer dimensions with recorded ones.
 type CheckConverter struct {
 	Library  string `required:"" type:"existingdir" help:"Folder of designs; it is only read"`
-	Baseline string `required:"" type:"existingfile" help:"JSON object: SHA-256 of a design to its [x, y, z] in mm"`
+	Baseline string `type:"existingfile" help:"JSON object: SHA-256 of a design to its [x, y, z] in mm. Without it, one design that can be converted is enough"`
 	Socket   string `xor:"converter" required:"" help:"Unix socket that starts a converter for each connection"`
 	Exec     string `xor:"converter" required:"" help:"Command that runs a converter, split at spaces. A podman run needs --log-driver=none -a stdin -a stdout, or every result is copied to the journal"`
 	Jobs     int    `default:"2" help:"Conversions at once"`
@@ -47,12 +47,14 @@ type checked struct {
 // Run fails if the converter is not good enough.
 func (c *CheckConverter) Run(ctx context.Context) error {
 	var baseline map[string][3]float64
-	b, err := os.ReadFile(c.Baseline)
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(b, &baseline); err != nil {
-		return fmt.Errorf("reading %s: %w", c.Baseline, err)
+	if c.Baseline != "" {
+		b, err := os.ReadFile(c.Baseline)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(b, &baseline); err != nil {
+			return fmt.Errorf("reading %s: %w", c.Baseline, err)
+		}
 	}
 	root, err := os.OpenRoot(c.Library)
 	if err != nil {
@@ -188,9 +190,10 @@ func openDesign(ctx context.Context, root *os.Root, p string, d *checked) (files
 	return files, closeAll, nil
 }
 
+// report prints what became of each design. A nil baseline is none.
 func report(results <-chan checked, baseline map[string][3]float64, start time.Time) error {
 	reasons := map[string]int{}
-	var total, failed, mismatched, brokenLinks int
+	var total, worked, failed, mismatched, brokenLinks int
 	var times []checked
 	seen := map[string]bool{}
 	for d := range results {
@@ -203,6 +206,9 @@ func report(results <-chan checked, baseline map[string][3]float64, start time.T
 		want, known := baseline[d.hash]
 		seen[d.hash] = true
 		if d.reply.Reason != "" {
+			if d.reply.Reason == "empty" {
+				worked++
+			}
 			fmt.Printf("%s (baseline: %t): %s: %s\n", d.reply.Reason, known, d.path, d.reply.Detail)
 			if known {
 				failed++
@@ -212,9 +218,12 @@ func report(results <-chan checked, baseline map[string][3]float64, start time.T
 			if known {
 				failed++
 			}
-		} else if known && !sameSize(got, want) {
-			fmt.Printf("mismatch: %s: %.3f, expected %.3f\n", d.path, got, want)
-			mismatched++
+		} else {
+			worked++
+			if known && !sameSize(got, want) {
+				fmt.Printf("mismatch: %s: %.3f, expected %.3f\n", d.path, got, want)
+				mismatched++
+			}
 		}
 		d.reply = convert.Reply{}
 		times = append(times, d)
@@ -233,6 +242,13 @@ func report(results <-chan checked, baseline map[string][3]float64, start time.T
 		fmt.Printf("%d designs in %.0f s, median %.1f s: %d converted, %d empty, %d failed, %d timed out, %d with broken links\n",
 			total, time.Since(start).Seconds(), times[total/2].took.Seconds(),
 			reasons[""], reasons["empty"], reasons["failed"], reasons["timeout"], brokenLinks)
+	}
+	if baseline == nil {
+		if worked == 0 {
+			return errors.New("the converter did not convert anything")
+		}
+		fmt.Println("the converter works")
+		return nil
 	}
 	fmt.Printf("baseline of %d: %d failed, %d with another size, %d not in this library\n", len(baseline), failed, mismatched, absent)
 	if failed+absent > allowedFailures || mismatched > 0 {

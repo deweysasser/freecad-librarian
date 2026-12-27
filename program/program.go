@@ -19,7 +19,7 @@ type Options struct {
 	Version versionFlag `help:"Show program version"`
 
 	Serve          Serve          `cmd:"" help:"Run the server"`
-	CheckConverter CheckConverter `cmd:"" help:"Convert a whole library and compare it with a baseline"`
+	CheckConverter CheckConverter `cmd:"" help:"Convert a folder of designs to see whether the converter works, and compare them with a baseline if there is one"`
 	Account        Account        `cmd:"" help:"Manage who may use the library"`
 
 	Debug        bool   `env:"FCL_DEBUG" group:"Info" help:"Show debugging information"`
