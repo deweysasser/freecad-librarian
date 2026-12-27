@@ -112,8 +112,8 @@ type Server struct {
 	log      zerolog.Logger
 	stopping <-chan struct{}
 
-	uploads, downloads, streams, exporting, asking slots
-	looks                                          sync.Map // by account ID, a *look
+	uploads, downloads, streams, exporting, sends, asking slots
+	looks                                                 sync.Map // by account ID, a *look
 
 	life     context.Context // of the server, for what goes on after a request
 	jobs     *jobs
@@ -136,7 +136,7 @@ func New(ctx context.Context, a *auth.Auth, st *store.Store, lib *library.Librar
 	_, _ = rand.Read(secret) // it never fails
 	return &Server{auth: a, st: st, lib: lib, queue: queue, log: log, stopping: ctx.Done(),
 		uploads: slots{most: maxUploads}, downloads: slots{most: maxDownloads}, streams: slots{most: maxStreams},
-		exporting: slots{most: maxExports}, asking: slots{most: maxAsking},
+		exporting: slots{most: maxExports}, sends: slots{most: maxSends}, asking: slots{most: maxAsking},
 		life: ctx, jobs: kept, secret: secret, bambuddy: to.Bambuddy, keys: to.Keys,
 		patience: 30 * time.Second, recheck: 30 * time.Second, pause: time.Second}, nil
 }

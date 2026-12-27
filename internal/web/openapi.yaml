@@ -391,7 +391,7 @@ paths:
       x-error-codes: [not_found, not_ready, changed, read_only_token, bad_query, bad_bodies, too_large, too_many, incomplete, bambuddy_off, no_bambuddy_key]
       description: |
         Every body becomes an object with its label as the name, in its place in the design. In a 3MF for others than the owner,
-        linked parts have names like `Part 2`, as their own could be those of private files. At most 2 at once.
+        linked parts have names like `Part 2`, as their own could be those of private files. At most 2 at once are made, and 2 sent to Bambuddy.
       requestBody:
         required: true
         content:
@@ -618,7 +618,10 @@ components:
         result: {type: string, description: "Where to download it, once it is done"}
         bambuddy_id: {type: integer, description: "The new file's ID in Bambuddy. Files that were sent before stay there"}
         until: {type: string, format: date-time, description: When it is forgotten at the latest}
-        error: {type: string, description: "If it failed: a code from `x-errors`"}
+        error:
+          type: string
+          description: "If it failed: why. `x-errors` explains these; the status in it is not of a job, whose own answer is 200"
+          enum: [not_found, not_ready, changed, too_many, disk_full, internal, export_failed, no_converter, bambuddy_off, no_bambuddy_key, bambuddy_key, bambuddy_rights, bambuddy_folder, bambuddy_failed]
         message: {type: string, description: "If it failed: why, for people"}
         detail: {type: string, description: "If FreeCAD failed: what it said. For the design's owner only"}
     Card:

@@ -32,6 +32,7 @@ const (
 	// One person's exports at once. The queue lets three of one owner's wait, so that somebody who
 	// exports only their public designs leaves room.
 	maxExports = 2
+	maxSends   = 2       // of one person to Bambuddy, which can be slow; what is sent does not count as an export
 	maxJobs    = 20      // of one person that are remembered
 	maxKept    = 2 << 30 // bytes of finished 3MF files; one can have 500 MB
 	jobLife    = time.Hour
@@ -162,9 +163,17 @@ var errNoRoom = errors.New("there is no room for this 3MF now, as others are bei
 func (j *jobs) keep(x *job, data []byte) error {
 	j.mu.Lock()
 	size, all, of := int64(len(data)), int64(len(data)), map[string]int64{x.account: int64(len(data))}
+	fixed := size // what must stay
 	for _, other := range j.all {
 		all += other.kept
 		of[other.account] += other.kept
+		if !other.over() {
+			fixed += other.kept
+		}
+	}
+	if fixed > j.most { // so nobody loses a result for nothing
+		j.mu.Unlock()
+		return errNoRoom
 	}
 	for all > j.most {
 		var victim *job
@@ -172,10 +181,6 @@ func (j *jobs) keep(x *job, data []byte) error {
 			if other.kept > 0 && other.over() && (victim == nil || of[other.account] > of[victim.account]) {
 				victim = other
 			}
-		}
-		if victim == nil {
-			j.mu.Unlock()
-			return errNoRoom
 		}
 		all -= victim.kept
 		of[victim.account] -= victim.kept
@@ -204,9 +209,11 @@ func (j *jobs) empty() error {
 	if err := os.MkdirAll(j.dir, 0o700); err != nil {
 		return err
 	}
-	old, err := filepath.Glob(filepath.Join(j.dir, "*.3mf"))
-	for _, name := range old {
-		err = errors.Join(err, os.Remove(name))
+	files, err := os.ReadDir(j.dir)
+	for _, f := range files {
+		if strings.HasSuffix(f.Name(), ".3mf") {
+			err = errors.Join(err, os.Remove(filepath.Join(j.dir, f.Name())))
+		}
 	}
 	return err
 }
@@ -334,7 +341,15 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	account := a.who.Account.ID
+	if push && !s.sends.take(account) {
+		w.Header().Set("Retry-After", "10")
+		refuse(w, http.StatusTooManyRequests, "too_many", "You are sending several files to Bambuddy already. Try again when one is done.")
+		return
+	}
 	if !s.exporting.take(account) {
+		if push {
+			s.sends.free(account)
+		}
 		w.Header().Set("Retry-After", "10")
 		refuse(w, http.StatusTooManyRequests, "too_many", "You are exporting several designs already. Try again when one is done.")
 		return
@@ -345,20 +360,23 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 	now := s.jobs.add(x)
 	file := *a.file
 	s.jobs.running.Go(func() {
-		defer s.exporting.free(account)
-		s.run(x, file, chosen, in.Folder)
+		if push {
+			defer s.sends.free(account)
+		}
+		s.run(x, file, chosen, in.Folder, func() { s.exporting.free(account) })
 	})
 	reply(w, http.StatusAccepted, now)
 }
 
-// run does a job.
-func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *int) {
+// run does a job. It calls made when the 3MF is made, or can't be.
+func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *int, made func()) {
 	id := 0
 	data, err := s.queue.Export(s.life, file, chosen)
 	if err == nil {
 		err = s.jobs.keep(x, data)
 		data = nil // while it is sent, the disk has it
 	}
+	made()
 	if err == nil && x.To == "bambuddy" {
 		s.jobs.change(x, func() { x.State = sending })
 		id, err = s.push(x, folder)

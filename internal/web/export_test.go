@@ -15,8 +15,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+	"gopkg.in/yaml.v3"
 
+	"github.com/deweysasser/freecad-librarian/internal/bambuddy"
 	"github.com/deweysasser/freecad-librarian/internal/convert"
+	"github.com/deweysasser/freecad-librarian/internal/store"
 	"github.com/deweysasser/freecad-librarian/internal/work"
 )
 
@@ -92,7 +96,7 @@ func (f *fixture) ends(p *person, id string) (x job) {
 func (f *fixture) exported(p *person, file, body string) job {
 	f.t.Helper()
 	x := f.ends(p, f.start(p, file, body).ID)
-	require.Eventually(f.t, func() bool { return f.exporting.count(p.ID) == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(f.t, func() bool { return f.exporting.count(p.ID)+f.sends.count(p.ID) == 0 }, 5*time.Second, time.Millisecond)
 	return x
 }
 
@@ -276,7 +280,7 @@ func TestExportFails(t *testing.T) {
 	for _, p := range []*person{f.ann, f.bob} {
 		x := &job{ID: "y" + p.Name, File: d.Current.ID, account: p.ID, mine: p == f.ann, exported: d.Current.SHA256, State: making}
 		f.jobs.add(x)
-		f.run(x, d.Current, nil, nil)
+		f.run(x, d.Current, nil, nil, func() {})
 		got := f.ends(p, x.ID)
 		assert.Equal(t, broken, got.State)
 		assert.Equal(t, "export_failed", got.Error)
@@ -285,25 +289,61 @@ func TestExportFails(t *testing.T) {
 	}
 }
 
-// One person can't take all places, though each of these is somebody else's design.
-func TestExportsOfOnePerson(t *testing.T) {
+// A slow Bambuddy takes places for sending only.
+func TestSlowBambuddy(t *testing.T) {
 	f, hook := newExports(t)
 	hold := make(chan struct{})
 	f.prints.hold = hold
 	f.prints.allow("bb_bob")
 	require.NoError(t, f.st.SetBambuddyKey(t.Context(), f.keys, f.bob.ID, "bb_bob"))
+	target := "/api/v1/files/" + hook + "/3mf"
 	var last job
-	for range maxExports {
+	for range maxSends {
 		last = f.start(f.bob, hook, `{"to":"bambuddy"}`)
 	}
-	r := f.as(f.bob, "POST", "/api/v1/files/"+hook+"/3mf", `{}`)
+	require.Eventually(t, func() bool { return f.exporting.count(f.bob.ID) == 0 }, 10*time.Second, time.Millisecond)
+	r := f.as(f.bob, "POST", target, `{"to":"bambuddy"}`)
 	assert.Equal(t, 429, r.StatusCode)
 	assert.NotEmpty(t, r.Header.Get("Retry-After"))
-	assert.Equal(t, done, f.exported(f.ann, hook, `{}`).State)
+	for range maxExports + 1 {
+		assert.Equal(t, done, f.ends(f.bob, f.start(f.bob, hook, `{}`).ID).State)
+		require.Eventually(t, func() bool { return f.exporting.count(f.bob.ID) == 0 }, 5*time.Second, time.Millisecond)
+	}
 	close(hold)
 	f.ends(f.bob, last.ID)
-	require.Eventually(t, func() bool { return f.exporting.count(f.bob.ID) == 0 }, 5*time.Second, time.Millisecond)
-	assert.Equal(t, done, f.exported(f.bob, hook, `{}`).State)
+	require.Eventually(t, func() bool { return f.sends.count(f.bob.ID) == 0 }, 5*time.Second, time.Millisecond)
+
+	for range maxExports {
+		require.True(t, f.exporting.take(f.bob.ID))
+	}
+	for _, body := range []string{`{}`, `{"to":"bambuddy"}`} {
+		assert.Equal(t, 429, f.as(f.bob, "POST", target, body).StatusCode)
+	}
+	assert.Zero(t, f.sends.count(f.bob.ID), "a refusal takes no place")
+	assert.Equal(t, done, f.exported(f.ann, hook, `{}`).State)
+}
+
+// The document names each code that a job can fail with.
+func TestJobErrors(t *testing.T) {
+	f := newFixture(t)
+	var doc struct {
+		Components struct {
+			Schemas struct {
+				Job struct {
+					Properties struct{ Error struct{ Enum []string } }
+				} `yaml:"Job"`
+			}
+		}
+	}
+	require.NoError(t, yaml.Unmarshal(document, &doc))
+	var codes []string
+	for _, err := range []error{store.ErrNotFound, work.ErrNotReady, work.ErrChanged, work.ErrBusy, unix.ENOSPC, io.ErrUnexpectedEOF, &work.ExportError{}, work.ErrUnavailable,
+		errNoBambuddy, errNoKey, bambuddy.ErrKey, bambuddy.ErrRights, bambuddy.ErrFolder, bambuddy.ErrFailed} {
+		code, _, _ := f.explain(&job{}, err)
+		codes = append(codes, code)
+	}
+	assert.Equal(t, codes, doc.Components.Schemas.Job.Properties.Error.Enum)
+	assert.Subset(t, documentedErrors(t)[""], codes)
 }
 
 func TestKeptExports(t *testing.T) {
@@ -322,6 +362,13 @@ func TestKeptExports(t *testing.T) {
 	f.jobs.most = 1
 	x := f.exported(f.ann, hook, `{}`)
 	assert.Equal(t, "too_many", x.Error, "larger than all there is")
+	assert.Len(t, f.kept(), 3, "nobody loses a result for nothing")
+	f.jobs.mu.Lock()
+	for len(f.jobs.all) > 0 {
+		f.jobs.forget(f.jobs.all[0])
+	}
+	f.jobs.mu.Unlock()
+	assert.Empty(t, f.kept())
 
 	f.jobs.most, f.jobs.life = maxKept, 50*time.Millisecond
 	x = f.exported(f.ann, hook, `{}`)
@@ -336,6 +383,11 @@ func TestKeptExports(t *testing.T) {
 	assert.Len(t, f.jobs.all, maxJobs)
 
 	// A server that starts knows none of them.
+	odd := filepath.Join(t.TempDir(), "a[b")
+	require.NoError(t, os.Mkdir(odd, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(odd, "x.3mf"), nil, 0o600))
+	require.NoError(t, (&jobs{dir: odd}).empty())
+	assert.NoFileExists(t, filepath.Join(odd, "x.3mf"))
 	other := &jobs{dir: f.jobs.dir}
 	require.NoError(t, os.WriteFile(filepath.Join(f.jobs.dir, "note"), nil, 0o600))
 	require.NoError(t, other.empty())
@@ -352,6 +404,7 @@ func TestRoomForExports(t *testing.T) {
 	require.NoError(t, add("a", sending, 6))
 	require.NoError(t, add("b", done, 4))
 	assert.ErrorIs(t, add("c", making, 5), errNoRoom, "what is being sent must stay")
+	assert.FileExists(t, j.path("b"), "nobody loses a result for nothing")
 	assert.NoError(t, add("d", making, 4))
 	assert.NoFileExists(t, j.path("b"))
 	assert.FileExists(t, j.path("a"))
@@ -457,7 +510,7 @@ func TestSendingLooksAgain(t *testing.T) {
 		f.jobs.add(x)
 		chosen, err := choose(bodies, nil, false)
 		require.NoError(t, err)
-		f.run(x, v, chosen, nil)
+		f.run(x, v, chosen, nil, func() {})
 		got, ok := f.jobs.find(f.bob.ID, id)
 		require.True(t, ok)
 		return got
@@ -474,7 +527,7 @@ func TestSendingLooksAgain(t *testing.T) {
 	assert.Equal(t, "not_found", send("e").Error)
 	own := &job{ID: "own", File: hook, To: "bambuddy", account: f.bob.ID, mine: true, State: making}
 	f.jobs.add(own)
-	f.run(own, v, []convert.Chosen{{Name: "Body"}}, nil)
+	f.run(own, v, []convert.Chosen{{Name: "Body"}}, nil, func() {})
 	assert.Equal(t, "not_found", own.Error, "nor their own, once the account is disabled")
 	assert.Len(t, f.prints.uploaded, 2)
 	assert.Empty(t, f.kept())
