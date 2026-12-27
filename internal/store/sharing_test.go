@@ -452,22 +452,20 @@ func TestHiddenVersionHoldsExportsBack(t *testing.T) {
 	}
 }
 
-// A database of before the grants had kinds: what others see stays, and counts as shared by itself.
+// A database of before the grants had kinds keeps only those of versions.
 func TestMigrationOfGrants(t *testing.T) {
 	l := newLib(t)
-	had := entries("Jar v1.FCStd", "Jar v1.stl")
-	l.replace(l.ann, had...)
+	l.replace(l.ann, append(entries("Jar v1.FCStd", "Jar v1.stl", "Jar v1.md"), linked("Jar v2.FCStd", "2", "Diary.FCStd"))...)
 	id := l.find(l.ann, "", "Jar")
 	l.tag(l.ann, id, Public)
-	_, err := l.db.Exec(`CREATE TABLE old (design TEXT NOT NULL REFERENCES designs (id) ON DELETE CASCADE, sha256 TEXT NOT NULL,
+	_, err := l.db.Exec(`DELETE FROM agreed; CREATE TABLE old (design TEXT NOT NULL REFERENCES designs (id) ON DELETE CASCADE, sha256 TEXT NOT NULL,
 			PRIMARY KEY (design, sha256)) STRICT, WITHOUT ROWID;
-		INSERT INTO old SELECT design, sha256 FROM grants; DROP TABLE grants; ALTER TABLE old RENAME TO grants;`)
+		INSERT INTO old SELECT design, sha256 FROM grants; DROP TABLE grants; ALTER TABLE old RENAME TO grants;` + grantsSchema)
 	require.NoError(t, err)
-	_, err = l.db.Exec(grantsSchema)
-	require.NoError(t, err)
-	assert.Len(t, allFiles(l.design(l.bob, id)), 2)
-	l.replace(l.ann, append(had, linked("Jar v2.FCStd", "2", "Diary.FCStd"))...)
-	assert.Equal(t, []string{"Jar v1.FCStd"}, paths(allFiles(l.design(l.bob, id))))
+	assert.Equal(t, []string{"Jar v1.FCStd"}, paths(allFiles(l.design(l.bob, id))), "before any index run")
+	require.NoError(t, l.RemoveTag(ctx, l.ann, id, Public))
+	l.tag(l.ann, id, Public)
+	assert.Len(t, allFiles(l.design(l.bob, id)), 4)
 }
 
 func TestSameContentPublishedTwice(t *testing.T) {

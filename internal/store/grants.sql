@@ -7,8 +7,9 @@ CREATE TABLE new_grants (
 	PRIMARY KEY (design, sha256, kind)
 ) STRICT, WITHOUT ROWID;
 
--- Nobody knows any more which of them were in the list.
+-- Nobody knows any more which of them were in the list. Exports and notes may show a hidden version, so theirs end.
 INSERT INTO new_grants (design, sha256, kind)
-	SELECT DISTINCT g.design, g.sha256, f.kind FROM grants g JOIN files f ON f.design = g.design AND f.sha256 = g.sha256;
+	SELECT DISTINCT g.design, g.sha256, f.kind FROM grants g JOIN files f ON f.design = g.design AND f.sha256 = g.sha256
+	WHERE f.kind = 'design';
 DROP TABLE grants;
 ALTER TABLE new_grants RENAME TO grants;
