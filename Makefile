@@ -83,6 +83,9 @@ CHANGELOG.md: .chglog/config.yml
 	sed -i.bak -e "s|repository_url:.*|repository_url: https://$(REPO)|" $@
 
 HOOKS=$(shell git rev-parse --git-path hooks)
+ifeq ($(wildcard $(HOOKS)/pre-push),)
+$(warning Nothing keeps private information out of a push from this clone: run "make hooks". See README.md.)
+endif
 
 hooks: .git/hooks/pre-commit $(HOOKS)/pre-push
 

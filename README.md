@@ -105,3 +105,8 @@ the same folder. The page lists what others will see before it adds the tag.
 what else. The [design](docs/superpowers/specs/2026-12-26-freecad-librarian-design.md) explains the decisions.
 
 Started from [golang-program](https://github.com/deweysasser/golang-program), kept as the `template` remote.
+
+`make hooks` installs a pre-push hook that refuses a push carrying something private: a host name, an e-mail
+address or the name of one of your own designs. It works only in a clone where it is installed, and what it looks
+for is set outside the repository: see `utils/check-private.sh`. Run `git config check-private.public template`
+so that the template's commits, which are public already, aren't checked.

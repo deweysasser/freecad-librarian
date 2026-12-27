@@ -1,8 +1,10 @@
 #!/bin/bash
 # check-private.sh: refuse a push that would publish private information. As a pre-push hook ("--hook REMOTE URL")
-# it reads git's lines on stdin and checks every commit that the remote doesn't have yet. "check-private.sh REV..."
-# checks those commits instead. It looks at the author and committer, the message, the names of the files, and every
-# line added. Any error refuses the push, as a check that can't run has not passed.
+# it reads git's lines on stdin and checks every commit that the remote doesn't have yet, every tag pushed, and the
+# names the remote's branches and tags get. "check-private.sh REV..." checks those commits and tags instead.
+# Of a commit it checks the author and committer, the message, the names of the files, and every line added; of a
+# tag, all of it. A file that isn't text can't be checked, so a commit that adds or changes one is refused. Any
+# error refuses the push, as a check that can't run has not passed.
 #
 # What is private is kept outside the repository, since a list of it would publish it:
 #   PRIVATE_PATTERNS (default ~/.config/git/private-patterns): extended regular expressions, one per line, case
@@ -17,37 +19,90 @@
 # Without the patterns file nothing can be checked, and the push is refused. "git push --no-verify" skips the check.
 set -euo pipefail
 shopt -s inherit_errexit
+export LC_ALL=C.UTF-8
 
 fail() {
 	echo "check-private: $*" >&2
 	exit 1
 }
 
-# matches prints what the extended regular expressions in $1 find in $2, and fails on anything but a match or none.
-matches() {
+# search prints what grep finds in the text on stdin, given grep's options and patterns.
+search() {
 	local rc=0
-	grep -a -o -i -E -f <(printf '%s\n' "$1") <<<"$2" || rc=$?
+	grep -a -o -i "$@" || rc=$?
 	[ $rc -le 1 ] || fail "grep could not search (status $rc)"
 }
 
 file=${PRIVATE_PATTERNS:-$HOME/.config/git/private-patterns}
 [ -r "$file" ] || fail "$file is missing, so nothing can be checked. See $0."
-patterns=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$file" || true)
+patterns=$(tr -d '\r' <"$file" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' || true)
 [ -n "$patterns" ] || fail "$file has no patterns."
+search -E -f <(printf '%s\n' "$patterns") </dev/null # every pattern can be read
 
+top=$(git rev-parse --show-toplevel)
+allow=
+if [ -e "$top/.check-private-allow" ]; then
+	allow=$(tr -d '\r' <"$top/.check-private-allow" | grep -v '^[[:space:]]*$' || true)
+fi
+
+# The names, as one expression: a name with no letter or digit just before it, and none after it but its version.
+names=
 library=${PRIVATE_LIBRARY:-$(git config --path check-private.library || true)}
 if [ -n "$library" ]; then
 	[ -d "$library" ] || fail "$library is not a folder."
-	# A name, as a word of its own, or followed by its version: "Rack", "Rack-v2", "Rackv2".
-	names=$(find "$library" -iname '*.fcstd' -printf '%f\n' |
+	list=$(find -L "$library" -iname '*.fcstd' -printf '%f\n' |
 		sed -E 's/\.[Ff][Cc][Ss][Tt][Dd]$//; s/[ _-]*[vV][0-9]+([_.][0-9]+)*[A-Za-z]?([ _-].*)?$//' |
-		awk 'length($0) >= 5' | sort -u |
-		sed -E 's/[][\.*^$+?(){}|/]/\\&/g; s/.*/(^|[^[:alnum:]])&([^[:alnum:]]|[vV][0-9]|$)/')
-	[ -z "$names" ] || patterns+=$'\n'$names
+		awk 'length($0) >= 5' | sort -fu)
+	[ -n "$list" ] || fail "$library has no designs, so their names can't be checked."
+	if [ -n "$allow" ]; then
+		list=$(grep -v -i -x -F -f <(printf '%s\n' "$allow") <<<"$list" || true)
+	fi
+	if [ -n "$list" ]; then
+		names="(?<![[:alnum:]])(?:$(sed -E 's/[][\.*^$+?(){}|\/-]/\\&/g' <<<"$list" | paste -sd '|' -))(?=[^[:alnum:]]|[vV][0-9]|$)"
+		search -P "$names" </dev/null
+	fi
 fi
-matches "$patterns" "" # every pattern is a valid one
 
-allow=$(cat "$(git rev-parse --show-toplevel)/.check-private-allow" 2>/dev/null || true)
+# hits prints what is private in the text on stdin, one to a line.
+hits() {
+	local text found
+	text=$(cat)
+	found=$(search -E -f <(printf '%s\n' "$patterns") <<<"$text")
+	if [ -n "$allow" ] && [ -n "$found" ]; then
+		found=$(grep -v -i -x -F -f <(printf '%s\n' "$allow") <<<"$found" || true)
+	fi
+	if [ -n "$names" ]; then
+		found+=$'\n'$(search -P "$names" <<<"$text")
+	fi
+	grep -v '^$' <<<"$found" | sort -fu || true
+}
+
+# report says what is private in the text on stdin, if anything, naming where it is.
+found=0
+report() {
+	local hits
+	hits=$(hits)
+	if [ -n "$hits" ]; then
+		echo "check-private: $1: $(paste -sd ',' - <<<"$hits")" >&2
+		found=1
+	fi
+}
+
+# commit prints what a commit would publish, as text.
+commit() {
+	local diff
+	git log -1 --format='%an <%ae>%n%cn <%ce>%n%B' "$1"
+	git -c core.quotePath=false show --format= --name-only --no-renames "$1"
+	diff=$(git -c core.quotePath=false show --format= --no-color --no-ext-diff --no-textconv --no-renames -U0 "$1")
+	grep -a '^+' <<<"$diff" || true
+}
+
+# binary prints the files a commit adds or changes that aren't text.
+binary() {
+	local stat
+	stat=$(git -c core.quotePath=false show --format= --numstat -z --no-renames --no-textconv "$1" | tr '\0' '\n')
+	awk -F '\t' '$1 == "-" && $2 == "-" { print $3 }' <<<"$stat"
+}
 
 revs=() exclude=()
 for public in $(git config --get-all check-private.public || true); do
@@ -55,8 +110,9 @@ for public in $(git config --get-all check-private.public || true); do
 done
 if [ "${1:-}" = --hook ]; then
 	exclude+=("--remotes=${2:?the remote}/*")
-	while read -r _ local _ remote; do
+	while read -r _ local ref remote; do
 		[ "$local" = 0000000000000000000000000000000000000000 ] && continue
+		report "the name $ref" <<<"$ref"
 		revs+=("$local")
 		if [ "$remote" != 0000000000000000000000000000000000000000 ] && git cat-file -e "$remote^{commit}" 2>/dev/null; then
 			exclude+=("$remote")
@@ -67,23 +123,24 @@ else
 fi
 [ ${#revs[@]} -gt 0 ] || exit 0
 
-# commit prints what a commit would publish.
-commit() {
-	git log -1 --format='%an <%ae>%n%cn <%ce>%n%B' "$1"
-	git show --format= --name-only "$1"
-	git show --format= --no-color --no-ext-diff -U0 "$1" | { grep -a '^+' || true; } | { grep -av '^+++' || true; }
-}
+# A tag is published whole, and so is a tag it points to.
+for r in "${revs[@]}"; do
+	o=$(git rev-parse --verify --quiet "$r" || true)
+	while [ -n "$o" ] && [ "$(git cat-file -t "$o")" = tag ]; do
+		tag=$(git cat-file tag "$o")
+		report "tag $(git rev-parse --short "$o")" <<<"$tag"
+		o=$(sed -n 's/^object //p;q' <<<"$tag")
+	done
+done
 
-found=0
 commits=$(git rev-list "${revs[@]}" --not "${exclude[@]}" --)
 for c in $commits; do
+	what=$(git log -1 --format='%h %s' "$c")
 	text=$(commit "$c")
-	hits=$(matches "$patterns" "$text" | sed -E 's/^[^[:alnum:]@\/.~]+//; s/[^[:alnum:]]+$//; s/[vV][0-9]$//' | sort -fu)
-	if [ -n "$allow" ] && [ -n "$hits" ]; then
-		hits=$(grep -v -i -x -F -f <(printf '%s\n' "$allow") <<<"$hits" || true)
-	fi
-	if [ -n "$hits" ]; then
-		echo "check-private: $(git log -1 --format='%h %s' "$c"): $(paste -sd ',' - <<<"$hits")" >&2
+	report "$what" <<<"$text"
+	other=$(binary "$c")
+	if [ -n "$other" ]; then
+		echo "check-private: $what: these files aren't text and can't be checked: $(paste -sd ',' - <<<"$other")" >&2
 		found=1
 	fi
 done
