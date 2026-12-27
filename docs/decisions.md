@@ -26,6 +26,8 @@ Made without asking, on 2026-12-26 and 27, where the design left something open.
 - **Nothing is removed unless the new file is found in Bambuddy** with the right size, SHA-256 and owner. Sends to an external folder, or with
   a key without "Read Status", therefore never remove anything.
 - **A version without a number is never ticked for removal**, as it may be the current one.
+- **A token with write access can remove older versions from Bambuddy**, as it can add `public`: a token acts as its person. The API
+  guide tells an agent to ask the person before either. Cost: an agent that doesn't ask can move files to Bambuddy's trash.
 
 ## Server
 
