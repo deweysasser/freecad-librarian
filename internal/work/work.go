@@ -108,6 +108,7 @@ type Queue struct {
 	served    map[string]int                // when each account last had its turn
 	turns     int
 	replies   int // from converters, ever
+	failures  Failures
 	pauses    map[string]pause
 	unsaved   int           // the size of a result that could not be saved, while no other can be either, or 0
 	unsavedOf string        // whose it was
@@ -263,6 +264,19 @@ func (q *Queue) Problem() string {
 		return "The results of conversions can't be saved, so no design is converted for now."
 	}
 	return ""
+}
+
+// Failures counts what has gone wrong since the start.
+type Failures struct {
+	Designs     int // conversions that ended without a preview; one that is tried again can count again
+	Connections int // to the converter, that could not be made or broke off
+}
+
+// Failures tells a bad design from a broken converter.
+func (q *Queue) Failures() Failures {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.failures
 }
 
 func (q *Queue) replanAll(ctx context.Context, running *sync.WaitGroup) {
@@ -801,6 +815,7 @@ func (q *Queue) disconnected(ctx context.Context, account string, j *job, sendin
 	}()
 	if !stopping {
 		q.log.Warn().Err(err).Msg("A connection to the converter failed")
+		q.failures.Connections++
 		if idle {
 			length := min(max(2*q.pauses[account].length, q.shortest), q.longest)
 			q.pauses[account] = pause{length, time.Now().Add(length)}

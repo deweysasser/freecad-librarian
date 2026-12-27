@@ -66,25 +66,41 @@ func (s *Server) metrics(ctx context.Context) (string, error) {
 		stopped = 1
 	}
 	var b strings.Builder
-	metric := func(name, help string) {
-		fmt.Fprintf(&b, "# HELP freecad_librarian_%s %s\n# TYPE freecad_librarian_%s gauge\n", name, help, name)
+	typed := func(kind, name, help string) {
+		fmt.Fprintf(&b, "# HELP librarian_%s %s\n# TYPE librarian_%s %s\n", name, help, name, kind)
 	}
+	metric := func(name, help string) { typed("gauge", name, help) }
 	metric("designs", "Designs of all accounts that are not disabled.")
-	fmt.Fprintf(&b, "freecad_librarian_designs %d\n", designs)
-	metric("versions", "Their versions by the state of the conversion. The queue is those waiting and running.")
+	fmt.Fprintf(&b, "librarian_designs %d\n", designs)
+	metric("versions", "Their versions by the state of the conversion.")
 	for _, state := range []string{work.Waiting, work.Running, work.Ready, work.Empty, work.Failed} {
-		fmt.Fprintf(&b, "freecad_librarian_versions{conversion=%q} %d\n", state, states[state])
+		fmt.Fprintf(&b, "librarian_versions{conversion=%q} %d\n", state, states[state])
 	}
+	metric("queue_length", "Versions whose conversion is waiting or running.")
+	fmt.Fprintf(&b, "librarian_queue_length %d\n", states[work.Waiting]+states[work.Running])
+	failures := s.queue.Failures()
+	typed("counter", "conversion_failures_total", "Since the start: designs that could not be converted, and connections to the converter that failed.")
+	fmt.Fprintf(&b, "librarian_conversion_failures_total{cause=\"design\"} %d\n", failures.Designs)
+	fmt.Fprintf(&b, "librarian_conversion_failures_total{cause=\"converter\"} %d\n", failures.Connections)
 	metric("conversion_stopped", "1 while nothing is converted, as results can't be saved.")
-	fmt.Fprintf(&b, "freecad_librarian_conversion_stopped %d\n", stopped)
+	fmt.Fprintf(&b, "librarian_conversion_stopped %d\n", stopped)
 	metric("last_scan_timestamp_seconds", "When the last complete scan of an account's folder was, or 0 for none since the start.")
 	scans := s.lib.Scanned()
-	for _, id := range slices.Sorted(maps.Keys(scans)) {
+	accounts := slices.Sorted(maps.Keys(scans))
+	for _, id := range accounts {
 		at := int64(0)
 		if !scans[id].IsZero() {
 			at = scans[id].Unix()
 		}
-		fmt.Fprintf(&b, "freecad_librarian_last_scan_timestamp_seconds{account=%q} %d\n", id, at)
+		fmt.Fprintf(&b, "librarian_last_scan_timestamp_seconds{account=%q} %d\n", id, at)
+	}
+	metric("library_problem", "1 while an account's list of designs is not up to date, or lacks files.")
+	for _, id := range accounts {
+		problem := 0
+		if s.lib.Problem(id) != "" {
+			problem = 1
+		}
+		fmt.Fprintf(&b, "librarian_library_problem{account=%q} %d\n", id, problem)
 	}
 	return b.String(), nil
 }

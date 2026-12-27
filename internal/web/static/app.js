@@ -11,6 +11,13 @@ function el(tag, props = {}, ...children) {
   e.append(...children.filter(Boolean));
   return e;
 }
+// visible shows what a name could disguise itself with: control characters, and those that turn or hide text.
+const visible = text => text.replace(/[\p{Cc}\u00ad\u061c\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu,
+  c => `⟨U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}⟩`);
+// named is a name within other text. In a bdi, letters written from right to left can't move what is around them.
+const named = text => el('bdi', {}, visible(text));
+// dotted puts dots between those parts that are there.
+const dotted = parts => parts.filter(Boolean).flatMap((p, i) => i ? [' · ', p] : [p]);
 const button = (label, onclick, props = {}) => el('button', {type: 'button', onclick, ...props}, ...[label].flat());
 
 const plural = (n, word) => `${n}\u00a0${word}${n === 1 ? '' : 's'}`;
@@ -60,11 +67,11 @@ async function all(path, name) {
 
 let noteTimer;
 // tell shows a message over whatever is open. An error stays until the next message, or a click.
-function tell(message, error = false, ...more) {
+function tell(message, error = false, ...more) { // message can be a list of texts and elements
   const note = $('note'), open = [...document.querySelectorAll('dialog[open]')].pop();
   (open || document.body).append(note);
   note.hidden = false;
-  note.replaceChildren(el('span', {className: 'f'}, message), ...more, button('OK', () => { note.hidden = true; }));
+  note.replaceChildren(el('span', {className: 'f'}, ...[message].flat()), ...more, button('OK', () => { note.hidden = true; }));
   clearTimeout(noteTimer);
   if (!error) noteTimer = setTimeout(() => { note.hidden = true; }, 6000);
 }
@@ -363,7 +370,7 @@ for (const dialog of document.querySelectorAll('dialog')) {
   };
   let began = false;
   dialog.addEventListener('pointerdown', e => { began = beside(e); });
-  dialog.addEventListener('click', e => { if (began && beside(e)) dialog.close(); });
+  dialog.addEventListener('click', e => { if (began && beside(e) && dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close(); });
   dialog.addEventListener('close', () => { if (dialog.contains($('note'))) { $('note').hidden = true; document.body.append($('note')); } });
 }
 
@@ -589,14 +596,14 @@ async function showVersion(f) {
 // ---- Tags of a design, and sharing it ----
 
 // at is the design as it was open when the person asked. Another may be open by now.
-async function changeTag(at, method, tag) {
-  const {tags, sharing} = await (await api(`designs/${encodeURIComponent(at.id)}/tags/${encodeURIComponent(tag)}`, {method})).json();
+async function changeTag(at, method, tag, headers = {}) {
+  const {tags} = await (await api(`designs/${encodeURIComponent(at.id)}/tags/${encodeURIComponent(tag)}`, {method, headers})).json();
   if (at === shown) {
+    at.turn++; // what was asked before this doesn't know it yet
     at.d.tags = tags;
     drawDesign();
   }
   refresh();
-  return sharing;
 }
 
 async function addTag(at, text) {
@@ -615,21 +622,50 @@ $('d-add').onsubmit = e => {
   })();
 };
 
-const paths = list => el('ul', {}, ...list.map(p => el('li', {className: 'f'}, p)));
+const paths = list => el('ul', {}, ...list.map(p => el('li', {className: 'f'}, named(p))));
 const partsOf = (sharing, kind) => [...new Set(sharing.files.flatMap(f => f[kind] || []))].sort();
 
+let asking = null; // what the sharing dialog is about: the design as it was open, the list, and if it is being shared
+
 function closeSharing() {
-  $('s-yes').onclick = null;
+  asking = null;
   $('sharing').close();
 }
+$('sharing').addEventListener('close', () => { if (!$('sharing').open) asking = null; });
+$('sharing').addEventListener('cancel', e => { if (asking?.busy) e.preventDefault(); });
 
 // showSharing lists what others see, and asks before anything becomes public.
 async function showSharing(at) {
-  const s = await get(`designs/${encodeURIComponent(at.id)}/sharing`);
+  const now = await sharingOf(at);
   if (at !== shown) return;
-  const linked = partsOf(s, 'linked'), missing = partsOf(s, 'missing'), name = nameOf(at.d);
-  $('s-title').textContent = s.public ? `What others see of “${name}”` : `Share “${name}” with everybody?`;
+  asking = {at, ...now};
+  drawSharing();
+  if (!$('sharing').open) $('sharing').showModal();
+  $('s-no').focus();
+}
+
+async function sharingOf(at) {
+  const r = await api(`designs/${encodeURIComponent(at.id)}/sharing`);
+  return {etag: r.headers.get('ETag'), s: await r.json()};
+}
+
+// followSharing keeps the open list up to date. The person must have a moment to see that it is another one.
+async function followSharing(refused = false) {
+  const ask = asking;
+  if (!ask || ask.busy) return;
+  const now = await sharingOf(ask.at).catch(e => { if (e.status !== 404) throw e; }); // the design itself says that it is gone
+  if (!now || ask !== asking || ask.busy || !refused && now.etag === ask.etag && now.s.public === ask.s.public) return;
+  asking = {...ask, ...now, changed: true, wait: true};
+  drawSharing();
+  const next = asking;
+  setTimeout(() => { next.wait = false; if (next === asking) drawSharing(); }, 1000);
+}
+
+function drawSharing() {
+  const {at, s, changed, busy, wait} = asking, linked = partsOf(s, 'linked'), missing = partsOf(s, 'missing'), name = named(nameOf(at.d));
+  $('s-title').replaceChildren(...s.public ? ['What others see of “', name, '”'] : ['Share “', name, '” with everybody?']);
   $('s-list').replaceChildren(...[
+    changed && el('p', {className: 'w', role: 'status'}, 'This list has just changed.', s.public ? '' : ' Nothing is shared yet. Look at it again.'),
     el('p', {}, `Everybody who can sign in here ${s.public ? 'sees' : 'will see'} this design, and can download ${s.files.length === 1 ? 'this file' : `these ${s.files.length} files`}:`),
     paths(s.files.map(f => f.path)),
     linked.length && el('p', {}, `They also see ${linked.length === 1 ? 'this linked part' : `these ${linked.length} linked parts`} in the 3D view, even if private. They can’t download ${linked.length === 1 ? 'it' : 'them'}:`),
@@ -641,22 +677,33 @@ async function showSharing(at) {
     !s.complete && el('p', {className: 'w'}, 'This list may be incomplete, as not everything could be read.'),
   ].filter(Boolean));
   $('s-yes').hidden = s.public;
+  $('s-yes').textContent = busy ? 'Sharing…' : 'Share with everybody';
+  $('s-yes').disabled = !!(busy || wait);
   $('s-no').textContent = s.public ? 'Close' : 'Don’t share';
-  $('s-yes').onclick = doing(async () => {
-    if (at !== shown) return;
-    $('s-yes').disabled = true;
-    try {
-      const now = await changeTag(at, 'PUT', 'public');
-      $('sharing').close();
-      const all = s => [...s.files.map(f => f.path), ...partsOf(s, 'linked'), ...partsOf(s, 'missing')], before = new Set(all(s));
-      const more = all(now).filter(p => !before.has(p));
-      if (more.length) tell(`Shared, with something that was not in the list you saw: ${more.join(', ')}. Remove the tag “public” if you don’t want that.`, true);
-      else tell('Everybody who can sign in now sees this design.');
-    } finally { $('s-yes').disabled = false; }
-  });
-  $('sharing').showModal();
-  $('s-no').focus();
+  $('s-no').disabled = !!busy;
 }
+
+$('s-yes').onclick = doing(async () => {
+  const ask = asking;
+  if (!ask || ask.busy || ask.wait || ask.at !== shown) return;
+  const {at} = ask, name = named(nameOf(at.d));
+  ask.busy = true;
+  drawSharing();
+  try {
+    await changeTag(at, 'PUT', 'public', {'If-Match': ask.etag}); // only what the list says
+    if (ask === asking) closeSharing();
+    tell(['“', name, '” is shared now. Everybody who can sign in sees it.']);
+  } catch (e) {
+    ask.busy = false;
+    if (ask === asking) drawSharing();
+    if (e.code === 'changed') {
+      if (ask === asking) await followSharing(true);
+      else tell(['“', name, '” was not shared, as the list of what others would see has changed.'], true);
+    } else if (e.code === 'offline') tell(['The answer did not arrive, so “', name, '” may be shared now. Look at its tags when the server can be reached again.'], true);
+    else if (e.status === 401) throw e;
+    else tell(['“', name, '” was not shared. ' + e.message], true);
+  }
+});
 
 // ---- Uploads ----
 
@@ -827,8 +874,8 @@ async function refresh() {
     while (refreshAgain) {
       refreshAgain = false;
       await whoami();
-      await Promise.all([load(), loadIndex(), loadDesign()]);
-      if (view().design && !shown) route();
+      await Promise.all([load(), loadIndex(), loadDesign(), followSharing()]);
+      if (view().design && !shown && !leaving) route();
     }
   } catch (e) {
     if (e.status === 401) signedOut();

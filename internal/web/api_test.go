@@ -819,10 +819,10 @@ func TestMetrics(t *testing.T) {
 	r := f.request("GET", "/metrics", "")
 	w := &recorder{header: http.Header{}}
 	f.Metrics().ServeHTTP(w, r)
-	assert.Contains(t, w.body.String(), "freecad_librarian_designs 2\n")
-	assert.Contains(t, w.body.String(), `freecad_librarian_versions{conversion="ready"} 2`)
-	assert.Contains(t, w.body.String(), `freecad_librarian_versions{conversion="failed"} 2`)
-	assert.Contains(t, w.body.String(), `freecad_librarian_versions{conversion="waiting"} 0`)
+	assert.Contains(t, w.body.String(), "librarian_designs 2\n")
+	assert.Contains(t, w.body.String(), `librarian_versions{conversion="ready"} 2`)
+	assert.Contains(t, w.body.String(), `librarian_versions{conversion="failed"} 2`)
+	assert.Contains(t, w.body.String(), `librarian_versions{conversion="waiting"} 0`)
 	assert.NotContains(t, w.body.String(), "Jar")
 	assert.Equal(t, 404, f.as(f.ann, "GET", "/metrics", "").StatusCode)
 }
@@ -840,7 +840,7 @@ func TestMetricsWithASlowReader(t *testing.T) {
 	go func() { site.ServeHTTP(w, f.request("GET", "/metrics", "")); close(done) }()
 	select {
 	case <-done:
-		assert.Contains(t, w.body.String(), "freecad_librarian_designs 0\n")
+		assert.Contains(t, w.body.String(), "librarian_designs 0\n")
 		assert.NotZero(t, w.deadlines, "such a reader has only so long")
 	case <-time.After(10 * time.Second):
 		assert.Fail(t, "it waits for the other reader")

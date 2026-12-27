@@ -65,7 +65,7 @@ func TestServe(t *testing.T) {
 	assert.Equal(t, 404, status)
 	status, text := get(t, "http://"+metrics+"/metrics")
 	assert.Equal(t, 200, status)
-	assert.Contains(t, text, "freecad_librarian_designs")
+	assert.Contains(t, text, "librarian_designs")
 	status, _ = get(t, "http://"+metrics+"/api/v1/me")
 	assert.Equal(t, 404, status)
 

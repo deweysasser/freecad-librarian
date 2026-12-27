@@ -2,12 +2,13 @@
 // playwright-core in a folder outside this repo, as nothing of npm belongs in it:
 //
 //   npm install --ignore-scripts --prefix /some/folder playwright-core
-//   go build -o /some/folder/server .
-//   PLAYWRIGHT=/some/folder/node_modules/playwright-core SERVER=/some/folder/server node --test internal/web/static/page.spec.js
+//   make test-page PLAYWRIGHT=/some/folder/node_modules/playwright-core
+//
+// That builds the server and tells this file where it is, in SERVER.
 //
 // The server runs this file too, with "--convert", as its converter.
 'use strict';
-const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), net = require('node:net');
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), net = require('node:net'), zlib = require('node:zlib');
 
 // convert answers requests as internal/convert describes. A "design" here is a text: "box 10 20 30", or BAD, or SKETCH.
 function convert() {
@@ -34,6 +35,25 @@ function convert() {
       else frame({id: request.id, reason: text.includes('SKETCH') ? 'empty' : 'failed', detail: text.includes('SKETCH') ? '' : 'Said by FreeCAD <b>'}, Buffer.alloc(0));
     }
   });
+}
+
+// design is a FreeCAD file, as far as this program and the converter above read it: a zip with links to other files.
+function design(text, ...links) {
+  const name = Buffer.from('Document.xml');
+  const body = Buffer.from(`<Document><!-- ${text} -->${links.map(l => `<XLink file="${l}" name="Body"/>`).join('')}</Document>`);
+  const common = Buffer.alloc(26); // from the version needed to the length of the extra field
+  common.writeUInt16LE(20);
+  common.writeUInt32LE(zlib.crc32(body), 10);
+  common.writeUInt32LE(body.length, 14);
+  common.writeUInt32LE(body.length, 18);
+  common.writeUInt16LE(name.length, 22);
+  const local = Buffer.concat([Buffer.from('PK\x03\x04'), common, name, body]);
+  const central = Buffer.concat([Buffer.from('PK\x01\x02\x14\0'), common, Buffer.alloc(14), name]), end = Buffer.alloc(18);
+  end.writeUInt16LE(1, 4);
+  end.writeUInt16LE(1, 6);
+  end.writeUInt32LE(central.length, 8);
+  end.writeUInt32LE(local.length, 12);
+  return Buffer.concat([local, central, Buffer.from('PK\x05\x06'), end]);
 }
 
 function box(size) {
@@ -92,7 +112,7 @@ function tests() {
     await page.locator('.c', {has: page.getByText(name, {exact: true})}).click();
     await page.locator('#d-versions .v').first().waitFor();
   };
-  const sees = (selector, text) => page.locator(selector, {hasText: text}).first().waitFor({timeout: 10_000});
+  const sees = (selector, text, seconds = 10) => page.locator(selector, {hasText: text}).first().waitFor({timeout: 1000 * seconds});
   const choose = (...files) => page.setInputFiles('#u-files', files.map(([name, text]) => ({name, mimeType: '', buffer: Buffer.from(text)})));
   // As when the session has ended.
   const endSession = () => page.route('**/api/v1/**', r => r.fulfill({status: 401, contentType: 'application/json', body: '{"error":"signed_out","message":"Sign in again, or check the token."}'}));
@@ -435,6 +455,105 @@ function tests() {
     await again();
     await until(() => asked.length === 2, 5);
     assert.deepEqual(asked, [wanted, wanted]);
+  });
+
+  // hold lets requests wait until its result is called.
+  const hold = async (url, method) => {
+    let go, asked = 0;
+    const held = new Promise(ok => { go = ok; });
+    await page.route(url, async r => {
+      if (method && r.request().method() !== method) return r.fallback();
+      asked++;
+      await held;
+      await r.continue().catch(() => {}); // given up by now
+    });
+    return Object.assign(go, {asked: () => asked});
+  };
+  const jump = async id => page.evaluate(id => { history.pushState({}, '', '/?design=' + id); dispatchEvent(new PopStateEvent('popstate')); }, id);
+  const unshare = async name => fetch(`${base}/api/v1/designs/${await idOf(name)}/tags/public`, {method: 'DELETE'});
+  const confirmShare = () => page.locator('#s-yes').click();
+
+  test('sharing says what else it lets others see', async () => {
+    put('ann/desk/Desk v1.FCStd', design('box 9 9 9', 'parts/Leg.FCStd', 'parts/Lost.FCStd'));
+    put('ann/desk/parts/Leg.FCStd', design('box 2 2 9'));
+    await until(() => idOf('Leg'));
+    await open('Desk');
+    await askToShare();
+    const text = await page.textContent('#s-list');
+    for (const part of ['this file:', 'desk/Desk v1.FCStd', 'this linked part in the 3D view, even if private', 'desk/parts/Leg.FCStd', 'missing now. If they turn up',
+      'desk/parts/Lost.FCStd', 'contains the paths of its linked parts']) assert.ok(text.includes(part), part);
+    assert.ok(!text.includes('incomplete'));
+
+    // The open list follows what happens, and says so.
+    put('ann/desk/parts/Leg.FCStd', 'not a zip');
+    put('ann/desk/Desk v1.stl', 'x');
+    await sees('#s-list', 'this list may be incomplete', 20);
+    await sees('#s-list', 'desk/Desk v1.stl');
+    await sees('#s-list', 'This list has just changed.');
+    assert.deepEqual(await areShared(), []);
+    put('ann/desk/parts/Leg.FCStd', design('box 2 2 9'));
+    await until(async () => !(await page.textContent('#s-list')).includes('incomplete'));
+    await page.getByRole('button', {name: 'Don’t share'}).click();
+  });
+
+  test('nothing is shared that was not in the list', async () => {
+    await open('Desk');
+    await askToShare();
+    let first = true;
+    await page.route('**/tags/public', async r => {
+      if (first) { // it turns up while the request is under way
+        first = false;
+        put('ann/desk/Desk v2.FCStd', design('box 9 9 9'));
+        await until(async () => (await api('designs/' + await idOf('Desk'))).versions.length === 2);
+      }
+      await r.continue();
+    });
+    await confirmShare();
+    await sees('#s-list', 'desk/Desk v2.FCStd');
+    await sees('#s-list', 'This list has just changed.');
+    assert.deepEqual(await areShared(), []);
+    await confirmShare();
+    await sees('#note', '“Desk” is shared now');
+    assert.deepEqual(await areShared(), ['Desk']);
+    await unshare('Desk');
+  });
+
+  test('while it is being shared, nothing can be taken back', async () => {
+    await open('Hook');
+    await askToShare();
+    const go = await hold('**/tags/public', 'PUT');
+    await confirmShare();
+    await sees('#s-yes', 'Sharing…');
+    assert.ok(await page.isDisabled('#s-yes') && await page.isDisabled('#s-no'));
+    await page.keyboard.press('Escape');
+    await page.mouse.click(3, 3);
+    assert.equal(await page.locator('#sharing[open]').count(), 1);
+    // Another design's dialog is open when the answer comes.
+    await jump(await idOf('Ladle'));
+    await sees('#d-name', 'Ladle');
+    await page.locator('#d-versions .v').first().waitFor();
+    await askToShare();
+    await sees('#s-title', 'Ladle');
+    assert.ok(await page.isEnabled('#s-yes') && await page.isEnabled('#s-no'));
+    go();
+    await sees('#note', '“Hook” is shared now');
+    assert.equal(await page.locator('#sharing[open]').count(), 1);
+    assert.deepEqual(await areShared(), ['Hook']);
+    await unshare('Hook');
+  });
+
+  test('a share that fails says so', async () => {
+    await open('Hook');
+    await askToShare();
+    await page.route('**/tags/public', r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"internal","message":"The disk is full."}'}));
+    await confirmShare();
+    await sees('#note', '“Hook” was not shared. The disk is full.');
+    assert.ok(await page.isEnabled('#s-yes') && await page.isEnabled('#s-no'));
+    await page.unroute('**/tags/public');
+    await page.route('**/tags/public', r => r.abort());
+    await confirmShare();
+    await sees('#note', 'may be shared now');
+    assert.deepEqual(await areShared(), []);
   });
 
   // The last, as the server starts again for somebody else.

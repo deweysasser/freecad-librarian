@@ -166,6 +166,11 @@ func (q *Queue) save(j job, o outcome, compressed, drawn []byte) {
 		q.settle(j.item, outcome{Status: Waiting, Reason: unsaved}, false)
 		return
 	}
+	if o.Status == Failed {
+		q.mu.Lock()
+		q.failures.Designs++
+		q.mu.Unlock()
+	}
 	q.settle(j.item, o, false)
 }
 
