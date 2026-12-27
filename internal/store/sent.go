@@ -25,10 +25,18 @@ type Sent struct {
 	Time    time.Time
 }
 
-// AddSent remembers a file that has surely arrived. It is an error if there is one with that ID already: see HasSent.
+// AddSent remembers a file that has surely arrived. If there is one with that ID but other content, Bambuddy has purged
+// that file and used its ID again, so it is forgotten. It is an error if there is one with the same content: see HasSent.
 func (s *Store) AddSent(ctx context.Context, f Sent) error {
-	return one(s.db.ExecContext(ctx, `INSERT INTO sent (account, server, id, design, file, name, folder, size, sha256, user, time)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, f.Account, f.Server, f.ID, f.Design, f.File, f.Name, f.Folder, f.Size, f.SHA256, f.User, f.Time.UnixNano()))
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sent WHERE account = ? AND server = ? AND id = ? AND (size <> ? OR sha256 <> ?)`,
+			f.Account, f.Server, f.ID, f.Size, f.SHA256); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO sent (account, server, id, design, file, name, folder, size, sha256, user, time)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, f.Account, f.Server, f.ID, f.Design, f.File, f.Name, f.Folder, f.Size, f.SHA256, f.User, f.Time.UnixNano())
+		return err
+	})
 }
 
 // SentOf lists what an account has sent of a design to a server, the last one first.
@@ -43,9 +51,10 @@ func (s *Store) SentOf(ctx context.Context, account, server, design string) ([]S
 	})
 }
 
-// HasSent tells whether a file with that ID is remembered already, of any design.
-func (s *Store) HasSent(ctx context.Context, account, server string, id int) (has bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sent WHERE account = ? AND server = ? AND id = ?)`, account, server, id).Scan(&has)
+// HasSent tells whether a file with the account, server, ID and content of f is remembered already, of any design.
+func (s *Store) HasSent(ctx context.Context, f Sent) (has bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sent WHERE account = ? AND server = ? AND id = ? AND size = ? AND sha256 = ?)`,
+		f.Account, f.Server, f.ID, f.Size, f.SHA256).Scan(&has)
 	return has, err
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -406,7 +407,7 @@ func TestArrivalIsConfirmed(t *testing.T) {
 		x := f.delivers(f.ann, files["v2"], old...)
 		assert.NotEmpty(t, x.Unconfirmed, c.answer)
 		assert.Equal(t, []string{kept, kept}, states(x))
-		assert.Equal(t, notConfirmed, x.Removals[0].Reason)
+		assert.Equal(t, []outcome{{2, "Hook v1.3mf", kept, notConfirmed}, {1, "Hook v1.3mf", kept, notConfirmed}}, x.Removals)
 		same(c.answer)
 		x = f.delivers(f.ann, files["v2"])
 		assert.NotEmpty(t, x.Unconfirmed, "without ticks: %s", c.answer)
@@ -452,6 +453,32 @@ func TestArrivalIsConfirmed(t *testing.T) {
 	x := f.delivers(f.ann, files["v2"], old...)
 	assert.Empty(t, x.Unconfirmed)
 	assert.Equal(t, []string{trashed, trashed}, states(x))
+}
+
+// Bambuddy uses an ID again once its file is purged. The entry of that file gives way to the new one, whatever its design.
+func TestIDThatComesAgain(t *testing.T) {
+	f, files := newSent(t)
+	f.put(f.ann, "Lid v1.FCStd", "lid")
+	f.index(f.ann)
+	f.queue.Note(f.ann.ID)
+	lid := f.design(f.ann, "Lid").Current
+	require.Eventually(t, func() bool { return f.queue.State(lid).Status == "ready" }, 20*time.Second, 5*time.Millisecond)
+	f.delivers(f.ann, files["v1"])
+	c := f.choice(f.ann, lid.ID)
+	x := f.exported(f.ann, lid.ID, strings.Replace(c.of("Body"), "{", `{"to":"bambuddy",`, 1)) // other content than Hook has
+	require.Equal(t, 2, x.BambuddyID)
+	require.Empty(t, x.Unconfirmed)
+
+	delete(f.prints.files, 2)
+	f.prints.uploaded = f.prints.uploaded[:1]
+	old := f.sent(f.ann, files["v2"])
+	require.Len(t, old, 1)
+	x = f.delivers(f.ann, files["v2"], old...)
+	assert.Equal(t, 2, x.BambuddyID)
+	assert.Empty(t, x.Unconfirmed)
+	assert.Equal(t, []string{trashed}, states(x))
+	assert.Equal(t, []string{"2 v2 same false"}, summary(f.sent(f.ann, files["v2"])))
+	assert.Empty(t, f.sent(f.ann, lid.ID))
 }
 
 // If Bambuddy removes one for good, no other is tried.

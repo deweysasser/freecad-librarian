@@ -220,10 +220,10 @@ func (s *Server) confirm(ctx context.Context, x *job, key string, id int) (user 
 	f, err := s.bambuddy.File(ctx, key, id)
 	before := false
 	if err == nil {
-		before, err = s.st.HasSent(ctx, x.account, s.bambuddy.Address(), id)
+		before, err = s.st.HasSent(ctx, store.Sent{Account: x.account, Server: s.bambuddy.Address(), ID: id, Size: x.Size, SHA256: x.sha256})
 	}
 	switch {
-	case before: // also with the same content, it is not known to be the new one
+	case before: // it has the right content, but is not the new one
 		reason = "Bambuddy names a file that you had sent before."
 	case errors.Is(err, bambuddy.ErrGone):
 		reason = "Bambuddy has no such file."
@@ -247,18 +247,18 @@ func (s *Server) confirm(ctx context.Context, x *job, key string, id int) (user 
 func (s *Server) afterwards(x *job, key string, id int, folder *int, remove []removal) (unconfirmed string, removals []outcome) {
 	ctx, cancel := outlast(s.life, grace)
 	defer cancel()
-	user, unconfirmed := s.confirm(ctx, x, key, id)
-	if unconfirmed != "" {
-		for _, r := range remove {
-			removals = append(removals, outcome{ID: r.ID, State: kept, Reason: notConfirmed})
-		}
-		return unconfirmed, removals
-	}
 	server := s.bambuddy.Address()
 	before, stop := s.st.SentOf(ctx, x.account, server, x.exported.Design) // stop is why nothing more is tried
 	known := map[int]store.Sent{}
 	for _, was := range before {
 		known[was.ID] = was
+	}
+	user, unconfirmed := s.confirm(ctx, x, key, id)
+	if unconfirmed != "" {
+		for _, r := range remove {
+			removals = append(removals, outcome{ID: r.ID, Name: known[r.ID].Name, State: kept, Reason: notConfirmed})
+		}
+		return unconfirmed, removals
 	}
 	now := store.Sent{Account: x.account, Server: server, ID: id, Design: x.exported.Design, File: path.Base(x.exported.Path), Name: bambuddy.Accepted(x.Name),
 		Size: x.Size, SHA256: x.sha256, User: &user.ID, Time: time.Now()}

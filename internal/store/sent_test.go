@@ -45,13 +45,30 @@ func TestSent(t *testing.T) {
 	require.NoError(t, s.ForgetSent(ctx, ann.ID, "a", 1))
 	has(ann.ID, two)
 	has(bob.ID, theirs)
-	assert.Error(t, s.AddSent(ctx, Sent{Account: ann.ID, Server: "a", ID: 2, Design: "lid"}), "it does not replace another")
+	assert.Error(t, s.AddSent(ctx, Sent{Account: ann.ID, Server: "a", ID: 2, Design: "lid", Size: 10, SHA256: "abc"}), "it does not replace the same")
 	has(ann.ID, two)
-	for id, want := range map[int]bool{1: false, 2: true, 3: true} {
-		got, err := s.HasSent(ctx, ann.ID, "a", id)
+	for _, c := range []struct {
+		id   int
+		size int64
+		sha  string
+		want bool
+	}{{1, 10, "abc", false}, {2, 10, "abc", true}, {3, 10, "abc", true}, {2, 11, "abc", false}, {2, 10, "abd", false}} {
+		got, err := s.HasSent(ctx, Sent{Account: ann.ID, Server: "a", ID: c.id, Size: c.size, SHA256: c.sha})
 		require.NoError(t, err)
-		assert.Equal(t, want, got, id)
+		assert.Equal(t, c.want, got, c)
 	}
+	// With other content the old one is gone, but only this account's and only if the new one can be saved.
+	other := Sent{Account: ann.ID, Server: "a", ID: 2, Design: "none", SHA256: "new", Time: at}
+	assert.Error(t, s.AddSent(ctx, other))
+	has(ann.ID, two)
+	other.Design, other.ID = "lid", 1
+	require.NoError(t, s.AddSent(ctx, other))
+	other.ID = 2
+	require.NoError(t, s.AddSent(ctx, other))
+	got, err := s.SentOf(ctx, ann.ID, "a", "hook")
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	has(bob.ID, theirs)
 
 	older := func(account string) bool {
 		on, err := s.RemoveOlder(ctx, account)
