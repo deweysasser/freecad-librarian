@@ -539,7 +539,8 @@ func (s *Server) bambuddyKey(ctx context.Context, account string) (string, error
 	return key, err
 }
 
-// aboutBambuddy says whether a person can send to Bambuddy. Of their key it tells only that there is one.
+// aboutBambuddy says whether a person can send to Bambuddy. Of their key it tells only that there is one,
+// and of their default folder what was saved: it may be gone from Bambuddy.
 func (s *Server) aboutBambuddy(w http.ResponseWriter, r *http.Request) {
 	problem := ""
 	_, err := s.bambuddyKey(r.Context(), askOf(r).who.Account.ID)
@@ -549,7 +550,12 @@ func (s *Server) aboutBambuddy(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	reply(w, http.StatusOK, map[string]any{"on": problem == "", "problem": problem, "key": err == nil})
+	folder, failure := s.st.BambuddyFolder(r.Context(), askOf(r).who.Account.ID)
+	if failure != nil {
+		s.fail(w, r, failure)
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{"on": problem == "", "problem": problem, "key": err == nil, "folder": folder})
 }
 
 func (s *Server) bambuddyFolders(w http.ResponseWriter, r *http.Request) {
@@ -609,6 +615,38 @@ func (s *Server) saveBambuddyKey(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteBambuddyKey(w http.ResponseWriter, r *http.Request) {
 	if err := s.st.DeleteBambuddyKey(r.Context(), askOf(r).who.Account.ID); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// maxFolderPath is more than a folder's path in Bambuddy should ever have, in bytes.
+const maxFolderPath = 10_000
+
+// saveBambuddyFolder saves the folder that the page chooses at first. It does not ask Bambuddy for it, as
+// the page has just done so, and does again before each use.
+func (s *Server) saveBambuddyFolder(w http.ResponseWriter, r *http.Request) {
+	var in store.Folder
+	err := decode(r, &in)
+	if err == nil && (in.ID < 1 || in.Path == "" || len(in.Path) > maxFolderPath) {
+		err = store.ErrBadQuery
+	}
+	if err == nil {
+		err = s.bambuddyOff()
+	}
+	if err == nil {
+		err = s.st.SetBambuddyFolder(r.Context(), askOf(r).who.Account.ID, in)
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) deleteBambuddyFolder(w http.ResponseWriter, r *http.Request) {
+	if err := s.st.DeleteBambuddyFolder(r.Context(), askOf(r).who.Account.ID); err != nil {
 		s.fail(w, r, err)
 		return
 	}

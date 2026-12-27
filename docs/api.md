@@ -12,7 +12,7 @@ they are. They expect two variables:
 
 A token either only reads, or reads and writes. Uploads, tags and 3MF files need one that writes. It stops working
 when it expires or is deleted, when the account is disabled, and when its owner has not signed in for 90 days.
-Tokens can't make tokens, or touch the owner's key for Bambuddy.
+Tokens can't make tokens, or touch the owner's key and default folder for Bambuddy.
 
 ```sh
 # With the token in a file descriptor, other users of this machine don't see it in the list of processes.

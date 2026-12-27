@@ -91,13 +91,13 @@ function tests() {
   let server, base, browser, page, problems;
 
   // A Bambuddy with one key and two folders. What arrives is in got; hold makes it wait, and broken hangs up after that.
-  const prints = {got: [], hold: null, broken: false};
+  const kitchen = [{id: 7, name: 'Kitchen', children: [{id: 8, name: 'Lids <b>', children: []}]}], prints = {got: [], hold: null, broken: false, folders: kitchen};
   const bambuddy = require('node:http').createServer(async (r, w) => {
     const chunks = [];
     for await (const c of r) chunks.push(c);
     const answer = (status, v) => { w.writeHead(status, {'Content-Type': 'application/json'}); w.end(JSON.stringify(v)); };
     if (r.headers['x-api-key'] !== 'bb_good') return answer(401, {detail: 'no'});
-    if (r.method === 'GET') return answer(200, [{id: 7, name: 'Kitchen', children: [{id: 8, name: 'Lids <b>', children: []}]}]);
+    if (r.method === 'GET') return prints.folders ? answer(200, prints.folders) : answer(500, {});
     prints.got.push({url: r.url, text: Buffer.concat(chunks).toString()});
     await prints.hold;
     if (prints.broken) return r.socket.destroy();
@@ -1038,6 +1038,106 @@ function tests() {
     await dropKey();
   });
 
+  test('the default folder is chosen at first, and never another in its place', async () => {
+    await setKey('bb_good');
+    const inAccount = () => page.getByLabel('Default folder'), inExport = () => page.getByLabel('Folder in Bambuddy'), wait = async select => until(() => select().isEnabled(), 10);
+    const chosen = select => select().evaluate(s => s.selectedOptions[0].textContent);
+    const setDefault = async folder => {
+      await page.goto(base);
+      await page.click('#open-account');
+      await wait(inAccount);
+      await inAccount().selectOption(folder);
+      await sees('#a-bambuddy [role=status]', 'The default folder is saved.');
+    };
+    const again = async () => {
+      await open('Mug');
+      await page.getByRole('button', {name: 'Export 3MF'}).click();
+      await page.locator('#export .bodies li').first().waitFor();
+      await wait(inExport);
+    };
+    const send = async () => {
+      prints.got = [];
+      await sendIt().click();
+      await sees('#e-body [role=status]', 'is in Bambuddy now');
+      return prints.got.map(g => g.url.split('?')[1] ?? '');
+    };
+    await makeable('Mug', 'box 3 3 3 bodies Cup');
+    await wait(inExport);
+    assert.equal(await chosen(inExport), '(no folder)');
+    await setDefault('Kitchen/Lids <b>');
+    await again();
+    assert.equal(await chosen(inExport), 'Kitchen/Lids <b>');
+    assert.deepEqual(await send(), ['folder_id=8']);
+
+    // Another choice is for one file.
+    await inExport().selectOption('Kitchen');
+    assert.deepEqual(await send(), ['folder_id=7']);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', {name: 'Export 3MF'}).click();
+    await wait(inExport);
+    assert.equal(await chosen(inExport), 'Kitchen/Lids <b>');
+
+    // It is the same folder with another name, also after a new start and without the key meanwhile.
+    prints.folders = [{id: 8, name: 'Covers', children: []}, {id: 9, name: 'Lids <b>', children: []}];
+    await dropKey();
+    await setKey('bb_good');
+    await stop();
+    await start('ann');
+    await until(async () => (await api('designs/' + await idOf('Mug'))).current.conversion.status === 'ready');
+    await again();
+    assert.equal(await chosen(inExport), 'Covers');
+
+    // Without an answer about folders it is still the one, and stays saved.
+    prints.folders = null;
+    await again();
+    await sees('#e-body', 'The folders can’t be shown.');
+    assert.equal(await chosen(inExport), 'Kitchen/Lids <b>');
+    assert.deepEqual(await send(), ['folder_id=8']);
+    await page.goto(base);
+    await page.click('#open-account');
+    await sees('#a-bambuddy', 'The folders can’t be shown.');
+    assert.equal(await chosen(inAccount), 'Kitchen/Lids <b>');
+    assert.equal(await inAccount().isDisabled(), true);
+
+    // It is gone, or can't be written to: the person has to choose.
+    for (const folders of [[{id: 9, name: 'Other', children: []}], [{id: 8, name: 'Lids <b>', can_write: false, children: []}, {id: 9, name: 'Other', children: []}]]) {
+      prints.folders = folders;
+      await again();
+      await sees('#e-body', 'Your default folder “Kitchen/Lids <b>” is no longer there, or you can’t add files to it.');
+      assert.equal(await sendIt().isDisabled(), true);
+      assert.equal(await download().isEnabled(), true);
+      await inExport().selectOption('(no folder)');
+      assert.deepEqual(await send(), ['']);
+      await inExport().selectOption('Other');
+      assert.deepEqual(await send(), ['folder_id=9']);
+    }
+    // It goes while the window is open.
+    prints.folders = kitchen;
+    await again();
+    await page.route('**/jobs/*', r => r.fulfill({json: {state: 'failed', error: 'bambuddy_folder', message: 'Bambuddy does not have this folder any more'}}));
+    prints.folders = [];
+    await sendIt().click();
+    await sees('#e-body', 'was not sent. Bambuddy does not have this folder any more.');
+    await sees('#e-body', 'Your default folder “Kitchen/Lids <b>” is no longer there');
+    assert.equal(await sendIt().isDisabled(), true);
+    await page.unroute('**/jobs/*');
+
+    // In the account it can be chosen anew, or not be saved.
+    await page.goto(base);
+    await page.click('#open-account');
+    await sees('#a-bambuddy', 'Your default folder “Kitchen/Lids <b>” is no longer there');
+    prints.folders = kitchen;
+    await setDefault('Kitchen');
+    await page.route('**/bambuddy/folder', r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"internal","message":"The disk is full."}'}));
+    await inAccount().selectOption('(no folder)');
+    await sees('#note', 'The disk is full.');
+    assert.equal(await chosen(inAccount), 'Kitchen');
+    await page.unroute('**/bambuddy/folder');
+    await setDefault('(no folder)');
+    assert.equal((await api('bambuddy')).folder, null);
+    await dropKey();
+  });
+
   test('after an uncertain end it says to look in Bambuddy first', async () => {
     await setKey('bb_good');
     prints.broken = true;
@@ -1114,9 +1214,9 @@ function tests() {
     saving();
     await until(state.asked);
     await page.keyboard.press('Escape');
-    const tried = page.waitForResponse('**/bambuddy/folders');
+    const told = page.waitForResponse('**/api/v1/bambuddy');
     state();
-    await tried;
+    await told;
     await page.waitForTimeout(300); // an error in the page fails this test
     await dropKey();
   });

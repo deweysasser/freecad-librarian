@@ -456,6 +456,10 @@ paths:
                   "on": {type: boolean, description: The server can send to Bambuddy}
                   problem: {type: string, description: "Why not, or empty"}
                   key: {type: boolean, description: The person has saved an API key. Nothing shows the key itself}
+                  folder:
+                    type: [object, "null"]
+                    description: "The person's default folder, or null. The page chooses it at first; a job without `folder` does not use it. It may be gone from Bambuddy, or have another path there: compare the `id` with the folders"
+                    properties: {id: {type: integer}, path: {type: string, description: The path it had when it was saved}}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/bambuddy/folders:
     get:
@@ -487,6 +491,31 @@ paths:
         default: {$ref: "#/components/responses/Error"}
     delete:
       summary: Forget the person's API key for Bambuddy
+      x-error-codes: [browser_only]
+      security: [{session: []}]
+      responses:
+        "204": {description: There is none now}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/bambuddy/folder:
+    put:
+      summary: Save the person's default folder in Bambuddy
+      x-error-codes: [browser_only, bad_query, too_large, incomplete, bambuddy_off]
+      description: It is not looked up. It stays when the API key is deleted.
+      security: [{session: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, path]
+              additionalProperties: false
+              properties: {id: {type: integer, minimum: 1}, path: {type: string, description: "As `/bambuddy/folders` gives it, at most 10,000 bytes"}}
+      responses:
+        "204": {description: Saved}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      summary: Forget the person's default folder in Bambuddy
       x-error-codes: [browser_only]
       security: [{session: []}]
       responses:

@@ -745,7 +745,6 @@ $('s-yes').onclick = doing(async () => {
 // ---- Making a 3MF of a version, to download or for Bambuddy ----
 
 let choosing = null; // what the export dialog is about: a version, its list of bodies, and what is chosen
-let lastFolder = '';
 const jobs = new Map(); // by the version's ID, what is being made of it. It goes on when the dialog closes
 const results = new Map(); // by the version's ID, what came of the last job, for when its dialog is opened again
 
@@ -759,7 +758,7 @@ $('export').addEventListener('close', () => { if (!$('export').open) choosing = 
 // the list of bodies that the person sees.
 function openExport({file, design, mine}) {
   if (shown?.id !== design) return;
-  const x = choosing = {file, mine, list: null, ticked: new Set(), folder: '', folders: null, wait: false, result: results.get(file.id),
+  const x = choosing = {file, mine, list: null, ticked: new Set(), folder: null, picked: null, folders: null, wait: false, result: results.get(file.id),
     bodies: el('div'), targets: el('div'), status: el('div', {role: 'status'})};
   x.download = button('Download', () => startExport(x, 'download'), {className: 'main'});
   x.send = button('Send to Bambuddy', () => startExport(x, 'bambuddy'));
@@ -823,14 +822,27 @@ function drawBodies(x) {
   ].filter(Boolean));
 }
 
-// loadTargets finds out if the person can send to Bambuddy, and which folders are there.
+// foldersFor fills a select with the folders of Bambuddy, and chooses the wanted one, by its ID. It gives the paths by ID
+// as text, if the wanted one is missing, and what went wrong. If Bambuddy can't be asked, the wanted one is there as saved.
+async function foldersFor(select, wanted) {
+  let folders, problem = null;
+  try { ({folders} = await get('bambuddy/folders')); } catch (e) { problem = e; folders = wanted ? [wanted] : []; }
+  const paths = new Map([['', ''], ...folders.map(f => [String(f.id), f.path])]), id = String(wanted?.id ?? ''), missing = !paths.has(id);
+  select.replaceChildren(...missing ? [el('option', {value: 'missing', disabled: true}, 'Choose a folder')] : [],
+    ...[...paths].map(([value, path]) => el('option', {value}, value ? visible(path) : '(no folder)')));
+  select.value = missing ? 'missing' : id;
+  return {paths, missing, problem};
+}
+
+// loadTargets finds out if the person can send to Bambuddy, and which folders are there. The default folder is chosen
+// at first. If that is gone, the person has to choose, so that nothing goes elsewhere unnoticed.
 async function loadTargets(x) {
   const turn = x.asked = (x.asked || 0) + 1, current = () => x === choosing && turn === x.asked;
   x.folders = null;
   drawJob(x);
   const again = () => button('Try again', () => loadTargets(x));
   try {
-    const {on, key} = await get('bambuddy');
+    const {on, key, folder} = await get('bambuddy');
     if (!current()) return;
     x.send.hidden = !on || !key;
     if (!on) { x.targets.replaceChildren(); return; }
@@ -840,16 +852,20 @@ async function loadTargets(x) {
     }
     const select = el('select', {disabled: true}, el('option', {value: ''}, 'Loading…'));
     x.targets.replaceChildren(el('p', {}, el('label', {}, 'Folder in Bambuddy ', select)), el('p', {className: 'd'}, 'If you send the same file again, Bambuddy keeps both copies.'));
-    let folders = [], problem = '';
-    try { ({folders} = await get('bambuddy/folders')); } catch (e) { problem = e; }
+    const wanted = x.picked || folder, {paths, missing, problem} = await foldersFor(select, wanted);
     if (!current()) return;
-    select.replaceChildren(el('option', {value: ''}, '(no folder)'), ...folders.map(f => el('option', {value: f.id}, visible(f.path))));
-    const names = new Map(folders.map(f => [String(f.id), f.path]));
-    x.folder = names.has(lastFolder) ? lastFolder : '';
-    select.value = x.folder;
-    select.onchange = () => { x.folder = lastFolder = select.value; };
+    x.folder = missing ? null : select.value;
+    select.onchange = () => {
+      x.folder = select.value;
+      x.picked = {id: x.folder, path: paths.get(x.folder)}; // for this file only
+      drawJob(x);
+    };
+    if (missing) {
+      x.targets.append(el('p', {className: 'w', role: 'status'}, x.picked ? 'The folder “' : 'Your default folder “', named(wanted.path),
+        '” is no longer there, or you can’t add files to it. Choose where to send this file.'));
+    }
     if (problem) x.targets.append(el('p', {className: 'w'}, 'The folders can’t be shown. ', problem.message, ' ', keyRefused(problem) ? changeKey() : again()));
-    x.folders = names;
+    x.folders = paths;
   } catch (e) {
     if (!current()) return;
     x.targets.replaceChildren(el('p', {className: 'w'}, e.message, ' ', e.status === 401 ? signInAgain() : again()));
@@ -863,7 +879,7 @@ const changeKey = () => button('Change your API key', () => $('open-account').cl
 function drawJob(x) {
   const job = jobs.get(x.file.id), ready = x.list && !x.wait && !job && x.ticked.size > 0;
   x.download.disabled = !ready;
-  x.send.disabled = !ready || !x.folders;
+  x.send.disabled = !ready || !x.folders || x.folder === null;
   for (const c of x.bodies.querySelectorAll('input, button')) c.disabled = !!job; // what is being made is as chosen before
   for (const c of x.targets.querySelectorAll('select')) c.disabled = !!job || !x.folders;
   const none = x.list && !job && !x.ticked.size;
@@ -882,9 +898,9 @@ const lookFirst = 'It may have arrived in Bambuddy all the same, so look there b
 // about something else by then.
 async function startExport(x, to) {
   const {file, list} = x, push = to === 'bambuddy';
-  if (x !== choosing || !list || x.wait || !x.ticked.size || jobs.has(file.id) || push && !x.folders) return;
+  if (x !== choosing || !list || x.wait || !x.ticked.size || jobs.has(file.id) || push && (!x.folders || x.folder === null)) return;
   const wanted = {to, bodies: [...x.ticked], bodies_id: list.bodies_id}, folder = push && x.folders.get(x.folder);
-  if (folder !== undefined && push) wanted.folder = Number(x.folder);
+  if (push && x.folder) wanted.folder = Number(x.folder);
   const say = text => {
     jobs.set(file.id, {text});
     if (choosing?.file.id === file.id) drawJob(choosing);
@@ -1074,13 +1090,14 @@ $('account').addEventListener('close', () => { // a secret must not stay
   if (choosing) loadTargets(choosing);
 });
 
-// loadKey shows whether there is a Bambuddy key. The server never tells the key itself.
+// loadKey shows whether there is a Bambuddy key, and with one the default folder. The server never tells the key itself.
+// It gives the line for what is told, and why the folders can't be had, or nothing if this is out of date.
 let keyTurn = 0;
 async function loadKey(...told) {
-  const turn = ++keyTurn, {on, problem, key} = await get('bambuddy');
+  const turn = ++keyTurn, {on, problem, key, folder} = await get('bambuddy'), status = el('p', {role: 'status'}, ...told);
   if (turn !== keyTurn) return;
   if (!on) { $('a-bambuddy').replaceChildren(el('p', {className: 'd'}, sentence(problem))); return; }
-  const field = el('input', {type: 'password', maxLength: 200, required: true, autocomplete: 'off'}), save = el('button', {}, key ? 'Replace the key' : 'Save the key');
+  const field = el('input', {type: 'password', maxLength: 200, required: true, autocomplete: 'off'}), folders = el('div'), save = el('button', {}, key ? 'Replace the key' : 'Save the key');
   const remove = key && button('Delete the key', doing(async () => {
     if (!confirm('Delete your Bambuddy key here? In Bambuddy it stays valid until you delete it there.')) return;
     await api('bambuddy/key', {method: 'DELETE'});
@@ -1096,13 +1113,40 @@ async function loadKey(...told) {
         save.disabled = true;
         try { await api('bambuddy/key', {method: 'PUT', body: JSON.stringify({key: field.value})}); } finally { save.disabled = false; }
         field.value = '';
-        await loadKey('The key is saved. Trying it…');
-        const tried = keyTurn, answer = await get('bambuddy/folders').then(() => 'The key is saved, and Bambuddy accepts it.', e => 'The key is saved, but could not be tried. ' + e.message);
-        const status = $('a-bambuddy').querySelector('[role=status]'); // gone if the dialog was closed meanwhile
-        if (tried === keyTurn && status) status.textContent = answer;
+        const tried = await loadKey('The key is saved. Trying it…');
+        if (tried) tried.status.textContent = tried.problem ? 'The key is saved, but could not be tried. ' + tried.problem.message : 'The key is saved, and Bambuddy accepts it.';
       })();
     }}, el('label', {}, 'API key ', field), save, remove),
-    el('p', {role: 'status'}, ...told));
+    folders, status);
+  if (!key) return;
+  const select = el('select', {disabled: true}, el('option', {}, 'Loading…'));
+  folders.append(el('p', {}, el('label', {}, 'Default folder ', select)), el('p', {className: 'd'}, 'It is chosen at first when you send a file. You can choose another for each file.'));
+  const found = await foldersFor(select, folder);
+  if (turn !== keyTurn) return;
+  if (found.problem) {
+    folders.append(el('p', {className: 'w'}, 'The folders can’t be shown. ', found.problem.message, ' ', keyRefused(found.problem) ? '' : button('Try again', doing(() => loadKey()))));
+    return {status, problem: found.problem};
+  }
+  if (found.missing) folders.append(el('p', {className: 'w'}, 'Your default folder “', named(folder.path), '” is no longer there, or you can’t add files to it.'));
+  select.disabled = false;
+  let saved = select.value;
+  select.onchange = doing(async () => {
+    const id = select.value;
+    select.disabled = true; // one after the other
+    status.textContent = '';
+    try {
+      await api('bambuddy/folder', id ? {method: 'PUT', body: JSON.stringify({id: Number(id), path: found.paths.get(id)})} : {method: 'DELETE'});
+      saved = id;
+      status.textContent = 'The default folder is saved.';
+      folders.querySelector('.w')?.remove();
+      if (choosing && !$('account').open) loadTargets(choosing); // it was closed before this was saved
+    } finally {
+      select.value = saved;
+      select.disabled = false;
+      if (document.activeElement === document.body) select.focus();
+    }
+  });
+  return {status};
 }
 
 async function loadTokens() {

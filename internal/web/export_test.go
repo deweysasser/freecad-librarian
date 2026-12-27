@@ -431,6 +431,33 @@ func TestStopDuringAnExport(t *testing.T) {
 	assert.Empty(t, f.kept())
 }
 
+func TestDefaultFolder(t *testing.T) {
+	f, _ := newExports(t)
+	folder := func(p *person) string {
+		var a struct{ Folder json.RawMessage }
+		f.as(p, "GET", "/api/v1/bambuddy", "").json(t, 200, &a)
+		return string(a.Folder)
+	}
+	const target = "/api/v1/bambuddy/folder"
+	assert.Equal(t, "null", folder(f.bob))
+	for _, bad := range []string{``, `{}`, `null`, `{"id":7}`, `{"id":0,"path":"x"}`, `{"id":-7,"path":"x"}`, `{"id":7,"path":""}`, `{"id":"7","path":"x"}`, `{"id":7,"path":"x","y":1}`,
+		`{"id":7,"path":"` + strings.Repeat("x", maxFolderPath+1) + `"}`} {
+		assert.Equal(t, "bad_query", f.as(f.bob, "PUT", target, bad).code(), "%.40s", bad)
+	}
+	assert.Equal(t, "null", folder(f.bob))
+	for _, path := range []string{"Lids", "Kitchen/Lids <b>"} {
+		require.Equal(t, 204, f.as(f.bob, "PUT", target, `{"id":7,"path":"`+path+`"}`).StatusCode)
+	}
+	assert.JSONEq(t, `{"id":7,"path":"Kitchen/Lids <b>"}`, folder(f.bob))
+	assert.Equal(t, "null", folder(f.ann))
+	assert.Equal(t, 204, f.as(f.bob, "DELETE", "/api/v1/bambuddy/key", "").StatusCode)
+	assert.NotEqual(t, "null", folder(f.bob), "it stays without a key")
+	assert.Equal(t, 204, f.as(f.bob, "DELETE", target, "").StatusCode)
+	assert.Equal(t, "null", folder(f.bob))
+	f.bambuddy = nil
+	assert.Equal(t, "bambuddy_off", f.as(f.bob, "PUT", target, `{"id":7,"path":"Lids"}`).code())
+}
+
 func TestBambuddy(t *testing.T) {
 	f, hook := newExports(t)
 	about := func(p *person) (a struct {

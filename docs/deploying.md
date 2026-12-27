@@ -338,7 +338,7 @@ The log has one JSON object per line, with IDs and no names, paths, search words
 | | |
 |---|---|
 | The library | The designs themselves. Back it up as you would without this server. |
-| `librarian.db` | Accounts, tags, what is shared, tokens (as hashes) and Bambuddy keys (encrypted). Nothing can make it again. |
+| `librarian.db` | Accounts, tags, what is shared, tokens (as hashes) Bambuddy keys (encrypted) and default folders. Nothing can make it again. |
 | `replaced/` | Files that uploads have replaced, for 30 days. It has no size limit, so watch the disk. |
 | `accounts.yaml`, `server.env` | The settings. Keep `LIBRARIAN_KEY` apart from the database, as together they give the Bambuddy keys away. |
 | `cache/`, `exports/`, `lock` | Leave out. The cache is made again, at the cost of converting everything. Exports live for an hour. |

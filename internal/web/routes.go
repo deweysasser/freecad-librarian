@@ -86,6 +86,8 @@ func (s *Server) routes() []Route {
 		{"GET /api/v1/bambuddy/folders", SignedIn, s.bambuddyFolders},
 		{"PUT /api/v1/bambuddy/key", BrowserOnly, s.saveBambuddyKey},
 		{"DELETE /api/v1/bambuddy/key", BrowserOnly, s.deleteBambuddyKey},
+		{"PUT /api/v1/bambuddy/folder", BrowserOnly, s.saveBambuddyFolder},
+		{"DELETE /api/v1/bambuddy/folder", BrowserOnly, s.deleteBambuddyFolder},
 
 		{"GET /api/v1/replaced", SignedIn, s.replaced},
 		{"GET /api/v1/replaced/{id}", SignedIn, s.limited(s.downloadReplaced)},
