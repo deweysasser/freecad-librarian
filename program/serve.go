@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/deweysasser/freecad-librarian/internal/auth"
+	"github.com/deweysasser/freecad-librarian/internal/bambuddy"
 	"github.com/deweysasser/freecad-librarian/internal/convert"
 	"github.com/deweysasser/freecad-librarian/internal/library"
 	"github.com/deweysasser/freecad-librarian/internal/store"
@@ -34,6 +35,8 @@ type Serve struct {
 	Converter     string   `env:"FCL_CONVERTER" default:"/run/freecad-convert.sock" help:"Unix socket that starts a converter for each connection, or 'exec:' and a command that runs one, split at spaces. A podman run needs --log-driver=none -a stdin -a stdout, or every result is copied to the journal"`
 	MetricsListen string   `env:"FCL_METRICS_LISTEN" help:"Address for /metrics, for Prometheus. It asks nobody to sign in. Without this there are no metrics"`
 
+	BambuddyURL string `name:"bambuddy-url" env:"FCL_BAMBUDDY_URL" help:"Address of the Bambuddy that people can send 3MF files to. It also needs LIBRARIAN_KEY in the environment, 32 bytes in base64, to protect their Bambuddy keys in the database"`
+
 	AuthSettings
 }
 
@@ -48,6 +51,10 @@ func (s *Serve) Run(ctx context.Context) error {
 	}
 	listen := string(s.Listen)
 	settings, err := s.Config(listen, string(s.Library))
+	if err != nil {
+		return err
+	}
+	to, err := s.export()
 	if err != nil {
 		return err
 	}
@@ -71,7 +78,10 @@ func (s *Serve) Run(ctx context.Context) error {
 	lib := library.New(string(s.Library), st, log.Logger)
 	lib.ReplacedDir = filepath.Join(string(s.Data), "replaced")
 	queue := work.New(&convert.Client{Dial: dial}, lib, st, filepath.Join(string(s.Data), "cache"))
-	server := web.New(ctx, signedIn, st, lib, queue, log.Logger)
+	server, err := web.New(ctx, signedIn, st, lib, queue, to, log.Logger)
+	if err != nil {
+		return err
+	}
 
 	// All addresses are taken before anything starts.
 	sites := map[string]http.Handler{listen: server.Handler()}
@@ -142,12 +152,33 @@ func (s *Serve) Run(ctx context.Context) error {
 	}
 	running.Wait()
 	busy.Lock() // an upload that broke off has removed its part by then
+	server.Wait()
 	select {
 	case err := <-failed:
 		return err
 	default:
 		return nil
 	}
+}
+
+// export reads the settings for 3MF files and Bambuddy. LIBRARIAN_KEY is no flag, so that no help or
+// error can show it.
+func (s *Serve) export() (web.Export, error) {
+	to := web.Export{Dir: filepath.Join(string(s.Data), "exports")}
+	var err error
+	if at := given(s.BambuddyURL); at != "" {
+		if to.Bambuddy, err = bambuddy.Parse(at); err != nil {
+			return to, fmt.Errorf("--bambuddy-url: %w", err)
+		}
+	}
+	if key := given(os.Getenv("LIBRARIAN_KEY")); key != "" {
+		if to.Keys, err = store.NewSealer(key); err != nil {
+			return to, fmt.Errorf("LIBRARIAN_KEY: %w", err)
+		}
+	} else if to.Bambuddy != nil {
+		log.Warn().Msg("Nobody can send to Bambuddy, as LIBRARIAN_KEY is not set")
+	}
+	return to, nil
 }
 
 // dialer reads --converter.

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/deweysasser/freecad-librarian/internal/auth"
+	"github.com/deweysasser/freecad-librarian/internal/bambuddy"
 	"github.com/deweysasser/freecad-librarian/internal/convert"
 	"github.com/deweysasser/freecad-librarian/internal/library"
 	"github.com/deweysasser/freecad-librarian/internal/store"
@@ -45,6 +47,8 @@ type fixture struct {
 	url      string
 	ann, bob *person
 	log      bytes.Buffer
+	stop     context.CancelFunc
+	prints   prints
 }
 
 // person has every way to come in.
@@ -66,11 +70,25 @@ func newFixture(t *testing.T) *fixture {
 	lib := library.New(f.root, f.st, zerolog.Nop())
 	lib.ReplacedDir = filepath.Join(t.TempDir(), "replaced")
 	queue := work.New(&convert.Client{Dial: fakeConverter}, lib, f.st, filepath.Join(t.TempDir(), "cache"))
-	f.Server = New(t.Context(), a, f.st, lib, queue, log)
+	prints := httptest.NewServer(&f.prints)
+	t.Cleanup(prints.Close)
+	f.prints.keys = map[string]bool{}
+	client, err := bambuddy.Parse(prints.URL)
+	require.NoError(t, err)
+	keys, err := store.NewSealer(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(context.Background())
+	f.stop = stop
+	f.Server, err = New(ctx, a, f.st, lib, queue, Export{Dir: filepath.Join(t.TempDir(), "exports"), Bambuddy: client, Keys: keys}, log)
+	require.NoError(t, err)
 	f.ann, f.bob = f.person("ann"), f.person("bob")
 	s := httptest.NewServer(f.Handler())
-	t.Cleanup(s.Close)
-	t.Cleanup(s.CloseClientConnections)
+	t.Cleanup(func() {
+		stop()
+		s.CloseClientConnections()
+		s.Close()
+		f.Wait()
+	})
 	f.url = s.URL
 	return f
 }
@@ -236,6 +254,8 @@ func freecad(t *testing.T, links ...string) string {
 var bodies = []convert.Body{
 	{Name: "Body", Label: "Lid", Kind: "body", Visible: true},
 	{Name: "Hidden_spring", Label: "Hidden spring", Kind: "link", Visible: true},
+	{Name: "Spare", Label: "Spare", Kind: "body"},
+	{Name: "Box", Label: "Box", Kind: "solid"},
 }
 
 // fakeConverter makes a triangle of everything, but fails with a telling text for what contains "BAD".
@@ -252,7 +272,10 @@ func fakeConverter(context.Context) (io.ReadWriteCloser, error) {
 			h := make([]byte, size)
 			_, _ = io.ReadFull(r, h)
 			var length uint64
-			var req struct{ ID, Op string }
+			var req struct {
+				ID, Op string
+				Bodies []any
+			}
 			if binary.Read(r, binary.BigEndian, &length) != nil || json.Unmarshal(h, &req) != nil || req.Op == "end" {
 				return
 			}
@@ -261,6 +284,9 @@ func fakeConverter(context.Context) (io.ReadWriteCloser, error) {
 				return
 			}
 			reply, data := map[string]any{"id": req.ID, "bodies": bodies}, triangle()
+			if req.Op == "3mf" {
+				reply, data = map[string]any{"id": req.ID}, model(req.Bodies)
+			}
 			if bytes.Contains(content, []byte("BAD")) {
 				reply, data = map[string]any{"id": req.ID, "reason": "failed", "detail": "SECRET of the design"}, nil
 			}
@@ -274,6 +300,27 @@ func fakeConverter(context.Context) (io.ReadWriteCloser, error) {
 		}
 	}()
 	return client, nil
+}
+
+// model is a 3MF as converter/job.py makes it, with the bodies' own labels unless the request has others.
+func model(chosen []any) []byte {
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	w, _ := z.Create("3D/3dmodel.model")
+	for _, c := range chosen {
+		label := ""
+		if other, ok := c.(map[string]any); ok {
+			label = other["label"].(string)
+		}
+		for _, have := range bodies {
+			if have.Name == c {
+				label = have.Label
+			}
+		}
+		_, _ = io.WriteString(w, `<object name="`+label+`"/>`)
+	}
+	_ = z.Close()
+	return b.Bytes()
 }
 
 func triangle() []byte {

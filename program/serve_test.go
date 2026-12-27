@@ -109,6 +109,7 @@ func TestServeRefusals(t *testing.T) {
 		{"--listen", taken.Addr().String(), "--local-user", "ann"},
 		{"--listen", freePort(t), "--local-user", "ann", "--metrics-listen", taken.Addr().String()},
 		{"--listen", freePort(t), "--local-user", "ann", "--converter", "exec: "},
+		{"--listen", freePort(t), "--local-user", "ann", "--bambuddy-url", "prints.example.org"},
 	} {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		assert.Error(t, newServe(t, append(args, more...)...).Run(ctx), more)
@@ -117,11 +118,26 @@ func TestServeRefusals(t *testing.T) {
 	}
 }
 
+func TestLibrarianKey(t *testing.T) {
+	s := newServe(t, "--data", t.TempDir(), "--library", t.TempDir(), "--local-user", "ann", "--bambuddy-url", "http://b")
+	for key, on := range map[string]bool{"": false, " ": false, "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=": true} {
+		t.Setenv("LIBRARIAN_KEY", key)
+		to, err := s.export()
+		require.NoError(t, err)
+		assert.Equal(t, on, to.Keys != nil)
+		assert.NotNil(t, to.Bambuddy)
+	}
+	t.Setenv("LIBRARIAN_KEY", "c2hvcnQtc2VjcmV0")
+	err := s.Run(t.Context())
+	assert.ErrorContains(t, err, "LIBRARIAN_KEY")
+	assert.NotContains(t, err.Error(), "c2hvcnQ")
+}
+
 func TestServeFromTheEnvironment(t *testing.T) {
 	dir := t.TempDir()
-	for k, v := range map[string]string{"LISTEN": "127.0.0.1:1", "DATA": dir, "LIBRARY": dir, "CONVERTER": "c", "METRICS_LISTEN": "127.0.0.1:2", "LOCAL_USER": "l"} {
+	for k, v := range map[string]string{"LISTEN": "127.0.0.1:1", "DATA": dir, "LIBRARY": dir, "CONVERTER": "c", "METRICS_LISTEN": "127.0.0.1:2", "LOCAL_USER": "l", "BAMBUDDY_URL": "http://b"} {
 		t.Setenv("FCL_"+k, v)
 	}
 	s := newServe(t)
-	assert.Equal(t, Serve{Listen: "127.0.0.1:1", Data: Dir(dir), Library: Dir(dir), Converter: "c", MetricsListen: "127.0.0.1:2", AuthSettings: AuthSettings{LocalUser: "l"}}, *s)
+	assert.Equal(t, Serve{Listen: "127.0.0.1:1", Data: Dir(dir), Library: Dir(dir), Converter: "c", MetricsListen: "127.0.0.1:2", BambuddyURL: "http://b", AuthSettings: AuthSettings{LocalUser: "l"}}, *s)
 }

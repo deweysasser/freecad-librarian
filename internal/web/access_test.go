@@ -23,6 +23,7 @@ type asks struct {
 	design, file string // ID of one of her designs, and of its file
 	replaced     string
 	token        string // ID of a token of hers
+	job          string // a finished export of hers
 	n            int    // differs each time
 }
 
@@ -61,6 +62,17 @@ var access = map[string]struct {
 	"POST /api/v1/files/{id}/retry":    {target: "/api/v1/files/{file}/retry", owner: 204, other: 404, public: 403, out: 401, read: 403, write: 204, disabled: 401},
 	"PUT /api/v1/files":                {target: "/api/v1/files?path=New{n}.FCStd", body: "x", owner: 201, other: 201, public: 201, out: 401, read: 403, write: 201, disabled: 401},
 
+	"GET /api/v1/files/{id}/3mf":  {target: "/api/v1/files/{file}/3mf", owner: 200, other: 404, public: 200, out: 401, read: 200, write: 200, disabled: 401},
+	"POST /api/v1/files/{id}/3mf": {target: "/api/v1/files/{file}/3mf", body: `{}`, owner: 202, other: 404, public: 202, out: 401, read: 403, write: 202, disabled: 401},
+	"GET /api/v1/jobs/{id}":       {target: "/api/v1/jobs/{job}", owner: 200, other: 404, public: 404, out: 401, read: 200, write: 200, disabled: 401},
+	"GET /api/v1/jobs/{id}/file":  {target: "/api/v1/jobs/{job}/file", owner: 200, other: 404, public: 404, out: 401, read: 200, write: 200, disabled: 401},
+
+	"GET /api/v1/bambuddy": {target: "/api/v1/bambuddy", owner: 200, other: 200, public: 200, out: 401, read: 200, write: 200, disabled: 401},
+	// ann has a key, and bob has none.
+	"GET /api/v1/bambuddy/folders": {target: "/api/v1/bambuddy/folders", owner: 200, other: 409, public: 409, out: 401, read: 200, write: 200, disabled: 401},
+	"PUT /api/v1/bambuddy/key":     {target: "/api/v1/bambuddy/key", body: `{"key":"bb_new"}`, owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
+	"DELETE /api/v1/bambuddy/key":  {target: "/api/v1/bambuddy/key", owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
+
 	"GET /api/v1/replaced":      {target: "/api/v1/replaced", owner: 200, other: 200, public: 200, out: 401, read: 200, write: 200, disabled: 401},
 	"GET /api/v1/replaced/{id}": {target: "/api/v1/replaced/{replaced}", owner: 200, other: 404, public: 404, out: 401, read: 200, write: 200, disabled: 401},
 
@@ -74,7 +86,7 @@ func (a asks) fill(s string, escape bool) string {
 	if !escape {
 		esc = func(s string) string { return s }
 	}
-	return strings.NewReplacer("{design}", esc(a.design), "{file}", esc(a.file), "{replaced}", esc(a.replaced), "{token}", esc(a.token), "{n}", fmt.Sprint(a.n)).Replace(s)
+	return strings.NewReplacer("{design}", esc(a.design), "{file}", esc(a.file), "{replaced}", esc(a.replaced), "{token}", esc(a.token), "{job}", esc(a.job), "{n}", fmt.Sprint(a.n)).Replace(s)
 }
 
 // newAccess has a private design "Jar" and a public one, "Hook", both converted.
@@ -96,6 +108,10 @@ func newAccess(t *testing.T) (f *fixture, private, public func() asks) {
 	require.NoError(t, err)
 	_, _, err = f.lib.Upload(t.Context(), f.ann.Account, "Old.FCStd", strings.NewReader("2"), cond(sha("1")))
 	require.NoError(t, err)
+	require.NoError(t, f.st.SetBambuddyKey(t.Context(), f.keys, f.ann.ID, "bb_ann"))
+	f.prints.allow("bb_ann")
+	made := f.exported(f.ann, f.design(f.ann, "Jar").Current.ID, `{}`)
+	require.Equal(t, done, made.State, made.Message)
 	n := 0
 	of := func(design string) func() asks {
 		return func() asks {
@@ -107,7 +123,7 @@ func newAccess(t *testing.T) (f *fixture, private, public func() asks) {
 			require.NoError(t, err)
 			tokens, err := f.st.Tokens(t.Context(), f.ann.ID)
 			require.NoError(t, err)
-			a := asks{design: d.ID, file: d.Current.ID, replaced: replaced[0].ID, n: n}
+			a := asks{design: d.ID, file: d.Current.ID, replaced: replaced[0].ID, job: made.ID, n: n}
 			for _, x := range tokens {
 				if x.Name == "spare" {
 					a.token = x.ID
@@ -170,7 +186,7 @@ func TestAccess(t *testing.T) {
 // What is private looks exactly like what does not exist, whatever is asked about it.
 func TestPrivateIsLikeAbsent(t *testing.T) {
 	f, private, _ := newAccess(t)
-	random := asks{design: "QQQQQQQQQQQQQQQQQQQQQQQQQQ", file: "QQQQQQQQQQQQQQQQQQQQQQQQQQ", replaced: "QQQQQQQQQQQQQQQQQQQQQQQQQQ", token: "QQQQQQQQQQQQQQQQQQQQQQQQQQ"}
+	random := asks{design: "QQQQQQQQQQQQQQQQQQQQQQQQQQ", file: "QQQQQQQQQQQQQQQQQQQQQQQQQQ", replaced: "QQQQQQQQQQQQQQQQQQQQQQQQQQ", token: "QQQQQQQQQQQQQQQQQQQQQQQQQQ", job: "QQQQQQQQQQQQQQQQQQQQQQQQQQ"}
 	n := 0
 	for pattern, row := range access {
 		if !strings.Contains(pattern, "{id}") {
@@ -230,7 +246,7 @@ func TestLinksAreNamedForTheOwnerOnly(t *testing.T) {
 	mine, _ := bodiesFor(f.ann)
 	assert.Equal(t, bodies, mine)
 	theirs, all := bodiesFor(f.bob)
-	assert.Equal(t, []convert.Body{bodies[0], {Name: "#2", Kind: "link", Visible: true}}, theirs)
+	assert.Equal(t, []convert.Body{bodies[0], {Name: "#2", Kind: "link", Visible: true}, bodies[2], bodies[3]}, theirs)
 	assert.NotContains(t, all, "spring")
 	mine, _ = bodiesFor(f.ann)
 	assert.Equal(t, bodies, mine, "what the queue keeps stays as it is")

@@ -24,6 +24,10 @@ info:
     even if they are private. Adding the tag answers with the same list as it then is. A file that comes to
     a public design from elsewhere in the library is not shared by itself: its `shared` and `shareable` are false,
     until the owner removes `public` and adds it again. Only owners get these two values.
+
+    **Making a 3MF.** `GET /files/{id}/3mf` lists the bodies of a version, and `POST` to the same address starts a job. Ask
+    for the job every second or so until its `state` is `done` or `failed`. Then download its `result`. With
+    `to: bambuddy` the server sends the file to Bambuddy instead, with the API key that the person has saved in the browser.
 x-error-codes: [signed_out, other_site, internal]
 x-errors:
   signed_out: "401: there is no session or token, or it has ended"
@@ -41,12 +45,22 @@ x-errors:
   bad_path: "400: no file can be saved at this path"
   read_only: "403: nothing can be uploaded to the person's folder"
   exists: "409: there is a file with this name, or one that differs only in case or in how Unicode writes it"
-  changed: "For an upload 412: the file does not have the content to be replaced, or not exactly this name. For a download 409: the file is no longer the one in the list"
+  changed: "For an upload 412: the file does not have the content to be replaced, or not exactly this name. For a download 409: the file is no longer the one in the list. For a 3MF 409: the list of bodies is no longer the one that the person chose from"
   not_ready: "409: there is no preview, or not yet"
   too_large: "413: the file or the request is too large"
   too_many: "429: the person does too much of this at once. `Retry-After` says when to try again"
   incomplete: "400: the request's body did not arrive"
   disk_full: "507: the server's disk is full"
+  bad_bodies: "400: no body is chosen, or one that is not in the list, or one twice"
+  export_failed: "Only of a job: FreeCAD could not make the 3MF. `message` says more"
+  no_converter: "Only of a job: the converter did not answer"
+  bambuddy_off: "409: this server sends nothing to Bambuddy. `message` says what is not set"
+  no_bambuddy_key: "409: the person has not saved an API key for Bambuddy"
+  bad_key: "400: this can't be an API key"
+  bambuddy_key: "409: Bambuddy refused the person's API key"
+  bambuddy_rights: "409: Bambuddy does not let the API key do this"
+  bambuddy_folder: "Only of a job: Bambuddy does not have the folder any more"
+  bambuddy_failed: "502: Bambuddy can't be reached, or answered with an error"
 servers:
   - url: /
 security:
@@ -341,6 +355,130 @@ paths:
       responses:
         "204": {description: Noted}
         default: {$ref: "#/components/responses/Error"}
+  /api/v1/files/{id}/3mf:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: The bodies of a version that a 3MF can have
+      x-error-codes: [not_found, not_ready]
+      responses:
+        "200":
+          description: The bodies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bodies_id: {type: string, description: "Stands for this list. Send it with the names that were chosen from it. It ends with the server"}
+                  bodies:
+                    type: array
+                    description: For others than the owner a link has no `label`, and its place in this list as `name`, such as `#2`
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        label: {type: string, description: For people}
+                        kind: {type: string, enum: [body, link, solid]}
+                        visible: {type: boolean}
+                        ticked: {type: boolean, description: "In the 3MF if the person does not choose: every `body`, and else what is visible"}
+        default: {$ref: "#/components/responses/Error"}
+    post:
+      summary: Make a 3MF of a version
+      x-error-codes: [not_found, not_ready, changed, read_only_token, bad_query, bad_bodies, too_large, too_many, incomplete, bambuddy_off, no_bambuddy_key]
+      description: |
+        Every body becomes an object with its label as the name, in its place in the design. In a 3MF for others than the owner,
+        linked parts have names like `Part 2`, as their own could be those of private files. At most 2 at once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                bodies: {type: array, items: {type: string}, description: "Names from the list. Without this, those that are `ticked`"}
+                bodies_id: {type: string, description: "Of the list. Needed with `bodies`. If the list has changed since, the answer is 409 `changed`"}
+                to: {type: string, enum: [download, bambuddy], default: download}
+                folder: {type: integer, description: "A folder's `id` in Bambuddy; without it the file is outside all folders"}
+      responses:
+        "202":
+          description: The job
+          content: {application/json: {schema: {$ref: "#/components/schemas/Job"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/jobs/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: How far a job is
+      x-error-codes: [not_found]
+      description: |
+        Only for the person who started it. A job is forgotten an hour after it is over, or earlier if room is needed, and when
+        the server stops. If the design is somebody else's, the job is gone as soon as that is no longer shared, or changes.
+      responses:
+        "200":
+          description: The job
+          content: {application/json: {schema: {$ref: "#/components/schemas/Job"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/jobs/{id}/file:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: Download the 3MF that a job has made
+      x-error-codes: [not_found, too_many]
+      responses:
+        "200": {description: The 3MF, content: {application/octet-stream: {}}}
+        "304": {description: It is what `If-None-Match` names}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/bambuddy:
+    get:
+      summary: Whether the person can send files to Bambuddy
+      responses:
+        "200":
+          description: What there is
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  "on": {type: boolean, description: The server can send to Bambuddy}
+                  problem: {type: string, description: "Why not, or empty"}
+                  key: {type: boolean, description: The person has saved an API key. Nothing shows the key itself}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/bambuddy/folders:
+    get:
+      summary: Folders in Bambuddy that the person can add files to
+      x-error-codes: [bambuddy_off, no_bambuddy_key, bambuddy_key, bambuddy_rights, bambuddy_failed, too_many]
+      responses:
+        "200":
+          description: All folders
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  folders: {type: array, items: {type: object, properties: {id: {type: integer}, path: {type: string, description: "Such as `Kitchen/Lids`"}}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/bambuddy/key:
+    put:
+      summary: Save the person's API key for Bambuddy, in place of the one before
+      x-error-codes: [browser_only, bad_query, bad_key, too_large, incomplete, bambuddy_off]
+      description: It is not tried out. Asking for the folders does that.
+      security: [{session: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [key], additionalProperties: false, properties: {key: {type: string, maxLength: 200}}}
+      responses:
+        "204": {description: Saved}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      summary: Forget the person's API key for Bambuddy
+      x-error-codes: [browser_only]
+      security: [{session: []}]
+      responses:
+        "204": {description: There is none now}
+        default: {$ref: "#/components/responses/Error"}
   /api/v1/replaced:
     get:
       summary: The person's own files that uploads have replaced in the last 30 days, the newest first
@@ -464,6 +602,21 @@ components:
       properties:
         path: {type: string, description: "The path it has, which differs with `as=next-version`"}
         sha256: {type: string}
+    Job:
+      type: object
+      properties:
+        id: {type: string}
+        file: {type: string, description: ID of the version}
+        to: {type: string, enum: [download, bambuddy]}
+        name: {type: string, description: "The 3MF's name"}
+        state: {type: string, enum: [making, sending, done, failed]}
+        size: {type: integer}
+        result: {type: string, description: "Where to download it, once it is done"}
+        bambuddy_id: {type: integer, description: "The new file's ID in Bambuddy. Files that were sent before stay there"}
+        until: {type: string, format: date-time, description: When it is forgotten at the latest}
+        error: {type: string, description: "If it failed: a code from `x-errors`"}
+        message: {type: string, description: "If it failed: why, for people"}
+        detail: {type: string, description: "If FreeCAD failed: what it said. For the design's owner only"}
     Card:
       type: object
       properties:

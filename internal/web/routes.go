@@ -3,8 +3,10 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/deweysasser/freecad-librarian/internal/auth"
+	"github.com/deweysasser/freecad-librarian/internal/bambuddy"
 	"github.com/deweysasser/freecad-librarian/internal/library"
 	"github.com/deweysasser/freecad-librarian/internal/store"
 	"github.com/deweysasser/freecad-librarian/internal/work"
@@ -74,6 +77,15 @@ func (s *Server) routes() []Route {
 		{"GET /api/v1/files/{id}/mesh", Reader, s.mesh},
 		{"GET /api/v1/files/{id}/thumbnail", Reader, s.thumbnail},
 		{"POST /api/v1/files/{id}/retry", OwnerWrite, s.retry},
+		{"GET /api/v1/files/{id}/3mf", Reader, s.exportable},
+		{"POST /api/v1/files/{id}/3mf", Reader, s.export},
+
+		{"GET /api/v1/jobs/{id}", SignedIn, s.job},
+		{"GET /api/v1/jobs/{id}/file", SignedIn, s.limited(s.downloadJob)},
+		{"GET /api/v1/bambuddy", SignedIn, s.aboutBambuddy},
+		{"GET /api/v1/bambuddy/folders", SignedIn, s.bambuddyFolders},
+		{"PUT /api/v1/bambuddy/key", BrowserOnly, s.saveBambuddyKey},
+		{"DELETE /api/v1/bambuddy/key", BrowserOnly, s.deleteBambuddyKey},
 
 		{"GET /api/v1/replaced", SignedIn, s.replaced},
 		{"GET /api/v1/replaced/{id}", SignedIn, s.limited(s.downloadReplaced)},
@@ -100,19 +112,33 @@ type Server struct {
 	log      zerolog.Logger
 	stopping <-chan struct{}
 
-	uploads, downloads, streams slots
-	looks                       sync.Map // by account ID, a *look
+	uploads, downloads, streams, exporting, asking slots
+	looks                                          sync.Map // by account ID, a *look
+
+	life     context.Context // of the server, for what goes on after a request
+	jobs     *jobs
+	secret   []byte // for bodiesID
+	bambuddy *bambuddy.Client
+	keys     *store.Sealer
 
 	patience time.Duration // how long a connection may stand still while something is to be sent
 	recheck  time.Duration // how often it is asked whether a stream's person may still come in
 	pause    time.Duration // the least between two events
 }
 
-// New prepares a server. Its event streams end with ctx, which a graceful shutdown needs.
-func New(ctx context.Context, a *auth.Auth, st *store.Store, lib *library.Library, queue *work.Queue, log zerolog.Logger) *Server {
+// New prepares a server. Its event streams and exports end with ctx, which a graceful shutdown needs.
+func New(ctx context.Context, a *auth.Auth, st *store.Store, lib *library.Library, queue *work.Queue, to Export, log zerolog.Logger) (*Server, error) {
+	kept := &jobs{dir: to.Dir, most: maxKept, life: jobLife}
+	if err := kept.empty(); err != nil {
+		return nil, fmt.Errorf("the folder for exports: %w", err)
+	}
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret) // it never fails
 	return &Server{auth: a, st: st, lib: lib, queue: queue, log: log, stopping: ctx.Done(),
 		uploads: slots{most: maxUploads}, downloads: slots{most: maxDownloads}, streams: slots{most: maxStreams},
-		patience: 30 * time.Second, recheck: 30 * time.Second, pause: time.Second}
+		exporting: slots{most: maxExports}, asking: slots{most: maxAsking},
+		life: ctx, jobs: kept, secret: secret, bambuddy: to.Bambuddy, keys: to.Keys,
+		patience: 30 * time.Second, recheck: 30 * time.Second, pause: time.Second}, nil
 }
 
 // Handler serves the routes.
@@ -193,7 +219,7 @@ func (s *Server) guard(route Route) http.HandlerFunc {
 		changes := route.Need == OwnerWrite || r.Method != http.MethodGet && r.Method != http.MethodHead
 		switch {
 		case route.Need == BrowserOnly && who.Token:
-			refuse(w, http.StatusForbidden, "browser_only", "Tokens are managed in the browser only.")
+			refuse(w, http.StatusForbidden, "browser_only", "This can be done in the browser only, and not with a token.")
 			return
 		case changes && !who.Write:
 			refuse(w, http.StatusForbidden, "read_only_token", "This token may only read.")
@@ -252,7 +278,28 @@ var refusals = []struct {
 	{library.ErrTooLarge, http.StatusRequestEntityTooLarge, "too_large"},
 	{work.ErrNotReady, http.StatusConflict, "not_ready"},
 	{errIncomplete, http.StatusBadRequest, "incomplete"},
+	{work.ErrChanged, http.StatusConflict, "changed"},
+	{work.ErrBusy, http.StatusTooManyRequests, "too_many"},
+	{work.ErrUnavailable, http.StatusServiceUnavailable, "no_converter"},
+	{errBadBodies, http.StatusBadRequest, "bad_bodies"},
+	{errNoRoom, http.StatusTooManyRequests, "too_many"},
+	{errNoBambuddy, http.StatusConflict, "bambuddy_off"},
+	{errNoSealer, http.StatusConflict, "bambuddy_off"},
+	{errNoKey, http.StatusConflict, "no_bambuddy_key"},
+	{errBadKey, http.StatusBadRequest, "bad_key"},
+	// Not 401 or 403, which would be about this server.
+	{bambuddy.ErrKey, http.StatusConflict, "bambuddy_key"},
+	{bambuddy.ErrRights, http.StatusConflict, "bambuddy_rights"},
+	{bambuddy.ErrFolder, http.StatusConflict, "bambuddy_folder"},
+	{bambuddy.ErrFailed, http.StatusBadGateway, "bambuddy_failed"},
 }
+
+// What people are told in more than one place.
+const (
+	notFound  = "There is no such thing here, or it is not shared with you."
+	diskFull  = "The server's disk is full."
+	wentWrong = "Something went wrong here. Try again."
+)
 
 // errIncomplete means that a request's body did not arrive.
 var errIncomplete = errors.New("the request broke off")
@@ -267,24 +314,29 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var large *http.MaxBytesError
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		refuse(w, http.StatusNotFound, "not_found", "There is no such thing here, or it is not shared with you.")
+		refuse(w, http.StatusNotFound, "not_found", notFound)
 	case errors.Is(err, store.ErrBadQuery):
 		refuse(w, http.StatusBadRequest, "bad_query", "The request has a value that can't be used.")
 	case errors.As(err, &large):
 		refuse(w, http.StatusRequestEntityTooLarge, "too_large", "The request is too large.")
 	case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT):
 		s.log.Error().Msg("The disk is full")
-		refuse(w, http.StatusInsufficientStorage, "disk_full", "The server's disk is full.")
+		refuse(w, http.StatusInsufficientStorage, "disk_full", diskFull)
 	default:
 		if r.Context().Err() == nil {
-			var p *fs.PathError
-			if errors.As(err, &p) { // a path does not belong in the log
-				err = p.Err
-			}
-			s.log.Error().Err(err).Str("route", r.Pattern).Msg("A request failed")
+			s.log.Error().Err(pathless(err)).Str("route", r.Pattern).Msg("A request failed")
 		}
-		refuse(w, http.StatusInternalServerError, "internal", "Something went wrong here. Try again.")
+		refuse(w, http.StatusInternalServerError, "internal", wentWrong)
 	}
+}
+
+// pathless is an error without the path it is about, which does not belong in the log.
+func pathless(err error) error {
+	var p *fs.PathError
+	if errors.As(err, &p) {
+		return p.Err
+	}
+	return err
 }
 
 // response gives a client only so long to take each piece, and notes what there is to log.
