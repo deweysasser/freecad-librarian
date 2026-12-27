@@ -161,6 +161,20 @@ func TestCommand(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func TestCommandGetsNoSecrets(t *testing.T) {
+	for _, name := range []string{"LIBRARIAN_KEY", "OIDC_CLIENT_SECRET", "FCL_TEST_OTHER"} {
+		t.Setenv(name, "value-of-"+name)
+	}
+	conn, err := Command("env")(t.Context())
+	require.NoError(t, err)
+	b, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	_ = conn.Close()
+	assert.Contains(t, string(b), "value-of-FCL_TEST_OTHER")
+	assert.NotContains(t, string(b), "LIBRARIAN_KEY")
+	assert.NotContains(t, string(b), "OIDC_CLIENT_SECRET")
+}
+
 // A converter that has answered everything may still refuse to take the last message.
 func TestEndIsNotWaitedForLong(t *testing.T) {
 	answerOnly := func(r *bufio.Reader, w io.Writer) {

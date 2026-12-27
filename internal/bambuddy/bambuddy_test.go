@@ -156,6 +156,11 @@ func TestOddAnswers(t *testing.T) {
 	for name, answer := range map[string]string{
 		"no JSON":   "SECRET <html>",
 		"no id":     `{"SECRET":1}`,
+		"id 0":      `{"id":0,"x":"SECRET"}`,
+		"id -1":     `{"id":-1}`,
+		"folder 0":  `[{"id":1,"name":"a","children":[{"id":0,"name":"SECRET"}]}]`,
+		"folder -1": `[{"id":-1,"name":"SECRET"}]`,
+		"no name":   `[{"id":1,"name":""}]`,
 		"too large": `{"id":1,"x":"` + strings.Repeat("SECRET", maxAnswer/6) + `"}`,
 		"deep":      strings.Repeat(`[{"id":1,"name":"SECRET","children":`, 20000),
 	} {
@@ -189,9 +194,43 @@ func TestSilence(t *testing.T) {
 	begin := time.Now()
 	_, err := upload(c, key, nil, "x.3mf")
 	assert.ErrorIs(t, err, ErrFailed)
+	assert.ErrorContains(t, err, "took too long. "+maybe)
 	_, err = c.Folders(t.Context(), key)
 	assert.ErrorIs(t, err, ErrFailed)
+	assert.NotContains(t, err.Error(), maybe)
 	assert.Less(t, time.Since(begin), 5*time.Second)
+}
+
+const maybe = "The file may have arrived all the same"
+
+// Only when it is unknown whether the file has arrived is the person told to look.
+func TestMayHaveArrived(t *testing.T) {
+	for name, c := range map[string]*Client{
+		"broken off": start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+		})),
+		"answer cut short": start(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			_, _ = io.WriteString(w, `{"id":`)
+		})),
+		"nonsense": start(t, &fake{answer: "{}"}),
+		"a proxy":  start(t, &fake{status: 504}),
+	} {
+		_, err := upload(c, key, nil, "x.3mf")
+		assert.ErrorIs(t, err, ErrFailed, name)
+		assert.ErrorContains(t, err, maybe, name)
+	}
+	gone := httptest.NewServer(nil)
+	gone.Close()
+	nobody, err := Parse(gone.URL)
+	require.NoError(t, err)
+	for name, c := range map[string]*Client{"nobody there": nobody, "refused": start(t, &fake{status: 413}), "no key": start(t, &fake{status: 401})} {
+		_, err := upload(c, key, nil, "x.3mf")
+		require.Error(t, err, name)
+		assert.NotContains(t, err.Error(), maybe, name)
+	}
 }
 
 func TestShortFile(t *testing.T) {

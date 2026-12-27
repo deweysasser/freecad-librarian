@@ -91,29 +91,32 @@ func (c *Client) Folders(ctx context.Context, key string) ([]Folder, error) {
 	}
 	var out []Folder
 	count, size := 0, 0
-	var add func(above string, list []folder, depth int) bool
-	add = func(above string, list []folder, depth int) bool {
+	var add func(above string, list []folder, depth int) error
+	add = func(above string, list []folder, depth int) error {
 		if len(list) > 0 && depth > maxDepth {
-			return false
+			return errTooMany
 		}
 		for _, f := range list {
 			count++
 			size += len(above) + len(f.Name)
+			if f.ID < 1 || f.Name == "" {
+				return errNonsense
+			}
 			if count > maxFolders || size > maxPaths {
-				return false
+				return errTooMany
 			}
 			path := above + f.Name
 			if !f.ReadOnly && (f.CanWrite == nil || *f.CanWrite) {
 				out = append(out, Folder{f.ID, path})
 			}
-			if len(f.Children) > 0 && !add(path+"/", f.Children, depth+1) {
-				return false
+			if err := add(path+"/", f.Children, depth+1); err != nil {
+				return err
 			}
 		}
-		return true
+		return nil
 	}
-	if !add("", tree, 1) {
-		return nil, fmt.Errorf("%w: it has too many folders to list, or too many inside each other", ErrFailed)
+	if err := add("", tree, 1); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -149,13 +152,17 @@ func (c *Client) Upload(ctx context.Context, key string, folder *int, name strin
 		ID int `json:"id"`
 	}
 	err = c.do(r, key, &saved)
+	if err == nil && saved.ID < 1 {
+		err = errNonsense
+	}
+	var unclear unclearError
 	switch {
 	case errors.Is(err, errNotFound) && folder != nil:
 		return 0, ErrFolder
+	case errors.As(err, &unclear):
+		return 0, fmt.Errorf("%w. The file may have arrived all the same, so look in Bambuddy before you send it again", err)
 	case err != nil:
 		return 0, err
-	case saved.ID == 0:
-		return 0, fmt.Errorf("%w: its answer makes no sense", ErrFailed)
 	}
 	return saved.ID, nil
 }
@@ -170,7 +177,17 @@ func accepted(name string) string {
 	}, name)
 }
 
-var errNotFound = fmt.Errorf("%w: it answered 404. Is its address right?", ErrFailed)
+var (
+	errNotFound = fmt.Errorf("%w: it answered 404. Is its address right?", ErrFailed)
+	errTooMany  = fmt.Errorf("%w: it has too many folders to list, or too many inside each other", ErrFailed)
+	errNonsense = unclearError{"its answer makes no sense"}
+)
+
+// unclearError is an ErrFailed after which Bambuddy may have done what it was asked, or may not.
+type unclearError struct{ reason string }
+
+func (e unclearError) Error() string { return ErrFailed.Error() + ": " + e.reason }
+func (e unclearError) Unwrap() error { return ErrFailed }
 
 // do sends a request and reads the answer into v. Its errors say nothing that came from Bambuddy.
 func (c *Client) do(r *http.Request, key string, v any) error {
@@ -182,7 +199,7 @@ func (c *Client) do(r *http.Request, key string, v any) error {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(r)
 	if err != nil {
-		return fmt.Errorf("%w: %s", ErrFailed, reason(err))
+		return failure(err)
 	}
 	defer resp.Body.Close()
 	switch {
@@ -194,32 +211,34 @@ func (c *Client) do(r *http.Request, key string, v any) error {
 		return errNotFound
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
 		return fmt.Errorf("%w: it sends requests on to another address, which is not followed", ErrFailed)
+	case resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout: // of a proxy before it
+		return unclearError{fmt.Sprintf("it answered %d", resp.StatusCode)}
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return fmt.Errorf("%w: it answered %d", ErrFailed, resp.StatusCode)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
 	if err != nil {
-		return fmt.Errorf("%w: %s", ErrFailed, reason(err))
+		return failure(err)
 	}
 	if len(b) > maxAnswer || json.Unmarshal(b, v) != nil {
-		return fmt.Errorf("%w: its answer makes no sense", ErrFailed)
+		return errNonsense
 	}
 	return nil
 }
 
-// reason describes an error without its own text, which can quote the answer.
-func reason(err error) string {
+// failure describes an error without its own text, which can quote the answer.
+func failure(err error) error {
 	var dial *net.OpError
 	var certificate *tls.CertificateVerificationError
 	switch {
-	case errors.Is(err, context.Canceled):
-		return "it was given up"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "it took too long"
 	case errors.As(err, &certificate):
-		return "its certificate can't be verified"
+		return fmt.Errorf("%w: its certificate can't be verified", ErrFailed)
 	case errors.As(err, &dial) && dial.Op == "dial":
-		return "it can't be reached"
+		return fmt.Errorf("%w: it can't be reached", ErrFailed)
+	case errors.Is(err, context.Canceled):
+		return unclearError{"it was given up"}
+	case errors.Is(err, context.DeadlineExceeded):
+		return unclearError{"it took too long"}
 	}
-	return "the connection broke off"
+	return unclearError{"the connection broke off"}
 }

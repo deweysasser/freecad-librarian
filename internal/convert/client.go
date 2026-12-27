@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -73,6 +74,9 @@ func Command(argv ...string) Dialer {
 	return func(context.Context) (io.ReadWriteCloser, error) {
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Stderr = os.Stderr
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { // the server's own secrets
+			return strings.HasPrefix(v, "LIBRARIAN_KEY=") || strings.HasPrefix(v, "OIDC_CLIENT_SECRET=")
+		})
 		in, err := cmd.StdinPipe()
 		if err != nil {
 			return nil, err
