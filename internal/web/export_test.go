@@ -176,8 +176,8 @@ func TestExport(t *testing.T) {
 		assert.EqualValues(t, x.Size, len(r.body))
 		return contents(t, r.body)
 	}
-	assert.Equal(t, `3D/3dmodel.model<object name="Lid"/><object name="Hidden spring"/><object name="Spare"/>`, get(`{}`))
-	assert.Equal(t, `3D/3dmodel.model<object name="Lid"/><object name="Box"/>`, get(c.of("Box", "Body")), "in the design's order")
+	assert.Equal(t, `[Content_Types].xml3D/3dmodel.model<object name="Lid"/><object name="Hidden spring"/><object name="Spare"/>`, get(`{}`))
+	assert.Equal(t, `[Content_Types].xml3D/3dmodel.model<object name="Lid"/><object name="Box"/>`, get(c.of("Box", "Body")), "in the design's order")
 
 	for body, code := range map[string]string{
 		c.of():                "bad_bodies",

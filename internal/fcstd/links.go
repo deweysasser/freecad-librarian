@@ -102,14 +102,32 @@ func (d *directory) ReadAt(p []byte, off int64) (int, error) {
 	return d.r.ReadAt(p, off)
 }
 
-// openDocument opens the Document.xml in a FreeCAD file, unless it says it is over limit bytes.
-func openDocument(f io.ReaderAt, size, limit int64) (io.ReadCloser, error) {
+func openZip(f io.ReaderAt, size int64) (*zip.Reader, error) {
 	d := &directory{r: f, left: maxDirectory}
 	z, err := zip.NewReader(d, size)
+	d.done = true
+	return z, err
+}
+
+// Members lists what is in a zip file, such as a 3MF.
+func Members(f io.ReaderAt, size int64) ([]string, error) {
+	z, err := openZip(f, size)
 	if err != nil {
 		return nil, err
 	}
-	d.done = true
+	names := make([]string, len(z.File))
+	for i, m := range z.File {
+		names[i] = m.Name
+	}
+	return names, nil
+}
+
+// openDocument opens the Document.xml in a FreeCAD file, unless it says it is over limit bytes.
+func openDocument(f io.ReaderAt, size, limit int64) (io.ReadCloser, error) {
+	z, err := openZip(f, size)
+	if err != nil {
+		return nil, err
+	}
 	// Reader.Open would first list all folders of all members, which hostile names make slow.
 	for _, m := range z.File {
 		if m.Name != "Document.xml" {

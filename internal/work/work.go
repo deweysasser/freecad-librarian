@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -150,6 +151,7 @@ type item struct {
 
 type export struct {
 	design design
+	viewer string // the account that asked for it
 	bodies []convert.Chosen
 	tries  int
 	gone   bool // nobody waits for it any more
@@ -523,6 +525,10 @@ func (q *Queue) waiting() map[string]job {
 	return best
 }
 
+// foreign tells whether somebody else than the owner asked for a job. It gets a connection of its own: a
+// design that has taken its converter over could put into the answer whatever it finds there.
+func (j job) foreign() bool { return j.export != nil && j.export.viewer != j.file.Account }
+
 // before puts what broke a connection behind the others, so that it can't stop them.
 func (j job) before(b job) bool {
 	return cmp.Or(cmp.Compare(j.class, b.class), cmp.Compare(j.item.drops, b.item.drops),
@@ -576,14 +582,15 @@ func (q *Queue) take(ctx context.Context) (first job, ok bool) {
 	return job{}, false
 }
 
-// next gives another job for a batch of account. The batch ends early when another account has
-// something more urgent, or something as urgent and this one has had its turn.
-func (q *Queue) next(account string, started time.Time, n int) (job, bool) {
+// next gives another job for the batch that first began, of the same account. The batch ends early when
+// another account has something more urgent, or something as urgent and this one has had its turn.
+func (q *Queue) next(first job, started time.Time, n int) (job, bool) {
+	account := first.file.Account
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	waiting := q.waiting()
 	mine := waiting[account]
-	if mine.design == nil || n == convert.MaxBatch {
+	if mine.design == nil || n == convert.MaxBatch || first.foreign() || mine.foreign() {
 		return job{}, false
 	}
 	for other, j := range waiting {
@@ -601,7 +608,7 @@ func (q *Queue) batch(ctx context.Context, first job) {
 	started, n, worked := time.Now(), 0, false
 	current, sent := &first, []*sentFile(nil) // the job without a reply
 	requests := func(yield func(convert.Request) bool) {
-		for j, ok := first, true; ok; j, ok = q.next(first.file.Account, started, n) {
+		for j, ok := first, true; ok; j, ok = q.next(first, started, n) {
 			n++
 			req, files, err := q.open(ctx, j)
 			if ctx.Err() != nil { // the queue stops, so what becomes of j does not matter
@@ -757,11 +764,19 @@ func (e *export) finish(r convert.Reply) {
 			reason = noExport
 		}
 		e.done <- result{err: &ExportError{reason, r.Detail}}
-	case !bytes.HasPrefix(r.Data, []byte("PK\x03\x04")):
+	case !is3MF(r.Data):
 		e.done <- result{err: &ExportError{badMesh, ""}}
 	default:
 		e.done <- result{data: r.Data}
 	}
+}
+
+// is3MF tells whether data can be a 3MF, and is no design under another name.
+func is3MF(data []byte) bool {
+	members, err := fcstd.Members(bytes.NewReader(data), int64(len(data)))
+	return err == nil && bytes.HasPrefix(data, []byte("PK\x03\x04")) &&
+		slices.Contains(members, "3D/3dmodel.model") && slices.Contains(members, "[Content_Types].xml") &&
+		!slices.ContainsFunc(members, func(m string) bool { return strings.EqualFold(path.Base(m), "Document.xml") })
 }
 
 // hold puts a job aside whose files are not as the index has them. The index follows, usually.
@@ -923,10 +938,10 @@ func (q *Queue) Retry(file store.File) {
 }
 
 // Export makes a 3MF of some bodies of a file, named as in State. It has their labels, which for a link
-// is often the name of the part it leads to, unless bodies has others. The result can be hundreds of
-// megabytes, and is not kept. An error is ctx's, one of those above, or an *ExportError. Account is
+// is often the name of the part it leads to, unless bodies has others. viewer is the account that asks.
+// The result can be hundreds of megabytes, and is not kept. An error is ctx's, one of those above, or an *ExportError. Account is
 // the owner's here too, so ErrBusy counts the exports of everyone who asks for that owner's files.
-func (q *Queue) Export(ctx context.Context, file store.File, bodies []convert.Chosen) ([]byte, error) {
+func (q *Queue) Export(ctx context.Context, viewer string, file store.File, bodies []convert.Chosen) ([]byte, error) {
 	if len(bodies) == 0 {
 		return nil, &ExportError{noExport, "No bodies were chosen."}
 	}
@@ -946,7 +961,7 @@ func (q *Queue) Export(ctx context.Context, file store.File, bodies []convert.Ch
 		q.mu.Unlock()
 		return nil, ErrBusy
 	}
-	e := &export{design: *d, bodies: slices.Clone(bodies), done: make(chan result, 1)}
+	e := &export{design: *d, viewer: viewer, bodies: slices.Clone(bodies), done: make(chan result, 1)}
 	q.exports = append(q.exports, e)
 	q.wake()
 	q.mu.Unlock()

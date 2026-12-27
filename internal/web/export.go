@@ -371,7 +371,7 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 // run does a job. It calls made when the 3MF is made, or can't be.
 func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *int, made func()) {
 	id := 0
-	data, err := s.queue.Export(s.life, file, chosen)
+	data, err := s.queue.Export(s.life, x.account, file, chosen)
 	if err == nil {
 		err = s.jobs.keep(x, data)
 		data = nil // while it is sent, the disk has it

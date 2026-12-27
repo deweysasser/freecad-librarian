@@ -3,11 +3,14 @@
 internal/convert/wire.go describes the format. Each design gets a FreeCAD process of its own (job.py),
 because one that crashes or hangs must cost only its own result.
 """
-import ctypes, json, os, posixpath, select, shutil, signal, stat, struct, subprocess, sys, time
+import ctypes, json, os, posixpath, select, shutil, signal, stat, struct, subprocess, sys, tempfile, time
 
 MAX_HEADER, MAX_BODY, MAX_PREVIEW = 1 << 20, 500 << 20, 100 << 20
 SECONDS = float(os.environ.get('JOB_SECONDS', 120))
 JOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'job.py')
+
+# Where a job can leave something, in the container of deploy/ or in one that is less strict.
+PLACES = '/tmp', '/dev/shm', '/dev/mqueue', '/var/tmp', '/run/lock'
 
 # A job runs as the same user. This keeps it out of /proc/1, where it could open the requests and replies,
 # forge them, and hide that the server hung up. PR_SET_DUMPABLE is 4.
@@ -93,6 +96,32 @@ def stop(job):
         pass
 
 
+def left():
+    """What jobs have left in PLACES, and shared memory of the old kind."""
+    out = [os.path.join(p, name) for p in PLACES if os.path.isdir(p) for name in os.listdir(p)]
+    for kind in 'shm', 'sem', 'msg':
+        with open('/proc/sysvipc/' + kind) as f:
+            out += f.readlines()[1:]
+    return out
+
+
+def clean(d):
+    """Remove all that a job could write, as the next may be private and the one after it hostile. Its processes
+    must be dead. Outside a container there is more in /tmp than ours, and nothing to protect."""
+    if os.getpid() != 1:
+        return shutil.rmtree(d, ignore_errors=True)
+    for path in left():
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.unlink(path)
+        except OSError:
+            pass
+    if left():
+        sys.exit('a job left something that can not be removed')  # which ends the container, and that removes it
+
+
 def result(path):
     """Open what a job wrote. A pipe or a link in its place would hang or mislead the worker."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -125,7 +154,6 @@ def run(d):
 
 
 def main():
-    n = 0
     while True:
         req = json.loads(read(*struct.unpack('>I', read(4))))
         size, = struct.unpack('>Q', read(8))
@@ -133,9 +161,8 @@ def main():
             return
         if size > MAX_BODY or size != sum(f['size'] for f in req.get('files', [])):
             sys.exit('the sizes in the request do not add up')
-        n += 1
-        d = f'/tmp/job-{n}'
-        os.makedirs(d + '/home')
+        d = tempfile.mkdtemp(dir='/tmp')  # a name that no earlier job could foresee
+        os.mkdir(d + '/home')
         try:
             problem = receive(req, d)
             if problem:
@@ -157,7 +184,7 @@ def main():
             except (OSError, ValueError, TypeError, RecursionError, MemoryError):
                 reply(dict(id=req['id'], reason='failed', detail='FreeCAD stopped without a result'))
         finally:
-            shutil.rmtree(d, ignore_errors=True)
+            clean(d)
 
 
 main()

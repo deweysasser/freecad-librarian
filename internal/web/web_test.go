@@ -306,6 +306,7 @@ func fakeConverter(context.Context) (io.ReadWriteCloser, error) {
 func model(chosen []any) []byte {
 	var b bytes.Buffer
 	z := zip.NewWriter(&b)
+	_, _ = z.Create("[Content_Types].xml")
 	w, _ := z.Create("3D/3dmodel.model")
 	for _, c := range chosen {
 		label := ""

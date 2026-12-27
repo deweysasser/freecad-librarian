@@ -34,7 +34,7 @@ install() {
 
 cat > "$work/job.py" <<'EOF'
 # The request's "op" says how to misbehave.
-import json, os, signal, socket, time
+import ctypes, json, os, signal, socket, time
 
 d = os.environ['JOB']
 request = json.load(open(d + '/request.json'))
@@ -106,7 +106,43 @@ def look():
 
 def leave():
     open('/tmp/left', 'w').close()
-    return look()
+    os.close(os.open('/dev/mqueue/left', os.O_CREAT | os.O_RDWR))
+    return look() + memory()
+
+
+def trap():
+    """Lead the folders of later jobs, if their names can be guessed, to ones that stay."""
+    for n in range(100):
+        os.makedirs(f'/tmp/keep/{n}')
+        try:
+            os.symlink(f'/tmp/keep/{n}', f'/tmp/job-{n}')
+        except FileExistsError:
+            pass
+
+
+def loot():
+    """Whatever there is of other jobs."""
+    found = []
+    for top, dirs, files in os.walk('/tmp'):
+        dirs[:] = [x for x in dirs if os.path.join(top, x) != d]
+        found += [os.path.join(top, x) for x in dirs + files if os.path.join(top, x) != d]
+    return found + [x for x in memory() if x]
+
+
+def memory():
+    """Shared memory that outlives its process, by its System V name."""
+    return [len(open('/proc/sysvipc/' + k).readlines()) - 1 for k in ('shm', 'sem', 'msg')] + os.listdir('/dev/mqueue')
+
+
+def leave_memory():
+    ctypes.CDLL(None).shmget(4711, 4096, 0o1666)
+    return memory()
+
+
+def leave_locked():
+    """Leave what the worker can't remove without more ado."""
+    os.makedirs('/tmp/locked/inner')
+    os.chmod('/tmp/locked', 0)
 
 
 def sleep():
@@ -293,6 +329,7 @@ equal('mesh size in mm', size, [105, 55, 205, 205])
 equal('mesh length', len(mesh), 24 + 12 * nt + 6 * nv)
 h, mf = c.ask('3mf', data, bodies=['Body', 'Spare', 'Link'])
 model = zipfile.ZipFile(io.BytesIO(mf)).read('3D/3dmodel.model').decode()
+equal('3MF members', [x in zipfile.ZipFile(io.BytesIO(mf)).namelist() for x in ('[Content_Types].xml', '3D/3dmodel.model', 'Document.xml')], [True, True, False])
 equal('3MF object names', re.findall('<object [^>]*name="([^"]*)"', model), ['Lid ü', 'Spare', 'Link'])
 equal('3MF positions', [t.split()[9:] for t in re.findall('<item [^>]*transform="([^"]*)"', model)],
       [['100', '50', '0'], ['0', '0', '0'], ['0', '0', '200']])
@@ -341,10 +378,24 @@ equal('reply header that is too large', c.ask('big_header')[0]['reason'], 'faile
 equal('reply header that nests too deeply', c.ask('deep_header')[0]['reason'], 'failed')
 equal('no access to the worker', c.told('steal'), [])
 c.told('shout', bodies=['fcl-test-shout from a job'])
-equal('the next job works', c.told('leave')[1:], ['left'])
+equal('a job can leave files', c.told('leave').count('left'), 2)
+equal('which the next does not find', c.told('loot'), [])
+names = {c.told('look')[0] for _ in range(3)}
+equal('the names of folders can not be guessed', len(names), 3)
+c.close()
+# One design plants a trap, the next is private, and the third looks for what is left of it.
+c = Converter('hostile')
+c.told('trap')
+equal('a private design is converted after a hostile one', c.ask('echo', b'private')[1], b'private')
+equal('and leaves nothing to a third', c.told('loot'), [])
 second = Converter('hostile')
-equal('a second connection has an empty /tmp', second.told('look'), ['job-1'])
+equal('a second connection has an empty /tmp', len(second.told('look')), 1)
 second.close()
+for op in 'leave_memory', 'leave_locked':
+    second = Converter('hostile')
+    second.told(op)
+    equal(f'after {op} the container ends', second.f.read(1), b'')
+    second.close()
 marker = name + '-hang'
 c.send('detach_and_hang', bodies=[marker])
 wait('a detached process runs beside a hanging job', lambda: running(marker), True, 4)

@@ -184,6 +184,18 @@ func triangle() []byte {
 	return b
 }
 
+// threeMF is a 3MF with some text for its model, and other members if there are any.
+func threeMF(text string, others ...string) []byte {
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	for _, name := range append([]string{"[Content_Types].xml", "3D/3dmodel.model"}, others...) {
+		w, _ := z.Create(name)
+		_, _ = io.WriteString(w, text)
+	}
+	_ = z.Close()
+	return b.Bytes()
+}
+
 type fixture struct {
 	*Queue
 	t        *testing.T
@@ -749,7 +761,7 @@ func TestPauseIsForOneAccount(t *testing.T) {
 	f.shortest, f.longest = time.Hour, time.Hour
 	f.c.answer = func(r request) answer {
 		if r.Op == "3mf" {
-			return answer{data: []byte("PK\x03\x04")}
+			return answer{data: threeMF("")}
 		}
 		return answer{drop: r.Main == "Bad.FCStd", data: triangle()}
 	}
@@ -757,7 +769,7 @@ func TestPauseIsForOneAccount(t *testing.T) {
 	f.index(f.ann)
 	f.start()
 	f.eventually("dropped", func() bool { return len(f.c.got()) == 1 && f.state(f.ann, "Bad.FCStd").Status == Waiting })
-	_, err := f.Export(t.Context(), f.file(f.ann, "Bad.FCStd"), body)
+	_, err := f.Export(t.Context(), f.ann.ID, f.file(f.ann, "Bad.FCStd"), body)
 	require.NoError(t, err)
 
 	f = newFixture(t)
@@ -789,7 +801,7 @@ func TestExportsLeaveOnePlace(t *testing.T) {
 		defer exporting.Add(-1)
 		started <- struct{}{}
 		time.Sleep(20 * time.Millisecond)
-		return answer{data: []byte("PK\x03\x04")}
+		return answer{data: threeMF("")}
 	}
 	f.write(f.ann, "Jar.FCStd", saved("1"))
 	f.index(f.ann)
@@ -800,7 +812,7 @@ func TestExportsLeaveOnePlace(t *testing.T) {
 	for range 4 {
 		askers.Go(func() {
 			for stopAsking.Err() == nil {
-				if _, err := f.Export(stopAsking, jar, body); errors.Is(err, ErrBusy) {
+				if _, err := f.Export(stopAsking, f.ann.ID, jar, body); errors.Is(err, ErrBusy) {
 					time.Sleep(time.Millisecond)
 				}
 			}
@@ -840,7 +852,7 @@ func TestExportsOfTwoOwnersLeaveOnePlace(t *testing.T) {
 		}
 		defer exporting.Add(-1)
 		time.Sleep(20 * time.Millisecond)
-		return answer{data: []byte("PK\x03\x04")}
+		return answer{data: threeMF("")}
 	}
 	f.write(f.ann, "Jar.FCStd", saved("1"))
 	f.index(f.ann)
@@ -855,7 +867,7 @@ func TestExportsOfTwoOwnersLeaveOnePlace(t *testing.T) {
 	for i := range 6 {
 		askers.Go(func() {
 			for asking.Err() == nil {
-				if _, err := f.Export(asking, []store.File{jar, jug}[i%2], body); errors.Is(err, ErrBusy) {
+				if _, err := f.Export(asking, f.ann.ID, []store.File{jar, jug}[i%2], body); errors.Is(err, ErrBusy) {
 					time.Sleep(time.Millisecond)
 				}
 			}
@@ -891,7 +903,7 @@ func TestCacheThatCannotBeWritten(t *testing.T) {
 	f.log = zerolog.New(zerolog.SyncWriter(&log))
 	f.c.answer = func(r request) answer {
 		if r.Op == "3mf" {
-			return answer{data: []byte("PK\x03\x04")}
+			return answer{data: threeMF("")}
 		}
 		return answer{data: triangle()}
 	}
@@ -910,7 +922,7 @@ func TestCacheThatCannotBeWritten(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	assert.Len(t, f.c.got(), 1, "nothing is converted only to be thrown away")
 	assert.Equal(t, State{Status: Waiting, Reason: unsaved}, f.state(f.ann, "Jard.FCStd"))
-	_, err := f.Export(t.Context(), f.file(f.ann, "Jara.FCStd"), body)
+	_, err := f.Export(t.Context(), f.ann.ID, f.file(f.ann, "Jara.FCStd"), body)
 	assert.NoError(t, err)
 
 	require.NoError(t, os.Chmod(dir, 0o700))
@@ -986,7 +998,7 @@ func TestExportEndsWithTheQueue(t *testing.T) {
 	<-arrived
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.Export(context.Background(), f.file(f.ann, "Jar.FCStd"), body)
+		_, err := f.Export(context.Background(), f.ann.ID, f.file(f.ann, "Jar.FCStd"), body)
 		done <- err
 	}()
 	f.eventually("export waits", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == 1 })
@@ -1017,7 +1029,7 @@ func TestDroppedExportWithoutAsker(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.Export(ctx, f.file(f.ann, "Jar.FCStd"), body)
+		_, err := f.Export(ctx, f.ann.ID, f.file(f.ann, "Jar.FCStd"), body)
 		done <- err
 	}()
 	<-arrived
@@ -1287,7 +1299,7 @@ func TestExportGoesFirst(t *testing.T) {
 	arrived, proceed := make(chan struct{}, 100), make(chan struct{})
 	f.c.answer = func(r request) answer {
 		if r.Op == "3mf" {
-			return answer{data: []byte(fmt.Sprint("PK\x03\x04 ", r.Bodies))}
+			return answer{data: threeMF(fmt.Sprint(r.Bodies))}
 		}
 		arrived <- struct{}{}
 		<-proceed
@@ -1308,19 +1320,88 @@ func TestExportGoesFirst(t *testing.T) {
 	results := make(chan result, 1)
 	hook := f.file(f.bob, "Hook.FCStd")
 	go func() {
-		b, err := f.Export(t.Context(), hook, []convert.Chosen{{Name: "Body"}, {Name: "Box", Label: "Part 2"}})
+		b, err := f.Export(t.Context(), f.bob.ID, hook, []convert.Chosen{{Name: "Body"}, {Name: "Box", Label: "Part 2"}})
 		results <- result{b, err}
 	}()
 	f.eventually("export waits", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == 1 })
 	close(proceed)
 	r := <-results
 	require.NoError(t, r.err)
-	assert.Equal(t, "PK\x03\x04 [Body map[label:Part 2 name:Box]]", string(r.data))
+	assert.Equal(t, threeMF("[Body map[label:Part 2 name:Box]]"), r.data)
 	got := f.c.requests()
 	assert.Len(t, got[0], 1)
 	assert.Equal(t, "3mf", got[1][0].Op)
 	assert.Equal(t, "Hook.FCStd", got[1][0].Main)
 	f.idle()
+}
+
+// A public design may take its converter over, and so must never meet what its owner keeps private.
+func TestExportForOthersIsAlone(t *testing.T) {
+	f := newFixture(t)
+	arrived, proceed := make(chan struct{}, 100), make(chan struct{})
+	f.c.answer = func(r request) answer {
+		if r.Op == "3mf" {
+			return answer{data: threeMF("")}
+		}
+		arrived <- struct{}{}
+		<-proceed
+		return answer{data: triangle()}
+	}
+	for i := range 6 {
+		f.write(f.ann, fmt.Sprintf("Jar%d.FCStd", i), saved(fmt.Sprint(i)))
+		f.write(f.bob, fmt.Sprintf("Hook%d.FCStd", i), saved(fmt.Sprint(i)))
+	}
+	f.index(f.ann)
+	f.index(f.bob)
+	jar, hook := f.file(f.ann, "Jar0.FCStd"), f.file(f.bob, "Hook0.FCStd")
+	f.start()
+	<-arrived // the others wait now
+	var asking sync.WaitGroup
+	for _, ask := range []struct {
+		viewer store.Account
+		file   store.File
+	}{{f.ann, jar}, {f.bob, jar}, {f.bob, jar}, {f.ann, hook}, {f.bob, hook}, {f.ann, hook}} {
+		asking.Go(func() {
+			_, err := f.Export(t.Context(), ask.viewer.ID, ask.file, []convert.Chosen{{Name: ask.viewer.Name}})
+			assert.NoError(t, err)
+		})
+	}
+	f.eventually("exports wait", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == 6 })
+	close(proceed)
+	asking.Wait()
+	f.idle()
+	foreign, shared := 0, 0
+	for _, batch := range f.c.requests() {
+		for _, r := range batch {
+			assert.Equal(t, batch[0].Main[:3], r.Main[:3], "one connection, one owner")
+			if r.Op == "3mf" && (r.Bodies[0] == "ann") != (r.Main[:3] == "Jar") {
+				foreign++
+				assert.Len(t, batch, 1, "a connection with a job for somebody else")
+			}
+		}
+		if len(batch) > 1 {
+			shared++
+		}
+	}
+	assert.Equal(t, 4, foreign)
+	assert.Positive(t, shared, "the owners' own jobs still share")
+}
+
+func TestIs3MF(t *testing.T) {
+	assert.True(t, is3MF(threeMF("x")))
+	assert.True(t, is3MF(threeMF("x", "_rels/.rels")))
+	for what, data := range map[string][]byte{
+		"nothing":           nil,
+		"only its start":    []byte("PK\x03\x04"),
+		"a design":          []byte(saved("private")),
+		"a design within":   threeMF("x", "Document.xml"),
+		"in a folder":       threeMF("x", "a/document.XML"),
+		"something before":  append([]byte("private"), threeMF("x")...),
+		"without its model": bytes.ReplaceAll(threeMF("x"), []byte("3D/3dmodel.model"), []byte("3D/3dmodel.other")),
+		"without its types": bytes.ReplaceAll(threeMF("x"), []byte("[Content_Types].xml"), []byte("[Content_Typos].xml")),
+	} {
+		assert.False(t, is3MF(data), what)
+	}
 }
 
 func TestExportErrors(t *testing.T) {
@@ -1338,7 +1419,7 @@ func TestExportErrors(t *testing.T) {
 	f.start()
 	f.idle()
 	export := func() error {
-		b, err := f.Export(t.Context(), jar, body)
+		b, err := f.Export(t.Context(), f.ann.ID, jar, body)
 		assert.Empty(t, b)
 		return err
 	}
@@ -1352,11 +1433,11 @@ func TestExportErrors(t *testing.T) {
 	assert.Len(t, f.c.got(), n+2, "tried twice")
 	assert.Equal(t, Ready, f.state(f.ann, "Jar.FCStd").Status)
 
-	_, err := f.Export(t.Context(), jar, nil)
+	_, err := f.Export(t.Context(), f.ann.ID, jar, nil)
 	assert.ErrorContains(t, err, noExport)
 	other := jar
 	other.SHA256 = "x"
-	_, err = f.Export(t.Context(), other, body)
+	_, err = f.Export(t.Context(), f.ann.ID, other, body)
 	assert.ErrorIs(t, err, ErrNotReady)
 
 	f.write(f.ann, "Jar.FCStd", saved("2"))
@@ -1372,10 +1453,10 @@ func TestTooManyExports(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context()) // the queue is not running
 	var askers sync.WaitGroup
 	for range maxExports {
-		askers.Go(func() { _, _ = f.Export(ctx, jar, body) })
+		askers.Go(func() { _, _ = f.Export(ctx, f.ann.ID, jar, body) })
 	}
 	f.eventually("full", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.exports) == maxExports })
-	_, err := f.Export(ctx, jar, body)
+	_, err := f.Export(ctx, f.ann.ID, jar, body)
 	assert.ErrorIs(t, err, ErrBusy)
 	cancel()
 	askers.Wait()
@@ -1397,7 +1478,7 @@ func TestExportCanBeGivenUp(t *testing.T) {
 	f.index(f.ann)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	_, err := f.Export(ctx, f.file(f.ann, "Jar.FCStd"), body) // the queue is not running
+	_, err := f.Export(ctx, f.ann.ID, f.file(f.ann, "Jar.FCStd"), body) // the queue is not running
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Empty(t, f.exports)
 }
