@@ -1,6 +1,7 @@
 package store
 
 import (
+	"path"
 	"slices"
 	"testing"
 	"time"
@@ -650,12 +651,15 @@ func TestUnseenKnownVersionAndCopy(t *testing.T) {
 
 // Publishing after a version nobody can read appears shares nothing made from it.
 func TestPublishedAfterAnUnseenVersion(t *testing.T) {
-	l := newLib(t)
-	had := append(entries("Jar v1.FCStd"), Entry{Path: "Jar v2.FCStd", Kind: KindDesign, Unseen: true}, entry("Jar v2-Lid.stl"))
-	l.replace(l.ann, had...)
-	id := l.find(l.ann, ".", "Jar")
-	l.tag(l.ann, id, Public)
-	assert.ElementsMatch(t, []string{"Jar v1.FCStd"}, paths(allFiles(l.design(l.bob, id))))
+	for _, folder := range []string{".", "a.sync-conflict-20260101-120000-ABCDEFG"} { // only the file's name makes a copy
+		l := newLib(t)
+		in := func(p string) string { return path.Join(folder, p) }
+		had := append(entries(in("Jar v1.FCStd")), Entry{Path: in("Jar v2.FCStd"), Kind: KindDesign, Unseen: true}, entry(in("Jar v2-Lid.stl")))
+		l.replace(l.ann, had...)
+		id := l.find(l.ann, folder, "Jar")
+		l.tag(l.ann, id, Public)
+		assert.ElementsMatch(t, []string{in("Jar v1.FCStd")}, paths(allFiles(l.design(l.bob, id))), folder)
+	}
 }
 
 // A version that the index has stays as it was when the scan no longer knows what it was, as when it grows too

@@ -52,10 +52,10 @@ type Entry struct {
 	Unseen bool
 }
 
-// Conflict reports whether a file's name is that of a copy Syncthing made in a conflict:
+// Conflict reports whether a file's name, the last part of its path, is that of a copy Syncthing made in a conflict:
 // "Jar v5.sync-conflict-20260101-120000-ABCDEFG.FCStd" is a copy of "Jar v5.FCStd".
-func Conflict(name string) bool {
-	return strings.Contains(name, conflictMark)
+func Conflict(p string) bool {
+	return strings.Contains(path.Base(p), conflictMark)
 }
 
 const conflictMark = ".sync-conflict-"

@@ -53,7 +53,7 @@ func entry(p string) Entry {
 	case ".md":
 		kind = KindNote
 	}
-	if strings.Contains(p, ".sync-conflict-") {
+	if Conflict(p) {
 		kind = KindConflict
 	}
 	return Entry{Path: p, Size: 10, ModTime: noon, SHA256: "sha of " + p, Kind: kind}
