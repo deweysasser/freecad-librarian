@@ -4,4 +4,7 @@
 !go.sum
 !main.go
 !internal
+!docs/docs.go
+!docs/api.md
+!docs/llms.txt
 !program

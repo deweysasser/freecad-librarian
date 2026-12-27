@@ -18,6 +18,7 @@ import (
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
+	"github.com/deweysasser/freecad-librarian/docs"
 	"github.com/deweysasser/freecad-librarian/internal/auth"
 	"github.com/deweysasser/freecad-librarian/internal/bambuddy"
 	"github.com/deweysasser/freecad-librarian/internal/library"
@@ -58,7 +59,9 @@ func (s *Server) routes() []Route {
 		{"GET /login", Anyone, s.auth.Login},
 		{"GET " + auth.CallbackPath, Anyone, s.auth.Callback},
 		{"POST /logout", Anyone, s.auth.Logout},
+		{"GET /llms.txt", Anyone, text(docs.LLMs)},
 		{"GET /api/v1/openapi.yaml", Anyone, s.openapi},
+		{"GET /api/v1/guide.md", Anyone, text(docs.API)},
 
 		{"GET /api/v1/me", SignedIn, s.me},
 		{"GET /api/v1/designs", SignedIn, s.designs},

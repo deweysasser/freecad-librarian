@@ -108,6 +108,18 @@ paths:
       security: []
       responses:
         "303": {description: On to the start page}
+  /llms.txt:
+    get:
+      summary: What this server is and where to read on, for language models
+      security: []
+      responses:
+        "200": {description: Markdown, content: {text/plain: {}}}
+  /api/v1/guide.md:
+    get:
+      summary: Guide to writing a program against the API
+      security: []
+      responses:
+        "200": {description: Markdown, content: {text/plain: {}}}
   /api/v1/openapi.yaml:
     get:
       summary: This document

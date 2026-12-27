@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1106,4 +1107,18 @@ func TestPreviewAddress(t *testing.T) {
 	defer func() { cancel(); assert.NoError(t, <-followed) }()
 	second := look(f.ann, first)
 	assert.Equal(t, second, look(f.bob, first))
+}
+
+// Programs find the documents from llms.txt, without signing in.
+func TestLLMs(t *testing.T) {
+	f := newFixture(t)
+	r := f.send(f.request("GET", "/llms.txt", ""))
+	require.Equal(t, 200, r.StatusCode)
+	assert.Equal(t, "text/plain; charset=utf-8", r.Header.Get("Content-Type"))
+	assert.True(t, strings.HasPrefix(r.body, "# freecad-librarian\n\n> "), "the format wants a title and a summary first")
+	links := regexp.MustCompile(`\]\(([^)]*)\)`).FindAllStringSubmatch(r.body, -1)
+	require.Len(t, links, 2)
+	for _, l := range links {
+		assert.Equal(t, 200, f.send(f.request("GET", l[1], "")).StatusCode, l[1])
+	}
 }

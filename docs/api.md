@@ -2,7 +2,7 @@
 
 This is for someone who writes a FreeCAD add-on or a script. It shows the calls that such a program needs, in the
 order in which it needs them. Every field, limit and error code is in the server's own description, at
-`/api/v1/openapi.yaml`.
+`/api/v1/openapi.yaml`. The server also gives out this guide, at `/api/v1/guide.md`, and `/llms.txt` for language models.
 
 The examples are for bash, with curl 7.87 or newer and jq. A test runs them against a real server, so they work as
 they are. They expect two variables:

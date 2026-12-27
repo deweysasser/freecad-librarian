@@ -34,6 +34,14 @@ func (s *Server) openapi(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(document)
 }
 
+// text gives a document as plain text, which every browser shows instead of saving it.
+func text(content []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write(content)
+	}
+}
+
 // health tells whether the database answers. That nothing can be converted is only told: a new
 // start would not change it, and the rest works.
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {

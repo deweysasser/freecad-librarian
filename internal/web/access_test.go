@@ -38,6 +38,8 @@ var access = map[string]struct {
 	"GET /{$}":                 {target: "/", owner: 200, other: 200, public: 200, out: 200, read: 200, write: 200, disabled: 200},
 	"GET /static/{name}":       {target: "/static/app.js", owner: 200, other: 200, public: 200, out: 200, read: 200, write: 200, disabled: 200},
 	"GET /healthz":             {target: "/healthz", owner: 200, other: 200, public: 200, out: 200, read: 200, write: 200, disabled: 200},
+	"GET /llms.txt":            {target: "/llms.txt", owner: 200, other: 200, public: 200, out: 200, read: 200, write: 200, disabled: 200},
+	"GET /api/v1/guide.md":     {target: "/api/v1/guide.md", owner: 200, other: 200, public: 200, out: 200, read: 200, write: 200, disabled: 200},
 	"GET /api/v1/openapi.yaml": {target: "/api/v1/openapi.yaml", owner: 200, other: 200, public: 200, out: 200, read: 200, write: 200, disabled: 200},
 	// The provider can't be reached here, and nothing has begun.
 	"GET /login":         {target: "/login", owner: 503, other: 503, public: 503, out: 503, read: 503, write: 503, disabled: 503},
