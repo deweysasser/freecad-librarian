@@ -150,14 +150,14 @@ func requests(ctx context.Context, root *os.Root, batch []string, pending map[st
 
 func openDesign(ctx context.Context, root *os.Root, p string, d *checked) (files []convert.File, closeAll func(), err error) {
 	var opened []*os.File
-	closeAll = func() {
+	closeOpened := func() {
 		for _, f := range opened {
 			_ = f.Close()
 		}
 	}
 	defer func() {
 		if err != nil {
-			closeAll()
+			closeOpened()
 		}
 	}()
 	paths, missing, err := fcstd.Closure(ctx, root, p)
@@ -187,7 +187,7 @@ func openDesign(ctx context.Context, root *os.Root, p string, d *checked) (files
 		}
 		files = append(files, convert.File{Path: name, Data: f, Size: info.Size()})
 	}
-	return files, closeAll, nil
+	return files, closeOpened, nil
 }
 
 // report prints what became of each design. A nil baseline is none.

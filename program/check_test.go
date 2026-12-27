@@ -1,8 +1,12 @@
 package program
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -128,4 +132,21 @@ func TestReportWithoutBaseline(t *testing.T) {
 		close(results)
 		assert.Equal(t, c.pass, report(results, nil, time.Now()) == nil, name)
 	}
+}
+
+// A file that is no design counts as failed, and the others are still checked.
+func TestCheckConverterWithAFileThatIsNoDesign(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Junk.FCStd"), []byte("x"), 0o644))
+	var good bytes.Buffer
+	z := zip.NewWriter(&good)
+	w, err := z.Create("Document.xml")
+	require.NoError(t, err)
+	_, _ = w.Write([]byte("<Document/>"))
+	require.NoError(t, z.Close())
+	c := CheckConverter{Library: dir, Exec: os.Args[0], Jobs: 1}
+	t.Setenv(asConverter, "1")
+	assert.ErrorContains(t, c.Run(t.Context()), "did not convert anything")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Lid.FCStd"), good.Bytes(), 0o644))
+	assert.NoError(t, c.Run(t.Context()))
 }
