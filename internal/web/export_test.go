@@ -59,6 +59,13 @@ type printed struct {
 	trashed                        bool
 }
 
+// set changes the fake while the server may be asking it.
+func (p *prints) set(change func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	change()
+}
+
 func (p *prints) user(key string) int {
 	if u, ok := p.users[key]; ok {
 		return u
@@ -420,7 +427,7 @@ func TestExportFails(t *testing.T) {
 func TestSlowBambuddy(t *testing.T) {
 	f, hook := newExports(t)
 	hold := make(chan struct{})
-	f.prints.hold = hold
+	f.prints.set(func() { f.prints.hold = hold })
 	f.prints.allow("bb_bob")
 	require.NoError(t, f.st.SetBambuddyKey(t.Context(), f.keys, f.bob.ID, "bb_bob"))
 	target := "/api/v1/files/" + hook + "/3mf"
@@ -545,7 +552,7 @@ func TestStopDuringAnExport(t *testing.T) {
 	f, hook := newExports(t)
 	hold := make(chan struct{})
 	defer close(hold)
-	f.prints.hold = hold
+	f.prints.set(func() { f.prints.hold = hold })
 	f.prints.allow("bb_ann")
 	require.NoError(t, f.st.SetBambuddyKey(t.Context(), f.keys, f.ann.ID, "bb_ann"))
 	f.start(f.ann, hook, `{"to":"bambuddy"}`)
@@ -626,7 +633,7 @@ func TestBambuddy(t *testing.T) {
 	assert.Empty(t, f.kept(), "Bambuddy has it")
 
 	for status, code := range map[int]string{403: "bambuddy_rights", 500: "bambuddy_failed", 302: "bambuddy_failed"} {
-		f.prints.status = status
+		f.prints.set(func() { f.prints.status = status })
 		x = f.exported(f.bob, hook, `{"to":"bambuddy"}`)
 		assert.Equal(t, []string{broken, code}, []string{x.State, x.Error})
 		assert.NotContains(t, x.Message, "SECRET")
@@ -634,7 +641,7 @@ func TestBambuddy(t *testing.T) {
 		assert.Equal(t, code, r.code())
 		assert.NotContains(t, r.body, "SECRET")
 	}
-	f.prints.status = 0
+	f.prints.set(func() { f.prints.status = 0 })
 
 	assert.Equal(t, 204, f.as(f.bob, "DELETE", "/api/v1/bambuddy/key", "").StatusCode)
 	assert.False(t, about(f.bob).Key)

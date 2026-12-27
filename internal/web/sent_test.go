@@ -31,7 +31,7 @@ func newSent(t *testing.T) (*fixture, map[string]string) {
 		require.Eventually(t, func() bool { return f.queue.State(v).Status == "ready" }, 20*time.Second, 5*time.Millisecond)
 		files[v.Version] = v.ID
 	}
-	f.prints.users = map[string]int{"bb_ann": 1, "bb_bob": 2, "bb_admin": 9}
+	f.prints.set(func() { f.prints.users = map[string]int{"bb_ann": 1, "bb_bob": 2, "bb_admin": 9} })
 	for _, p := range []*person{f.ann, f.bob} {
 		f.prints.allow("bb_" + p.Name)
 		require.NoError(t, f.st.SetBambuddyKey(t.Context(), f.keys, p.ID, "bb_"+p.Name))
@@ -127,7 +127,7 @@ func TestSentFiles(t *testing.T) {
 func TestSentFilesThatChanged(t *testing.T) {
 	f, files := newSent(t)
 	require.NoError(t, f.st.SetRemoveOlder(t.Context(), f.ann.ID, true))
-	f.prints.admin = true
+	f.prints.set(func() { f.prints.admin = true })
 	for name, c := range map[string]struct {
 		change  func(p *printed)
 		problem string // "" if it can be removed all the same, by one who has seen it
@@ -186,17 +186,17 @@ func TestNothingRemovedWithoutArrival(t *testing.T) {
 	old := f.sent(f.ann, files["v2"])
 	f.prints.removals()
 	for _, status := range []int{403, 404, 500, 502, 504} {
-		f.prints.failUpload = status
+		f.prints.set(func() { f.prints.failUpload = status })
 		x := f.exported(f.ann, files["v2"], wish(old...))
 		assert.Equal(t, broken, x.State)
 		assert.Empty(t, x.Removals)
 		assert.Empty(t, f.prints.asked, "it is not even asked: %d", status)
 	}
-	f.prints.failUpload = 0
-	f.prints.lose = true // it has arrived, but the answer hasn't
+	f.prints.set(func() { f.prints.failUpload = 0 })
+	f.prints.set(func() { f.prints.lose = true }) // it has arrived, but the answer hasn't
 	assert.Equal(t, "bambuddy_failed", f.exported(f.ann, files["v2"], wish(old...)).Error)
 	assert.Empty(t, f.prints.asked)
-	f.prints.lose = false
+	f.prints.set(func() { f.prints.lose = false })
 	assert.Equal(t, []string{"1 v1 older false"}, summary(f.sent(f.ann, files["v2"])), "what may not be there is not remembered")
 }
 
@@ -211,7 +211,7 @@ func TestRemovalsOfOthers(t *testing.T) {
 
 	theirs := f.delivers(f.ann, files["v1"]).BambuddyID
 	other := f.delivers(f.ann, lid.ID).BambuddyID
-	f.prints.users["bb_bob"] = 1 // even where Bambuddy would allow it
+	f.prints.set(func() { f.prints.users["bb_bob"] = 1 }) // even where Bambuddy would allow it
 	hers, lids := f.sent(f.ann, files["v2"])[0], f.sent(f.ann, lid.ID)[0]
 	f.prints.removals()
 	unknown := sentFile{ID: 77, Seen: "x"}
@@ -277,26 +277,26 @@ func TestRemovalRights(t *testing.T) {
 	}
 	assert.Equal(t, 2, mine(), "they are not forgotten")
 
-	f.prints.noDelete = true
+	f.prints.set(func() { f.prints.noDelete = true })
 	assert.Zero(t, mine())
 	assert.Contains(t, f.delivers(f.ann, files["v10"], old...).Removals[1].Reason, "does not let this API key delete files")
-	f.prints.noDelete = false
+	f.prints.set(func() { f.prints.noDelete = false })
 	assert.Empty(t, f.prints.removals())
 
-	f.prints.refuse = 403
+	f.prints.set(func() { f.prints.refuse = 403 })
 	x := f.delivers(f.ann, files["v10"], old...)
 	assert.Contains(t, x.Removals[1].Reason, "“Manage Library”")
 	assert.Len(t, f.prints.removals(), 1, "it doesn't go on")
-	f.prints.refuse = 0
+	f.prints.set(func() { f.prints.refuse = 0 })
 
-	f.prints.noRead = true
+	f.prints.set(func() { f.prints.noRead = true })
 	x = f.delivers(f.ann, files["v10"], old...)
 	assert.Contains(t, x.Unconfirmed, "“Read Status”")
 	assert.Equal(t, []string{kept, kept}, states(x))
 	r := f.as(f.ann, "GET", "/api/v1/files/"+files["v2"]+"/sent", "")
 	assert.Equal(t, "bambuddy_rights", r.code())
 	assert.Empty(t, f.prints.removals())
-	f.prints.noRead = false
+	f.prints.set(func() { f.prints.noRead = false })
 
 	assert.NotContains(t, r.body+fmt.Sprint(x), "SECRET")
 	assert.NotContains(t, f.log.String(), "SECRET")
@@ -311,7 +311,7 @@ func TestRemovalEnds(t *testing.T) {
 	old := f.sent(f.ann, files["v2"])
 
 	// Gone already, or put in the trash there: forgotten without a word.
-	f.prints.files[4].trashed = true
+	f.prints.set(func() { f.prints.files[4].trashed = true })
 	delete(f.prints.files, 3)
 	x := f.delivers(f.ann, files["v2"], old[0], old[1])
 	assert.Empty(t, x.Removals)
@@ -327,30 +327,32 @@ func TestRemovalEnds(t *testing.T) {
 	assert.Equal(t, []int{5, 2, 1}, known())
 
 	// Nobody knows what came of it.
-	f.prints.hangUp = true
+	f.prints.set(func() { f.prints.hangUp = true })
 	x = f.delivers(f.ann, files["v2"], old[2], old[3])
 	require.Len(t, x.Removals, 2)
 	assert.Equal(t, []string{unknown, kept}, []string{x.Removals[0].State, x.Removals[1].State})
 	assert.Contains(t, x.Removals[0].Reason, "the connection broke off")
 	assert.Equal(t, []string{"DELETE library/files/2"}, f.prints.removals())
-	f.prints.hangUp = false
+	f.prints.set(func() { f.prints.hangUp = false })
 	assert.Equal(t, []string{"6 v2 same false", "5 v2 same false", "1 v1 older false"}, summary(f.sent(f.ann, files["v2"])), "it was in the trash")
 	assert.Equal(t, []int{6, 5, 1}, known())
 
 	// It changes between the send and its removal.
-	f.prints.before = func(r *http.Request) {
-		if r.URL.Path == "/api/v1/auth/me" {
-			f.prints.files[1].name = "Kept.3mf"
+	f.prints.set(func() {
+		f.prints.before = func(r *http.Request) {
+			if r.URL.Path == "/api/v1/auth/me" {
+				f.prints.files[1].name = "Kept.3mf" // the lock is held here
+			}
 		}
-	}
+	})
 	x = f.delivers(f.ann, files["v2"], old[3])
 	assert.Equal(t, otherNow, x.Removals[0].Reason)
-	f.prints.before = nil
+	f.prints.set(func() { f.prints.before = nil })
 	assert.Empty(t, f.prints.removals())
 
 	// An ID can come again once its file is purged. That is the new file.
-	f.prints.files = map[int]*printed{}
-	f.prints.uploaded = nil
+	f.prints.set(func() { f.prints.files = map[int]*printed{} })
+	f.prints.set(func() { f.prints.uploaded = nil })
 	assert.Empty(t, f.sent(f.ann, files["v2"]), "this forgets it")
 	x = f.delivers(f.ann, files["v2"], old[3])
 	assert.Equal(t, 1, x.BambuddyID)
@@ -362,7 +364,7 @@ func TestRemovalEnds(t *testing.T) {
 // Without users in Bambuddy, all files are nobody's.
 func TestRemovalWithoutUsers(t *testing.T) {
 	f, files := newSent(t)
-	f.prints.users["bb_ann"] = 0
+	f.prints.set(func() { f.prints.users["bb_ann"] = 0 })
 	f.delivers(f.ann, files["v1"])
 	assert.Equal(t, []string{trashed}, states(f.delivers(f.ann, files["v2"], f.sent(f.ann, files["v2"])...)))
 }
@@ -390,8 +392,10 @@ func TestArrivalIsConfirmed(t *testing.T) {
 	before, err := f.st.SentOf(t.Context(), f.ann.ID, f.bambuddy.Address(), f.design(f.ann, "Hook").ID)
 	require.NoError(t, err)
 	require.Len(t, before, 2)
-	f.prints.admin = true
-	f.prints.files[77] = &printed{name: "other.3mf", path: "archive/x.3mf", sha256: sha("x"), size: 1, user: 1}
+	f.prints.set(func() { f.prints.admin = true })
+	f.prints.set(func() {
+		f.prints.files[77] = &printed{name: "other.3mf", path: "archive/x.3mf", sha256: sha("x"), size: 1, user: 1}
+	})
 	same := func(why string) {
 		t.Helper()
 		assert.Empty(t, f.prints.removals(), why)
@@ -403,7 +407,7 @@ func TestArrivalIsConfirmed(t *testing.T) {
 		status int
 		answer string
 	}{{200, `{"id":999}`}, {202, `{"id":998}`}, {200, `{"id":77,"filename":"other.3mf","file_size":1}`}, {200, `{"id":1}`}} {
-		f.prints.claimed, f.prints.claim = c.status, c.answer
+		f.prints.set(func() { f.prints.claimed, f.prints.claim = c.status, c.answer })
 		x := f.delivers(f.ann, files["v2"], old...)
 		assert.NotEmpty(t, x.Unconfirmed, c.answer)
 		assert.Equal(t, []string{kept, kept}, states(x))
@@ -414,7 +418,7 @@ func TestArrivalIsConfirmed(t *testing.T) {
 		assert.Empty(t, x.Removals)
 		same(c.answer)
 	}
-	f.prints.claim = ""
+	f.prints.set(func() { f.prints.claim = "" })
 
 	// It is there, but not as it should be.
 	for name, change := range map[string]func(*printed){
@@ -424,30 +428,32 @@ func TestArrivalIsConfirmed(t *testing.T) {
 		"owner":    func(p *printed) { p.user = 5 },
 		"external": func(p *printed) { p.path = "/mnt/nas/Hook v2.3mf" },
 	} {
-		f.prints.before = func(r *http.Request) {
-			if r.URL.Path == "/api/v1/auth/me" {
-				change(f.prints.files[len(f.prints.uploaded)])
+		f.prints.set(func() {
+			f.prints.before = func(r *http.Request) {
+				if r.URL.Path == "/api/v1/auth/me" {
+					change(f.prints.files[len(f.prints.uploaded)])
+				}
 			}
-		}
+		})
 		x := f.delivers(f.ann, files["v2"], old...)
-		f.prints.before = nil
+		f.prints.set(func() { f.prints.before = nil })
 		assert.NotEmpty(t, x.Unconfirmed, name)
 		same(name)
 	}
 
 	// Only the lookup fails: the send counts, with or without ticks.
 	for _, ticks := range [][]sentFile{nil, old} {
-		f.prints.noRead = true
+		f.prints.set(func() { f.prints.noRead = true })
 		x := f.delivers(f.ann, files["v2"], ticks...)
 		assert.Contains(t, x.Unconfirmed, "“Read Status”")
 		assert.Positive(t, x.BambuddyID)
 		assert.Len(t, x.Removals, len(ticks))
-		f.prints.noRead = false
+		f.prints.set(func() { f.prints.noRead = false })
 		same("no right")
-		f.prints.before = func(*http.Request) { panic(http.ErrAbortHandler) }
+		f.prints.set(func() { f.prints.before = func(*http.Request) { panic(http.ErrAbortHandler) } })
 		x = f.delivers(f.ann, files["v2"], ticks...)
 		assert.Contains(t, x.Unconfirmed, "the connection broke off")
-		f.prints.before = nil
+		f.prints.set(func() { f.prints.before = nil })
 		same("no answer")
 	}
 	x := f.delivers(f.ann, files["v2"], old...)
@@ -470,7 +476,7 @@ func TestIDThatComesAgain(t *testing.T) {
 	require.Empty(t, x.Unconfirmed)
 
 	delete(f.prints.files, 2)
-	f.prints.uploaded = f.prints.uploaded[:1]
+	f.prints.set(func() { f.prints.uploaded = f.prints.uploaded[:1] })
 	old := f.sent(f.ann, files["v2"])
 	require.Len(t, old, 1)
 	x = f.delivers(f.ann, files["v2"], old...)
@@ -489,7 +495,7 @@ func TestRemovedForGood(t *testing.T) {
 	}
 	old := f.sent(f.ann, files["v2"])
 	f.prints.removals()
-	f.prints.forGood = true
+	f.prints.set(func() { f.prints.forGood = true })
 	x := f.delivers(f.ann, files["v2"], old...)
 	assert.Equal(t, []string{deleted, kept, kept}, states(x))
 	assert.Contains(t, x.Removals[1].Reason, "nothing more was tried")
@@ -503,7 +509,7 @@ func TestStopAfterArrival(t *testing.T) {
 	f.delivers(f.ann, files["v1"])
 	old := f.sent(f.ann, files["v2"])
 	f.prints.removals()
-	f.prints.before = func(*http.Request) { f.stop() }
+	f.prints.set(func() { f.prints.before = func(*http.Request) { f.stop() } })
 	f.start(f.ann, files["v2"], wish(old...))
 	require.Eventually(t, func() bool { return f.life.Err() != nil }, 20*time.Second, time.Millisecond)
 	begin := time.Now()
