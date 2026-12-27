@@ -150,7 +150,9 @@ paths:
         schema: {type: string}
     put:
       summary: Add a tag to an own design
-      description: The tag `public` shares the design with everybody who can sign in.
+      description: |
+        The tag `public` shares the design with everybody who can sign in. If the list of what that shows can't be made, it is
+        an error and nothing is shared.
       responses:
         "200":
           description: The design has the tag
@@ -463,11 +465,14 @@ components:
             detail: {type: string, description: "What the converter said, and links that lead nowhere. For the owner only"}
             bodies:
               type: array
+              description: |
+                What can be exported. FreeCAD names a link after the part that it leads to, which may be private. So for others than
+                the owner a link has an empty `label`, and as its `name` only its place in this list, such as `#2`.
               items:
                 type: object
                 properties:
-                  name: {type: string}
-                  label: {type: string}
+                  name: {type: string, description: Names the body in this version}
+                  label: {type: string, description: For people}
                   kind: {type: string, enum: [body, link, solid]}
                   visible: {type: boolean}
     Sharing:

@@ -85,9 +85,24 @@ func (s *Server) file(f store.File, mine bool) file {
 		out.Conversion = &conversion{Status: state.Status, Reason: state.Reason, Bodies: state.Bodies}
 		if mine {
 			out.Conversion.Detail = state.Detail
+		} else {
+			out.Conversion.Bodies = bodiesForOthers(state.Bodies)
 		}
 	}
 	return out
+}
+
+// bodiesForOthers leaves out what links are called, as FreeCAD names them after the parts that they
+// lead to, which may be private. Instead they have their place in the list, from 1. FreeCAD has no
+// names with a "#". Whoever gets such a name back finds the body at the same place in the queue's list.
+func bodiesForOthers(bodies []convert.Body) []convert.Body {
+	bodies = slices.Clone(bodies)
+	for i := range bodies {
+		if b := &bodies[i]; b.Kind == "link" {
+			b.Name, b.Label = fmt.Sprintf("#%d", i+1), ""
+		}
+	}
+	return bodies
 }
 
 func (s *Server) files(list []store.File, mine bool) []file {
@@ -353,6 +368,12 @@ func (s *Server) removeTag(w http.ResponseWriter, r *http.Request) { s.changeTag
 func (s *Server) changeTag(w http.ResponseWriter, r *http.Request, change func(ctx context.Context, account, design, tag string) error) {
 	a := askOf(r)
 	tag, err := store.NormalTag(r.PathValue("tag"))
+	share := tag == store.Public && r.Method == http.MethodPut
+	var list sharing
+	if err == nil && share {
+		// First, as nothing may be shared unless its owner is told what that is.
+		list, err = s.sharingOf(r.Context(), a.who.Account, *a.design)
+	}
 	if err == nil {
 		err = change(r.Context(), a.who.Account.ID, a.design.ID, tag)
 	}
@@ -361,17 +382,26 @@ func (s *Server) changeTag(w http.ResponseWriter, r *http.Request, change func(c
 		return
 	}
 	s.notices.note(a.who.Account.ID)
-	d, err := s.st.Design(r.Context(), a.viewer(), a.design.ID)
-	if err != nil {
-		s.fail(w, r, err)
-		return
+
+	// It has happened, so nothing may turn the answer into an error. What can't be read again is as it
+	// was before, but for this change.
+	tags := slices.DeleteFunc(slices.Clone(a.design.Tags), func(t string) bool { return t == tag })
+	if r.Method == http.MethodPut {
+		tags = append(tags, tag)
+		slices.Sort(tags)
 	}
-	out := map[string]any{"tags": some(d.Tags)}
-	if tag == store.Public && r.Method == http.MethodPut {
-		if out["sharing"], err = s.sharingOf(r.Context(), a.who.Account, d); err != nil {
-			s.fail(w, r, err)
-			return
+	list.Public = true
+	if d, err := s.st.Design(r.Context(), a.viewer(), a.design.ID); err == nil {
+		tags = d.Tags
+		if share {
+			if now, err := s.sharingOf(r.Context(), a.who.Account, d); err == nil {
+				list = now
+			}
 		}
+	}
+	out := map[string]any{"tags": some(tags)}
+	if share {
+		out["sharing"] = list
 	}
 	reply(w, http.StatusOK, out)
 }

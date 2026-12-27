@@ -230,6 +230,12 @@ func freecad(t *testing.T, links ...string) string {
 	return b.String()
 }
 
+// bodies are what the fake converter finds in every design. FreeCAD names a link after the linked part.
+var bodies = []convert.Body{
+	{Name: "Body", Label: "Lid", Kind: "body", Visible: true},
+	{Name: "Hidden_spring", Label: "Hidden spring", Kind: "link", Visible: true},
+}
+
 // fakeConverter makes a triangle of everything, but fails with a telling text for what contains "BAD".
 func fakeConverter(context.Context) (io.ReadWriteCloser, error) {
 	client, server := net.Pipe()
@@ -252,7 +258,7 @@ func fakeConverter(context.Context) (io.ReadWriteCloser, error) {
 			if _, err := io.ReadFull(r, content); err != nil {
 				return
 			}
-			reply, data := map[string]any{"id": req.ID, "bodies": []convert.Body{{Name: "Body", Label: "Lid", Kind: "body", Visible: true}}}, triangle()
+			reply, data := map[string]any{"id": req.ID, "bodies": bodies}, triangle()
 			if bytes.Contains(content, []byte("BAD")) {
 				reply, data = map[string]any{"id": req.ID, "reason": "failed", "detail": "SECRET of the design"}, nil
 			}

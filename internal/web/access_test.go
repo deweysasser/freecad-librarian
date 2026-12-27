@@ -14,6 +14,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/deweysasser/freecad-librarian/internal/convert"
 )
 
 // asks is what a request in the access table is about. All belongs to ann.
@@ -207,6 +209,29 @@ func TestDetailIsForTheOwner(t *testing.T) {
 	theirs = f.as(f.bob, "GET", "/api/v1/designs", "")
 	assert.Contains(t, theirs.body, `"failed"`)
 	assert.NotContains(t, theirs.body, "SECRET")
+}
+
+// The name and label of a link are those of the part that it leads to, which may be private.
+func TestLinksAreNamedForTheOwnerOnly(t *testing.T) {
+	f, _, public := newAccess(t)
+	target := "/api/v1/designs/" + public().design
+	bodiesFor := func(p *person) (b []convert.Body, body string) {
+		var d struct {
+			Current struct {
+				Conversion struct{ Bodies []convert.Body }
+			}
+		}
+		r := f.as(p, "GET", target, "")
+		r.json(t, 200, &d)
+		return d.Current.Conversion.Bodies, r.body + f.as(p, "GET", "/api/v1/designs", "").body
+	}
+	mine, _ := bodiesFor(f.ann)
+	assert.Equal(t, bodies, mine)
+	theirs, all := bodiesFor(f.bob)
+	assert.Equal(t, []convert.Body{bodies[0], {Name: "#2", Kind: "link", Visible: true}}, theirs)
+	assert.NotContains(t, all, "spring")
+	mine, _ = bodiesFor(f.ann)
+	assert.Equal(t, bodies, mine, "what the queue keeps stays as it is")
 }
 
 // A public assembly shows a private part. Others get that picture, and nothing else of the part.

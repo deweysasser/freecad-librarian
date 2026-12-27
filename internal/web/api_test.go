@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/deweysasser/freecad-librarian/internal/auth"
 	"github.com/deweysasser/freecad-librarian/internal/library"
 	"github.com/deweysasser/freecad-librarian/internal/store"
 )
@@ -351,6 +353,54 @@ func TestSharing(t *testing.T) {
 	}
 	f.as(f.ann, "DELETE", "/api/v1/designs/"+id+"/tags/public", "").json(t, 200, &after)
 	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/designs/"+id, "").StatusCode)
+}
+
+// Nothing is shared unless its owner gets the list of what is, and then nothing takes that list away.
+func TestSharingWithoutTheFolder(t *testing.T) {
+	f := newFixture(t)
+	f.put(f.ann, "Jar v1.FCStd", freecad(t, "Foot.FCStd"))
+	f.put(f.ann, "Foot.FCStd", freecad(t))
+	f.index(f.ann)
+	id := f.design(f.ann, "Jar").ID
+	target := "/api/v1/designs/" + id + "/tags/public"
+	folder := filepath.Join(f.root, "ann")
+	require.NoError(t, os.Rename(folder, folder+".away"))
+	r := f.as(f.ann, "PUT", target, "")
+	assert.Equal(t, 500, r.StatusCode)
+	assert.Empty(t, f.design(f.ann, "Jar").Tags)
+	assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/designs/"+id, "").StatusCode)
+	// To take it back, or to add another tag, takes no list.
+	assert.Equal(t, 200, f.as(f.ann, "PUT", "/api/v1/designs/"+id+"/tags/x", "").StatusCode)
+	assert.Equal(t, 200, f.as(f.ann, "DELETE", target, "").StatusCode)
+	require.NoError(t, os.Rename(folder+".away", folder))
+
+	// Here it all goes away in the middle: first the folder, then the design too.
+	for _, gone := range []func(){
+		func() { require.NoError(t, os.Rename(folder, folder+".away")) },
+		func() { _, err := f.st.Replace(t.Context(), f.ann.ID, nil); require.NoError(t, err) },
+	} {
+		d := f.design(f.ann, "Jar")
+		r := httptest.NewRequest("PUT", target, nil)
+		r.SetPathValue("tag", "Public")
+		r = r.WithContext(context.WithValue(r.Context(), askKey{}, ask{who: auth.Who{Account: f.ann.Account}, mine: true, design: &d}))
+		w := httptest.NewRecorder()
+		f.changeTag(w, r, func(ctx context.Context, account, design, tag string) error {
+			defer gone()
+			return f.st.AddTag(ctx, account, design, tag)
+		})
+		var after struct {
+			Tags    []string
+			Sharing sharingJSON
+		}
+		answer{w.Result(), w.Body.String()}.json(t, 200, &after)
+		assert.Equal(t, []string{"public", "x"}, after.Tags)
+		assert.True(t, after.Sharing.Public)
+		require.Len(t, after.Sharing.Files, 1)
+		assert.Equal(t, []string{"Foot.FCStd"}, after.Sharing.Files[0].Linked)
+		if _, err := os.Stat(folder); err != nil {
+			require.NoError(t, os.Rename(folder+".away", folder))
+		}
+	}
 }
 
 func TestUploads(t *testing.T) {
