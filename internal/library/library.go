@@ -52,10 +52,12 @@ type Library struct {
 	notes   chan string // from followers, for deliver
 	warned  sync.Once   // that not everything can be watched
 
-	turns    sync.Map // by account ID, a *sync.Mutex for giving uploads their names
-	arriving sync.Map // the IDs of uploads that are under way
-	stuck    sync.Map // the IDs of uploads left by a crash that can't be dealt with, once that is logged
-	spoiled  sync.Map // the IDs of replaced files whose description can't be read, once that is logged
+	turns    sync.Map   // by account ID, a *sync.Mutex for giving uploads their names
+	arriving sync.Map   // the IDs of uploads that are under way
+	stuck    sync.Map   // the IDs of uploads that have left a file which can't be dealt with, once that is logged
+	hashes   sync.Map   // the SHA-256 of each file that an upload has left, by its stat, so that it is read once
+	aging    sync.Mutex // held while replaced files go by their age, or one gets more time
+	spoiled  sync.Map   // the IDs of replaced files whose description can't be read, once that is logged
 
 	// For tests.
 	deaf      bool                 // to events
@@ -63,6 +65,7 @@ type Library struct {
 	replacing func()               // called before each store.Replace
 	swapping  func(moment string)  // called "before" an upload is swapped in, before that is undone, and when the place is "empty" then
 	syncing   func(*os.File) error // instead of (*os.File).Sync, for a folder that got a file
+	removing  func() error         // called before an upload's temporary file is removed, which its error prevents
 
 	mu        sync.Mutex
 	followers map[string]*follower // by account ID

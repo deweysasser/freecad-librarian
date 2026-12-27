@@ -2,7 +2,9 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -284,7 +286,7 @@ func TestSwapThatCannotBeUndone(t *testing.T) {
 	_, err := l.upload("Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
 	assert.ErrorIs(t, err, syscall.EACCES)
 	assert.Equal(t, "mine", l.content("Jar v1.FCStd"))
-	assert.Equal(t, []string{"Jar v1.FCStd=old"}, l.replaced(), "no copy of what stays, or there would be one more each time")
+	assert.Equal(t, []string{"Jar v1.FCStd=theirs", "Jar v1.FCStd=old"}, l.replaced(), "at once, as Syncthing may delete what stays")
 	assert.Equal(t, "theirs", l.content(l.files()[0]))
 	assert.Contains(t, l.log.String(), "permission denied")
 	assert.NotContains(t, l.log.String(), "Jar")
@@ -379,7 +381,7 @@ func TestLeftByACrash(t *testing.T) {
 	l.after(24 * time.Hour)
 	assert.Equal(t, []string{"a", "a/Jar v1.FCStd"}, l.files())
 	assert.Equal(t, []string{"a/unknown name=left", "a/Jar v1.FCStd=old"}, l.replaced())
-	assert.Contains(t, l.log.String(), "left by a crash")
+	assert.Contains(t, l.log.String(), "is kept with the replaced ones")
 }
 
 // A spoiled description does not tell whose the content is, so that stays.
@@ -399,59 +401,245 @@ func TestLeftByACrashWithoutADescription(t *testing.T) {
 	assert.Equal(t, []string{"a/unknown name=theirs"}, l.replaced())
 }
 
-// What can't be removed stays for as long as that is so. A copy at each look would fill the disk.
-func TestLeftoverThatCannotBeRemoved(t *testing.T) {
-	const id = "ABCDEFGHIJKLMNOPQRSTUVW234"
-	const left = "a/.syncthing.upload-" + id + ".tmp"
-	describe := func(l *lib, id, content string) {
-		_, err := l.keep(t.Context(), l.ann, id, "a/Jar v1.FCStd", strings.NewReader(content))
-		require.NoError(t, err)
-	}
-	for name, c := range map[string]struct {
-		before        func(l *lib)
-		held, handled []string // with the folder read-only, and then not
-	}{
-		"other content": {func(l *lib) { describe(l, id, "old") },
-			[]string{"a/Jar v1.FCStd=old"}, []string{"a/Jar v1.FCStd=theirs", "a/Jar v1.FCStd=old"}},
-		"same content": {func(l *lib) { describe(l, id, "theirs") },
-			[]string{"a/Jar v1.FCStd=theirs"}, []string{"a/Jar v1.FCStd=theirs"}},
-		"spoiled description": {func(l *lib) {
-			describe(l, id, "old")
-			require.NoError(t, os.Truncate(filepath.Join(l.ReplacedDir, l.ann.ID, id+".json"), 0))
-		}, nil, []string{"a/unknown name=theirs"}},
-		"no description": {func(*lib) {}, nil, []string{"a/unknown name=theirs"}},
-		"a crash after the copy": {func(l *lib) {
-			describe(l, id, "old")
-			describe(l, "COPY", "theirs")
-		}, []string{"a/Jar v1.FCStd=theirs", "a/Jar v1.FCStd=old"}, []string{"a/Jar v1.FCStd=theirs", "a/Jar v1.FCStd=old"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			l := newUploads(t)
-			l.write(left, "theirs")
-			c.before(l)
-			folder := filepath.Join(l.dir, "a")
-			require.NoError(t, os.Chmod(folder, 0o500))
-			defer os.Chmod(folder, 0o755)
-			l.now = l.now.Add(48 * time.Hour)
-			kept := filepath.Join(l.ReplacedDir, l.ann.ID)
-			before, _ := os.ReadDir(kept)
-			for range 3 {
-				l.after(10 * time.Minute)
-				assert.Equal(t, c.held, l.replaced())
-				after, _ := os.ReadDir(kept)
-				assert.Len(t, after, len(before))
-				assert.Equal(t, "theirs", l.content(left))
-			}
-			assert.Equal(t, 1, strings.Count(l.log.String(), "Can't clean up"), "once for each run")
+const leftID = "ABCDEFGHIJKLMNOPQRSTUVW234"
+const left = "a/.syncthing.upload-" + leftID + ".tmp"
 
-			require.NoError(t, os.Chmod(folder, 0o755))
-			for range 2 {
-				l.after(10 * time.Minute)
-				assert.Equal(t, c.handled, l.replaced())
-				assert.Equal(t, []string{"a"}, l.files())
-			}
-		})
+// describe adds a replaced file of that age.
+func (l *lib) describe(id, p, content string, age time.Duration) {
+	l.t.Helper()
+	r, err := l.keep(l.t.Context(), l.ann, id, p, strings.NewReader(content))
+	require.NoError(l.t, err)
+	r.Time = r.Time.Add(-age)
+	require.NoError(l.t, writeWhole(l.replacedName(l.ann, id)+infoExt, func(w io.Writer) error { return json.NewEncoder(w).Encode(r) }))
+}
+
+// again starts the server anew.
+func (l *lib) again() {
+	dir, removing := l.ReplacedDir, l.removing
+	l.restart()
+	l.ReplacedDir, l.removing = dir, removing
+}
+
+// Whatever is known of a leftover, and whether it can be removed or not, there is one copy of it.
+func TestLeftover(t *testing.T) {
+	const p, unknown = "a/Jar v1.FCStd", "a/unknown name"
+	const day = 24 * time.Hour
+	spoil := func(l *lib) {
+		require.NoError(l.t, os.Truncate(l.replacedName(l.ann, leftID)+infoExt, 0))
 	}
+	states := map[string]struct {
+		before func(l *lib)
+		path   string // of the copy
+		reads  int    // at the first look: one to know the content, and one to copy it
+	}{
+		"other content":      {func(l *lib) { l.describe(leftID, p, "old", 0) }, p, 2},
+		"same content":       {func(l *lib) { l.describe(leftID, p, "theirs", 0) }, p, 1},
+		"other content, old": {func(l *lib) { l.describe(leftID, p, "old", 31*day) }, p, 2},
+		"same content, old": {func(l *lib) {
+			l.describe(leftID, p, "theirs", 31*day)
+			require.NoError(l.t, os.WriteFile(l.replacedName(l.ann, leftID)+infoExt+".tmp", nil, 0o600)) // from a crash
+		}, p, 1},
+		"same content, aging":   {func(l *lib) { l.describe(leftID, p, "theirs", 30*day-time.Minute) }, p, 1},
+		"other content spoiled": {func(l *lib) { l.describe(leftID, p, "old", 0); spoil(l) }, unknown, 2},
+		"same content spoiled":  {func(l *lib) { l.describe(leftID, p, "theirs", 0); spoil(l) }, unknown, 2},
+		"missing":               {func(*lib) {}, unknown, 2},
+		"a crash after the copy": {func(l *lib) {
+			l.describe(leftID, p, "old", 0)
+			l.describe(leftID+"COPY", p, "theirs", 0)
+		}, p, 1},
+		"replaced there before": {func(l *lib) {
+			l.describe(leftID, p, "old", 0)
+			l.describe("OTHER", p, "theirs", 29*day)
+		}, p, 1},
+		"replaced elsewhere": {func(l *lib) {
+			l.describe(leftID, p, "old", 0)
+			l.describe("OTHER", "b/Jar v1.FCStd", "theirs", 0)
+		}, p, 2},
+		"replaced by an upload that may yet fail": {func(l *lib) {
+			l.describe(leftID, p, "old", 0)
+			l.describe("OTHER", p, "theirs", 0)
+			l.arriving.Store("OTHER", true)
+			l.t.Cleanup(func() { assert.Len(l.t, l.replaced(), 3) })
+		}, p, 2},
+		"the content of the copy is lost": {func(l *lib) {
+			l.describe(leftID, p, "theirs", 0)
+			require.NoError(l.t, os.Remove(l.replacedName(l.ann, leftID)))
+			l.t.Cleanup(func() { assert.FileExists(l.t, l.replacedName(l.ann, leftID)+infoExt) })
+		}, p, 2},
+	}
+	folders := map[string]func(l *lib) (free func()){
+		"writable": nil,
+		"mode 0500": func(l *lib) func() {
+			folder := filepath.Join(l.dir, "a")
+			require.NoError(l.t, os.Chmod(folder, 0o500))
+			l.t.Cleanup(func() { _ = os.Chmod(folder, 0o755) })
+			return func() { require.NoError(l.t, os.Chmod(folder, 0o755)) }
+		},
+		"looks writable": func(l *lib) func() {
+			l.removing = func() error { return &os.PathError{Op: "unlinkat", Path: left, Err: syscall.EPERM} }
+			return func() { l.removing = nil }
+		},
+		"read-only account": func(l *lib) func() {
+			l.ann.ReadOnly, l.f.account.ReadOnly = true, true
+			return func() { l.ann.ReadOnly, l.f.account.ReadOnly = false, false }
+		},
+	}
+	for state, c := range states {
+		for folder, hold := range folders {
+			for _, restart := range []bool{false, true} {
+				if restart && strings.Contains(state, "may yet fail") {
+					continue // it has ended then
+				}
+				t.Run(fmt.Sprintf("%s/%s/restart %v", state, folder, restart), func(t *testing.T) {
+					l := newUploads(t)
+					l.write(left, "theirs")
+					c.before(l)
+					copies := func() (n int) {
+						list, err := l.Replaced(l.ann)
+						require.NoError(t, err)
+						for _, r := range list {
+							b, err := os.ReadFile(l.replacedName(l.ann, r.ID))
+							if r.Path == c.path && err == nil && string(b) == "theirs" {
+								if _, busy := l.arriving.Load(r.ID); !busy {
+									n++
+									assert.Less(t, time.Since(r.Time), keepReplaced-leastKept+time.Minute, "time to notice")
+								}
+							}
+						}
+						return n
+					}
+					free := func() {}
+					if hold != nil {
+						free = hold(l)
+					}
+					l.now = l.now.Add(48 * time.Hour)
+					reads, runs := c.reads, 1
+					for look := range 3 {
+						if look == 1 && restart {
+							l.again()
+							if hold != nil {
+								reads, runs = reads+1, 2
+							}
+						}
+						l.after(10 * time.Minute)
+						assert.Equal(t, 1, copies())
+						assert.Len(t, l.read, reads, "it is read again only after a restart")
+						if hold != nil {
+							assert.Equal(t, "theirs", l.content(left))
+						}
+					}
+					if hold == nil {
+						runs = 0
+					}
+					assert.Equal(t, runs, strings.Count(l.log.String(), "Can't clean up"), "once for each run")
+					assert.NotContains(t, l.log.String(), "upload-")
+					assert.NotContains(t, l.log.String(), "Jar")
+
+					// Descriptions go by their age, which must not lead to another copy.
+					l.cleanReplaced(time.Now())
+					l.after(10 * time.Minute)
+					free()
+					for range 2 {
+						l.after(10 * time.Minute)
+						assert.Equal(t, []string{"a"}, l.files())
+						assert.Equal(t, 1, copies())
+					}
+					assert.Len(t, l.read, reads)
+					l.cleanReplaced(time.Now().Add(leastKept - time.Minute))
+					assert.Equal(t, 1, copies())
+				})
+			}
+		}
+	}
+}
+
+// The other copy may be about to go: a leftover that stays keeps its own until the owner had time to see it.
+func TestLeftoverThatOutlivesItsDescription(t *testing.T) {
+	l := newUploads(t)
+	l.write(left, "theirs")
+	l.describe(leftID, "a/Jar v1.FCStd", "old", 0)
+	l.removing = func() error { return syscall.EPERM }
+	l.after(0)
+	l.drop(l.ann, Replaced{ID: leftID})
+	l.now = l.now.Add(48 * time.Hour)
+	l.after(0)
+	assert.Equal(t, []string{"a/Jar v1.FCStd=theirs"}, l.replaced(), "no second one under an unknown name")
+}
+
+// If it can't be kept it gets a name that people see, but not where nothing may be changed.
+func TestLeftoverThatCannotBeKept(t *testing.T) {
+	l := newUploads(t)
+	l.write(left, "theirs")
+	l.describe(leftID, "a/Jar v1.FCStd", "old", 0)
+	kept := filepath.Join(l.ReplacedDir, l.ann.ID)
+	require.NoError(t, os.Chmod(kept, 0o500))
+	defer os.Chmod(kept, 0o700)
+	l.f.account.ReadOnly = true
+	l.after(0)
+	assert.Equal(t, []string{"a", left}, l.files())
+	l.f.account.ReadOnly = false
+	l.after(0)
+	files := l.files()
+	require.Len(t, files, 2)
+	assert.Contains(t, files[1], "a/Jar v1.sync-conflict-")
+	assert.Equal(t, "theirs", l.content(files[1]))
+}
+
+// What is written after the copy was made is not in it, so the file must stay for the next look.
+func TestLeftoverThatChanges(t *testing.T) {
+	l := newUploads(t)
+	l.write(left, "theirs")
+	l.describe(leftID, "a/Jar v1.FCStd", "newest", 0) // so what is read is kept already
+	l.reading = func(string) {
+		l.reading = nil
+		time.Sleep(20 * time.Millisecond) // the clock of the file system is coarse
+		l.write(left, "newest")
+	}
+	l.removing = func() error { t.Error("it is removed though it has changed"); return syscall.EPERM }
+	l.after(0)
+	assert.Equal(t, "newest", l.content(left))
+	assert.NotContains(t, l.log.String(), "Can't clean up", "it is no failure")
+	l.removing = nil
+	l.after(0)
+	assert.Equal(t, []string{"a"}, l.files())
+}
+
+// Uploads whose temporary file can't be removed although the folder can be written.
+func TestUploadThatLeavesAFile(t *testing.T) {
+	start := func(swapping func(l *lib) func(string)) (*lib, error) {
+		l := newUploads(t)
+		l.write("Jar v1.FCStd", "old")
+		l.removing = func() error { return syscall.EPERM }
+		l.swapping = swapping(l)
+		_, err := l.upload("Jar v1.FCStd", "mine", Condition{IfMatch: sha("old")})
+		return l, err
+	}
+	check := func(l *lib, want ...string) {
+		for range 3 {
+			assert.Equal(t, want, l.replaced())
+			assert.Len(t, l.files(), 2)
+			l.after(10 * time.Minute)
+		}
+		assert.Equal(t, 1, strings.Count(l.log.String(), "Can't clean up"))
+		l.removing = nil
+		l.after(10 * time.Minute)
+		assert.Equal(t, want, l.replaced())
+		assert.Equal(t, []string{"Jar v1.FCStd"}, l.files())
+	}
+	l, err := start(func(*lib) func(string) { return nil })
+	require.NoError(t, err)
+	assert.Equal(t, "mine", l.content("Jar v1.FCStd"))
+	check(l, "Jar v1.FCStd=old")
+
+	l, err = start(func(l *lib) func(string) {
+		return func(moment string) {
+			l.write("other", moment)
+			l.rename("other", "Jar v1.FCStd")
+		}
+	})
+	assert.Error(t, err)
+	assert.Equal(t, "undo", l.content("Jar v1.FCStd"))
+	check(l, "Jar v1.FCStd=before", "Jar v1.FCStd=old")
 }
 
 // Syncthing names its own temporary files after those of people.

@@ -19,8 +19,9 @@ import (
 	"github.com/deweysasser/freecad-librarian/internal/store"
 )
 
-// keepReplaced is how long a file that an upload has replaced can be had back.
-const keepReplaced = 30 * 24 * time.Hour
+// keepReplaced is how long a file that an upload has replaced can be had back. At least leastKept of that
+// is left when the file that it is a copy of is removed.
+const keepReplaced, leastKept = 30 * 24 * time.Hour, 7 * 24 * time.Hour
 
 // Replaced is a file that an upload has replaced.
 type Replaced struct {
@@ -28,7 +29,7 @@ type Replaced struct {
 	Path   string // where it was
 	SHA256 string
 	Size   int64
-	Time   time.Time // when it was replaced
+	Time   time.Time // when it was replaced, or got more time; see kept
 }
 
 // A replaced file is ReplacedDir/account/ID, and what is known of it has infoExt added. That is
@@ -56,7 +57,7 @@ func (l *Library) keep(ctx context.Context, a store.Account, id, p string, from 
 	})
 	r.SHA256 = hex.EncodeToString(hash.Sum(nil))
 	if err == nil {
-		err = writeWhole(name+infoExt, func(w io.Writer) error { return json.NewEncoder(w).Encode(r) })
+		err = l.describe(a, r)
 	}
 	if err == nil {
 		err = syncDir(filepath.Dir(name))
@@ -66,6 +67,39 @@ func (l *Library) keep(ctx context.Context, a store.Account, id, p string, from 
 		return Replaced{}, err
 	}
 	return r, nil
+}
+
+func (l *Library) describe(a store.Account, r Replaced) error {
+	return writeWhole(l.replacedName(a, r.ID)+infoExt, func(w io.Writer) error { return json.NewEncoder(w).Encode(r) })
+}
+
+// kept tells whether there is a copy already of what the upload id has left, which was saved as p, and
+// sees to it that the copy has time left. The ID of such a copy begins with id. One of another path does
+// not count, as its owner would not find it, nor one of an upload under way, which may drop it again.
+func (l *Library) kept(a store.Account, id, p, sha string) (bool, error) {
+	l.aging.Lock()
+	defer l.aging.Unlock()
+	list, err := l.Replaced(a)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range list {
+		if _, busy := l.arriving.Load(r.ID); busy || r.SHA256 != sha || r.Path != p && !strings.HasPrefix(r.ID, id) {
+			continue
+		}
+		if info, err := os.Stat(l.replacedName(a, r.ID)); err != nil || info.Size() != r.Size {
+			continue
+		}
+		if time.Since(r.Time) <= keepReplaced-leastKept {
+			return true, nil
+		}
+		r.Time = time.Now().UTC()
+		if err := l.describe(a, r); err != nil {
+			return false, err
+		}
+		return true, syncDir(filepath.Dir(l.replacedName(a, r.ID)))
+	}
+	return false, nil
 }
 
 func writeSynced(name string, write func(io.Writer) error) error {
@@ -83,6 +117,7 @@ func writeSynced(name string, write func(io.Writer) error) error {
 // writeWhole writes a file that has its name only once it is complete.
 func writeWhole(name string, write func(io.Writer) error) error {
 	tmp := name + ".tmp"
+	_ = os.Remove(tmp) // from a crash
 	err := writeSynced(tmp, write)
 	if err == nil {
 		err = os.Rename(tmp, name)
@@ -172,6 +207,8 @@ func (l *Library) OpenReplaced(a store.Account, id string) (*os.File, Replaced, 
 
 // cleanReplaced removes what is too old, and what a crash has left without a description.
 func (l *Library) cleanReplaced(now time.Time) {
+	l.aging.Lock()
+	defer l.aging.Unlock()
 	accounts, err := os.ReadDir(l.ReplacedDir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		l.log.Err(cause(err)).Msg("Can't remove old replaced files")
