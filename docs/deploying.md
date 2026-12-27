@@ -158,6 +158,12 @@ The two secrets come from the environment only, so that no list of processes has
 
 For Bambuddy, each person makes an API key there and saves it on this server's page. Files then arrive as theirs. In
 our test with Bambuddy 1.4.1 only an administrator could make such a key, so you may have to do that for people.
+The key needs “Manage Library” and “Read Status”. Its owner needs the rights to upload files, and to see and delete
+their own; Bambuddy's group Operators has them.
+
+People can remove files that they sent before when they send a new one. This server only moves those to Bambuddy's
+trash, one by one, and only if their content is what was sent. It never empties the trash; Bambuddy does, by default after
+30 days. Files are remembered for the address in `FCL_BAMBUDDY_URL`, so with another address the list starts empty.
 
 ## People and folders
 

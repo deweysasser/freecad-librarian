@@ -79,6 +79,7 @@ func (s *Server) routes() []Route {
 		{"POST /api/v1/files/{id}/retry", OwnerWrite, s.retry},
 		{"GET /api/v1/files/{id}/3mf", Reader, s.exportable},
 		{"POST /api/v1/files/{id}/3mf", Reader, s.export},
+		{"GET /api/v1/files/{id}/sent", Reader, s.listSent},
 
 		{"GET /api/v1/jobs/{id}", SignedIn, s.job},
 		{"GET /api/v1/jobs/{id}/file", SignedIn, s.limited(s.downloadJob)},
@@ -88,6 +89,8 @@ func (s *Server) routes() []Route {
 		{"DELETE /api/v1/bambuddy/key", BrowserOnly, s.deleteBambuddyKey},
 		{"PUT /api/v1/bambuddy/folder", BrowserOnly, s.saveBambuddyFolder},
 		{"DELETE /api/v1/bambuddy/folder", BrowserOnly, s.deleteBambuddyFolder},
+		{"PUT /api/v1/bambuddy/remove-older", BrowserOnly, s.removeOlder(true)},
+		{"DELETE /api/v1/bambuddy/remove-older", BrowserOnly, s.removeOlder(false)},
 
 		{"GET /api/v1/replaced", SignedIn, s.replaced},
 		{"GET /api/v1/replaced/{id}", SignedIn, s.limited(s.downloadReplaced)},
@@ -292,6 +295,7 @@ var refusals = []struct {
 	// Not 401 or 403, which would be about this server.
 	{bambuddy.ErrKey, http.StatusConflict, "bambuddy_key"},
 	{bambuddy.ErrRights, http.StatusConflict, "bambuddy_rights"},
+	{bambuddy.ErrRead, http.StatusConflict, "bambuddy_rights"},
 	{bambuddy.ErrFolder, http.StatusConflict, "bambuddy_folder"},
 	{bambuddy.ErrFailed, http.StatusBadGateway, "bambuddy_failed"},
 }

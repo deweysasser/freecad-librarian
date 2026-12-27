@@ -8,7 +8,8 @@ A web library for FreeCAD designs. It watches a folder for each person, groups f
 - Tags, and a search over names, notes and tags.
 - Upload and download, on the page or through an [API](docs/api.md) with tokens. An upload never overwrites silently,
   and what it replaces is kept for 30 days.
-- 3MF files of the bodies in a design, to download or to send to Bambuddy.
+- 3MF files of the bodies in a design, to download or to send to Bambuddy. Older versions that you sent
+  there can be moved to its trash with it.
 - Sign-in through OpenID Connect. People see their own designs, and those that others have tagged `public`.
 - FreeCAD runs in containers of its own that are thrown away, as a design can run code.
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,104 @@ type prints struct {
 	arrived  int
 	uploaded []string // key, folder and name of each
 	content  string
+
+	// What there is, by ID. See aboutFile.
+	files      map[int]*printed
+	users      map[string]int // by key; 1 if it isn't here
+	admin      bool           // everybody sees and may delete all
+	noRead     bool
+	noDelete   bool                  // the user there may not
+	refuse     int                   // the answer to a DELETE, if not 0
+	failUpload int                   // the answer to an upload, if not 0
+	lose       bool                  // the answer to an upload never comes
+	hangUp     bool                  // after a DELETE was done
+	asked      []string              // everything but uploads and folders, as method and path
+	before     func(r *http.Request) // if not nil, it is called with each of those
+}
+
+// printed is a file in Bambuddy.
+type printed struct {
+	name, folderName, path, sha256 string
+	size, folder, user             int
+	trashed                        bool
+}
+
+func (p *prints) user(key string) int {
+	if u, ok := p.users[key]; ok {
+		return u
+	}
+	return 1
+}
+
+// aboutFile answers as Bambuddy 1.4.1 did when it was tried.
+func (p *prints) aboutFile(w http.ResponseWriter, r *http.Request, key string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.before != nil {
+		p.before(r)
+	}
+	p.asked = append(p.asked, r.Method+" "+strings.TrimPrefix(r.URL.Path, "/api/v1/"))
+	say := func(status int, v any) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	detail := func(status int, text string) { say(status, map[string]string{"detail": "SECRET " + text}) }
+	user := p.user(key)
+	if r.URL.Path == "/api/v1/auth/me" {
+		rights := []string{"library:upload", "library:read_own"}
+		if !p.noDelete {
+			rights = append(rights, "library:delete_own")
+		}
+		say(200, map[string]any{"id": user, "username": "SECRET", "permissions": rights})
+		return
+	}
+	id, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/library/files/"))
+	f := p.files[id]
+	switch {
+	case err != nil:
+		detail(404, "Not Found")
+	case r.Method == "GET" && p.noRead:
+		detail(403, "no can_read_status")
+	case f == nil || f.trashed:
+		detail(404, "File not found")
+	case r.Method == "GET" && f.user != user && !p.admin:
+		detail(404, "File not found")
+	case r.Method == "GET":
+		answer := map[string]any{"id": id, "filename": f.name, "file_path": f.path, "file_size": f.size, "file_hash": f.sha256,
+			"created_by_id": f.user, "is_external": false, "folder_id": nil, "folder_name": nil} // also of an external one
+		if f.user == 0 {
+			answer["created_by_id"] = nil
+		}
+		if f.folder != 0 {
+			answer["folder_id"], answer["folder_name"] = f.folder, f.folderName
+		}
+		say(200, answer)
+	case r.Method != "DELETE":
+		detail(405, "Method Not Allowed")
+	case p.refuse != 0:
+		detail(p.refuse, "no")
+	case f.user != user && !p.admin:
+		detail(403, "You can only delete your own files")
+	default:
+		f.trashed = true
+		if p.hangUp {
+			panic(http.ErrAbortHandler)
+		}
+		say(200, map[string]any{"status": "success", "trashed": !strings.HasPrefix(f.path, "/")})
+	}
+}
+
+// removals is the files that Bambuddy was asked to remove, in this order, and forgets them.
+func (p *prints) removals() (all []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.asked {
+		if !strings.HasPrefix(a, "GET ") {
+			all = append(all, a)
+		}
+	}
+	p.asked = nil
+	return all
 }
 
 func (p *prints) allow(key string) {
@@ -55,8 +154,16 @@ func (p *prints) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"detail":"SECRET of Bambuddy, `+key+`"}`)
 		return
 	}
+	if r.URL.Path != "/api/v1/library/files" && r.URL.Path != "/api/v1/library/folders" {
+		p.aboutFile(w, r, key)
+		return
+	}
 	if r.Method == http.MethodGet {
 		_, _ = io.WriteString(w, `[{"id":7,"name":"Lids","can_write":true,"children":[]}]`)
+		return
+	}
+	if p.failUpload != 0 {
+		w.WriteHeader(p.failUpload)
 		return
 	}
 	f, h, err := r.FormFile("file")
@@ -72,6 +179,18 @@ func (p *prints) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer p.mu.Unlock()
 	p.uploaded = append(p.uploaded, key+" "+r.URL.RawQuery+" "+h.Filename)
 	p.content = string(b)
+	if p.files == nil {
+		p.files = map[int]*printed{}
+	}
+	folder, _ := strconv.Atoi(r.URL.Query().Get("folder_id"))
+	n := printed{name: h.Filename, path: "archive/library/files/x.3mf", sha256: sha(string(b)), size: len(b), folder: folder, user: p.user(key)}
+	if folder != 0 {
+		n.folderName = "Lids"
+	}
+	p.files[len(p.uploaded)] = &n
+	if p.lose {
+		panic(http.ErrAbortHandler)
+	}
 	_, _ = fmt.Fprintf(w, `{"id":%d}`, len(p.uploaded))
 }
 
@@ -280,7 +399,7 @@ func TestExportFails(t *testing.T) {
 	for _, p := range []*person{f.ann, f.bob} {
 		x := &job{ID: "y" + p.Name, File: d.Current.ID, account: p.ID, mine: p == f.ann, exported: d.Current, State: making}
 		f.jobs.add(x)
-		f.run(x, d.Current, nil, nil, func() {})
+		f.run(x, d.Current, nil, nil, nil, func() {})
 		got := f.ends(p, x.ID)
 		assert.Equal(t, broken, got.State)
 		assert.Equal(t, "export_failed", got.Error)
@@ -537,7 +656,7 @@ func TestSendingLooksAgain(t *testing.T) {
 		f.jobs.add(x)
 		chosen, err := choose(bodies, nil, false)
 		require.NoError(t, err)
-		f.run(x, v, chosen, nil, func() {})
+		f.run(x, v, chosen, nil, nil, func() {})
 		got, ok := f.jobs.find(f.bob.ID, id)
 		require.True(t, ok)
 		return got
@@ -554,7 +673,7 @@ func TestSendingLooksAgain(t *testing.T) {
 	assert.Equal(t, "not_found", send("e").Error)
 	own := &job{ID: "own", File: hook, To: "bambuddy", account: f.bob.ID, mine: true, State: making}
 	f.jobs.add(own)
-	f.run(own, v, []convert.Chosen{{Name: "Body"}}, nil, func() {})
+	f.run(own, v, []convert.Chosen{{Name: "Body"}}, nil, nil, func() {})
 	assert.Equal(t, "not_found", own.Error, "nor their own, once the account is disabled")
 	assert.Len(t, f.prints.uploaded, 2)
 	assert.Empty(t, f.kept())

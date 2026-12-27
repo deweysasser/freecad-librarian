@@ -91,17 +91,26 @@ function tests() {
   let server, base, browser, page, problems;
 
   // A Bambuddy with one key and two folders. What arrives is in got; hold makes it wait, and broken hangs up after that.
-  const kitchen = [{id: 7, name: 'Kitchen', children: [{id: 8, name: 'Lids <b>', children: []}]}], prints = {got: [], hold: null, broken: false, folders: kitchen};
+  // What it has is in files, by ID, and gone is what it was asked to remove.
+  const kitchen = [{id: 7, name: 'Kitchen', children: [{id: 8, name: 'Lids <b>', children: []}]}], prints = {got: [], hold: null, broken: false, folders: kitchen, files: new Map(), gone: [], next: 1};
   const bambuddy = require('node:http').createServer(async (r, w) => {
     const chunks = [];
     for await (const c of r) chunks.push(c);
     const answer = (status, v) => { w.writeHead(status, {'Content-Type': 'application/json'}); w.end(JSON.stringify(v)); };
     if (r.headers['x-api-key'] !== 'bb_good') return answer(401, {detail: 'no'});
+    const id = Number(r.url.match(/^\/api\/v1\/library\/files\/(\d+)$/)?.[1]), found = prints.files.get(id), body = Buffer.concat(chunks);
+    if (r.url === '/api/v1/auth/me') return answer(200, {id: 3, permissions: ['library:delete_own']});
+    if (id && !found) return answer(404, {detail: 'File not found'});
+    if (id && r.method === 'GET') return answer(200, {id, ...found});
+    if (r.method === 'DELETE') { prints.gone.push(id); prints.files.delete(id); return answer(200, {status: 'success', trashed: true}); }
     if (r.method === 'GET') return prints.folders ? answer(200, prints.folders) : answer(500, {});
-    prints.got.push({url: r.url, text: Buffer.concat(chunks).toString()});
+    prints.got.push({url: r.url, text: body.toString()});
     await prints.hold;
     if (prints.broken) return r.socket.destroy();
-    answer(200, {id: prints.got.length});
+    const content = body.subarray(body.indexOf('\r\n\r\n') + 4, body.lastIndexOf('\r\n--')), folder = Number(new URL(r.url, 'http://x').searchParams.get('folder_id'));
+    prints.files.set(prints.next, {filename: body.toString().match(/filename="([^"]*)"/)[1], file_path: 'archive/library/files/x.3mf', file_size: content.length,
+      file_hash: require('node:crypto').createHash('sha256').update(content).digest('hex'), folder_id: folder || null, folder_name: null, created_by_id: 3, is_external: false});
+    answer(200, {id: prints.next++});
   });
 
   const put = (name, text) => {
@@ -1147,6 +1156,126 @@ function tests() {
     await setDefault('(no folder)');
     assert.equal((await api('bambuddy')).folder, null);
     await dropKey();
+  });
+
+  test('files that were sent before are removed from Bambuddy if they are ticked, once the new one is there', async () => {
+    await setKey('bb_good');
+    const lines = () => page.locator('#export .sent li').evaluateAll(all => all.map(li => [li.textContent.trim(), li.querySelector('input').checked, li.querySelector('input').disabled]));
+    const ticks = async () => (await lines()).map(l => l[1]), ready = () => until(() => sendIt().isEnabled(), 10), today = new Date().toLocaleDateString('sv');
+    const box = name => page.locator('#export .sent li', {hasText: name}).locator('input'), setting = () => page.getByLabel('Remove older versions');
+    const status = '#e-body [role=status]', shot = async name => process.env.SHOTS && await page.screenshot({path: path.join(process.env.SHOTS, name + '.png')});
+    const again = async version => {
+      await open('Flask');
+      await page.locator('#d-versions .v', {hasText: `Flask ${version}.FCStd`}).getByRole('button', {name: 'Export 3MF'}).click();
+      await page.locator('#export .bodies li').first().waitFor();
+      await ready();
+    };
+    const send = async () => {
+      prints.gone = [];
+      await sendIt().click();
+      await sees(status, 'is in Bambuddy now');
+      await ready();
+      return page.textContent(status);
+    };
+    await makeable('Flask', 'box 3 3 3 bodies Cup');
+    await ready();
+    assert.deepEqual(await lines(), []);
+    await page.getByLabel('Folder in Bambuddy').selectOption('Kitchen/Lids <b>');
+    const first = prints.next;
+    await send();
+    put('ann/exports/Flask v2.FCStd', 'box 4 4 4 bodies Cup');
+    await until(async () => { const {current} = await api('designs/' + await idOf('Flask')); return current.version === 'v2' && current.conversion.status === 'ready'; });
+
+    // Without the setting nothing is ticked, and nothing goes.
+    await again('v2');
+    assert.deepEqual(await lines(), [[`Flask v1.3mf Kitchen/Lids <b> · sent ${today}`, false, false]]);
+    const asked = posts();
+    assert.ok(!(await send()).includes('trash'));
+    assert.deepEqual([prints.gone, 'remove' in asked[0]], [[], false]);
+    assert.deepEqual(await lines(), [[`Flask v2.3mf sent ${today} · the same version`, false, false], [`Flask v1.3mf Kitchen/Lids <b> · sent ${today}`, false, false]]);
+
+    await page.goto(base);
+    await page.click('#open-account');
+    await sees('#a-bambuddy', 'It needs “Manage Library” and “Read Status” there.');
+    assert.equal(await setting().isChecked(), false);
+    await setting().check();
+    await sees('#a-bambuddy [role=status]', 'Older versions will be ticked for removal.');
+    await shot('setting');
+    await page.route('**/bambuddy/remove-older', r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"internal","message":"The disk is full."}'}));
+    await setting().click();
+    await sees('#note', 'The disk is full.');
+    assert.equal(await setting().isChecked(), true);
+
+    // Only an older one is ticked: not the same version, and never a newer one.
+    await again('v1');
+    assert.deepEqual(await ticks(), [false, false]);
+    assert.match((await lines())[0][0], /a newer version/);
+    await again('v2');
+    assert.deepEqual(await ticks(), [false, true]);
+    await shot('sent');
+    // What was unticked by hand stays so when the list is loaded again.
+    await box('v1').uncheck();
+    await page.evaluate(() => document.querySelector('#open-account').click());
+    await setting().waitFor();
+    await Promise.all([page.waitForResponse(/\/sent$/), page.locator('#account [data-close]').click()]);
+    await ready();
+    assert.deepEqual(await ticks(), [false, false]);
+
+    // It has changed there: it is not ticked, and what can't go can't be ticked.
+    Object.assign(prints.files.get(first), {filename: 'Mine <i>.3mf', folder_id: 7});
+    await again('v2');
+    assert.deepEqual((await lines())[1], [`Mine <i>.3mf Kitchen · sent ${today} · moved since then · it was “Flask v1.3mf” when you sent it`, false, false]);
+    const hash = prints.files.get(first).file_hash;
+    prints.files.get(first).file_hash = 'x';
+    await page.setViewportSize({width: 390, height: 800});
+    await again('v2');
+    assert.deepEqual((await lines())[1].slice(1), [false, true]);
+    await sees('#export .sent', 'It can’t be removed from here. Its content is not what was sent any more.');
+    await page.locator('#export .sent').scrollIntoViewIfNeeded();
+    await shot('sent-phone');
+    await page.setViewportSize({width: 1280, height: 720});
+    prints.files.get(first).file_hash = hash;
+
+    // It changes after the person has seen it.
+    await again('v2');
+    await box('Mine').check();
+    prints.files.get(first).filename = 'Mine again.3mf';
+    assert.match(await send(), /is in Bambuddy now\. Not removed: “Mine <i>.3mf”\. It has changed in Bambuddy since you saw it\./);
+    assert.deepEqual(prints.gone, []);
+
+    // A send that fails removes nothing.
+    await box('Mine again').check();
+    prints.broken = true;
+    await sendIt().click();
+    await sees(status, 'Nothing was removed.');
+    prints.broken = false;
+    assert.deepEqual(prints.gone, []);
+    // Otherwise it goes, but only once the new file is there.
+    await ready();
+    assert.equal(await box('Mine again').isChecked(), true);
+    let go;
+    prints.hold = new Promise(ok => { go = ok; });
+    await sendIt().click();
+    await sees('#e-body', 'Sending it to Bambuddy…');
+    assert.equal(await page.locator('#export .sent input:enabled').count(), 0);
+    assert.deepEqual(prints.gone, []);
+    prints.hold = null;
+    go();
+    await sees(status, 'Moved to Bambuddy’s trash: “Mine again.3mf”.');
+    assert.deepEqual(prints.gone, [first]);
+    await ready();
+    await shot('removed');
+    assert.ok((await lines()).every(l => l[0].startsWith('Flask v2.3mf')));
+
+    // Without the list nothing is removed, but a file can be sent.
+    await page.route('**/sent', r => r.fulfill({status: 502, contentType: 'application/json', body: '{"error":"bambuddy_failed","message":"No answer."}'}));
+    await again('v2');
+    await sees('#e-body', 'What you have sent before can’t be shown, so nothing will be removed. No answer.');
+    await page.unroute('**/sent');
+    await page.locator('#export').getByRole('button', {name: 'Try again'}).click();
+    await page.locator('#export .sent li').first().waitFor();
+    await dropKey();
+    await fetch(base + '/api/v1/bambuddy/remove-older', {method: 'DELETE'});
   });
 
   test('after an uncertain end it says to look in Bambuddy first', async () => {

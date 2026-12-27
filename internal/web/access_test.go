@@ -64,16 +64,20 @@ var access = map[string]struct {
 
 	"GET /api/v1/files/{id}/3mf":  {target: "/api/v1/files/{file}/3mf", owner: 200, other: 404, public: 200, out: 401, read: 200, write: 200, disabled: 401},
 	"POST /api/v1/files/{id}/3mf": {target: "/api/v1/files/{file}/3mf", body: `{}`, owner: 202, other: 404, public: 202, out: 401, read: 403, write: 202, disabled: 401},
+	// ann has a key for Bambuddy, and bob has none.
+	"GET /api/v1/files/{id}/sent": {target: "/api/v1/files/{file}/sent", owner: 200, other: 404, public: 409, out: 401, read: 200, write: 200, disabled: 401},
 	"GET /api/v1/jobs/{id}":       {target: "/api/v1/jobs/{job}", owner: 200, other: 404, public: 404, out: 401, read: 200, write: 200, disabled: 401},
 	"GET /api/v1/jobs/{id}/file":  {target: "/api/v1/jobs/{job}/file", owner: 200, other: 404, public: 404, out: 401, read: 200, write: 200, disabled: 401},
 
 	"GET /api/v1/bambuddy": {target: "/api/v1/bambuddy", owner: 200, other: 200, public: 200, out: 401, read: 200, write: 200, disabled: 401},
 	// ann has a key, and bob has none.
-	"GET /api/v1/bambuddy/folders":   {target: "/api/v1/bambuddy/folders", owner: 200, other: 409, public: 409, out: 401, read: 200, write: 200, disabled: 401},
-	"PUT /api/v1/bambuddy/key":       {target: "/api/v1/bambuddy/key", body: `{"key":"bb_new"}`, owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
-	"DELETE /api/v1/bambuddy/key":    {target: "/api/v1/bambuddy/key", owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
-	"PUT /api/v1/bambuddy/folder":    {target: "/api/v1/bambuddy/folder", body: `{"id":7,"path":"Lids"}`, owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
-	"DELETE /api/v1/bambuddy/folder": {target: "/api/v1/bambuddy/folder", owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
+	"GET /api/v1/bambuddy/folders":         {target: "/api/v1/bambuddy/folders", owner: 200, other: 409, public: 409, out: 401, read: 200, write: 200, disabled: 401},
+	"PUT /api/v1/bambuddy/key":             {target: "/api/v1/bambuddy/key", body: `{"key":"bb_new"}`, owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
+	"DELETE /api/v1/bambuddy/key":          {target: "/api/v1/bambuddy/key", owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
+	"PUT /api/v1/bambuddy/folder":          {target: "/api/v1/bambuddy/folder", body: `{"id":7,"path":"Lids"}`, owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
+	"DELETE /api/v1/bambuddy/folder":       {target: "/api/v1/bambuddy/folder", owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
+	"PUT /api/v1/bambuddy/remove-older":    {target: "/api/v1/bambuddy/remove-older", owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
+	"DELETE /api/v1/bambuddy/remove-older": {target: "/api/v1/bambuddy/remove-older", owner: 204, other: 204, public: 204, out: 401, read: 403, write: 403, disabled: 401},
 
 	"GET /api/v1/replaced":      {target: "/api/v1/replaced", owner: 200, other: 200, public: 200, out: 401, read: 200, write: 200, disabled: 401},
 	"GET /api/v1/replaced/{id}": {target: "/api/v1/replaced/{replaced}", owner: 200, other: 404, public: 404, out: 401, read: 200, write: 200, disabled: 401},

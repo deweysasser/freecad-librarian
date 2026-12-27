@@ -45,7 +45,7 @@ func TestBambuddyFolder(t *testing.T) {
 func TestOlderDatabaseKeepsKeys(t *testing.T) {
 	now := slices.Clone(migrations)
 	defer func() { migrations = now }()
-	for _, had := range []int{3, 4, 5} {
+	for _, had := range []int{3, 4, 5, 6} {
 		name, ctx, k := filepath.Join(t.TempDir(), "x.db"), t.Context(), sealer(t, "a")
 		migrations = now[:had]
 		s, err := Open(name)
@@ -53,6 +53,9 @@ func TestOlderDatabaseKeepsKeys(t *testing.T) {
 		ann, err := s.CreateAccount(ctx, Account{Issuer: "i", Subject: "ann", Dir: "ann"})
 		require.NoError(t, err)
 		require.NoError(t, s.SetBambuddyKey(ctx, k, ann.ID, "bb_x"))
+		if had == 6 {
+			require.NoError(t, s.SetBambuddyFolder(ctx, ann.ID, Folder{8, "Old"}))
+		}
 		require.NoError(t, s.Close())
 
 		migrations = now
@@ -61,6 +64,14 @@ func TestOlderDatabaseKeepsKeys(t *testing.T) {
 		key, err := s.BambuddyKey(ctx, k, ann.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "bb_x", key)
+		if had == 6 {
+			folder, err := s.BambuddyFolder(ctx, ann.ID)
+			require.NoError(t, err)
+			assert.Equal(t, &Folder{8, "Old"}, folder)
+		}
+		older, err := s.RemoveOlder(ctx, ann.ID)
+		require.NoError(t, err)
+		assert.False(t, older)
 		require.NoError(t, s.SetBambuddyFolder(ctx, ann.ID, Folder{7, "Lids"}))
 		require.NoError(t, s.Close())
 	}

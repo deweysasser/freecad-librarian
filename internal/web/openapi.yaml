@@ -413,10 +413,51 @@ paths:
                 bodies_id: {type: string, description: "Of the list. Needed with `bodies`. If the list has changed since, the answer is 409 `changed`"}
                 to: {type: string, enum: [download, bambuddy], default: download}
                 folder: {type: integer, description: "A folder's `id` in Bambuddy; without it the file is outside all folders"}
+                remove:
+                  type: array
+                  maxItems: 500
+                  description: "Only to Bambuddy: files that the person has sent of this design, from `/files/{id}/sent`. Each goes to Bambuddy's trash once the new file has surely arrived, if it is still as in that list. Without this nothing is removed, whatever the person's setting is"
+                  items: {type: object, required: [id, seen], additionalProperties: false, properties: {id: {type: integer, minimum: 1}, seen: {type: string, description: As in the list}}}
       responses:
         "202":
           description: The job
           content: {application/json: {schema: {$ref: "#/components/schemas/Job"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/files/{id}/sent:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    get:
+      summary: What the person has sent to Bambuddy of the design of this version, and is still there
+      x-error-codes: [not_found, bambuddy_off, no_bambuddy_key, bambuddy_key, bambuddy_rights, bambuddy_failed, too_many]
+      description: |
+        Only what they sent themselves from here, the last one first, as it is in Bambuddy now. What is gone from there, or in its trash,
+        is not listed. Files that were sent before the server kept this list are not in it.
+      responses:
+        "200":
+          description: The files
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sent:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: {type: integer, description: Bambuddy's}
+                        name: {type: string}
+                        sent_as: {type: string, description: "The name it had when it was sent, if it has another now"}
+                        version: {type: string, description: "Such as `v3`, or empty"}
+                        order: {type: string, enum: [older, same, newer], description: "Than the version in the address"}
+                        time: {type: string, format: date-time, description: When it was sent}
+                        size: {type: integer}
+                        folder: {type: integer, description: Not there if it is in none}
+                        folder_name: {type: string, description: "Without the folders above it"}
+                        moved: {type: boolean, description: It is in another folder than it was sent to}
+                        problem: {type: string, description: "Why it can't be removed from here, for people"}
+                        ticked: {type: boolean, description: "The person wants older versions to be removed, and this one is older, and was not renamed or moved"}
+                        seen: {type: string, description: "Stands for the file as it is now. To remove it, send this with the `id`. Not there if it can't be removed"}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/jobs/{id}:
     parameters:
@@ -456,6 +497,7 @@ paths:
                   "on": {type: boolean, description: The server can send to Bambuddy}
                   problem: {type: string, description: "Why not, or empty"}
                   key: {type: boolean, description: The person has saved an API key. Nothing shows the key itself}
+                  remove_older: {type: boolean, description: "The person wants older versions to be `ticked` in `/files/{id}/sent`. That alone removes nothing"}
                   folder:
                     type: [object, "null"]
                     description: "The person's default folder, or null. The page chooses it at first; a job without `folder` does not use it. It may be gone from Bambuddy, or have another path there: compare the `id` with the folders"
@@ -520,6 +562,22 @@ paths:
       security: [{session: []}]
       responses:
         "204": {description: There is none now}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/bambuddy/remove-older:
+    put:
+      summary: Have older versions ticked for removal from Bambuddy when a file is sent
+      x-error-codes: [browser_only, bambuddy_off]
+      description: It changes only what is `ticked` in `/files/{id}/sent`.
+      security: [{session: []}]
+      responses:
+        "204": {description: Saved}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      summary: Have nothing ticked for removal
+      x-error-codes: [browser_only]
+      security: [{session: []}]
+      responses:
+        "204": {description: Saved}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/replaced:
     get:
@@ -651,10 +709,12 @@ components:
         file: {type: string, description: ID of the version}
         to: {type: string, enum: [download, bambuddy]}
         name: {type: string, description: "The 3MF's name"}
-        state: {type: string, enum: [making, sending, done, failed]}
+        state: {type: string, enum: [making, sending, removing, done, failed], description: "`removing` comes after the file has arrived in Bambuddy"}
         size: {type: integer}
         result: {type: string, description: "Where to download it, once it is done"}
-        bambuddy_id: {type: integer, description: "The new file's ID in Bambuddy. Files that were sent before stay there"}
+        bambuddy_id: {type: integer, description: "The new file's ID in Bambuddy. Files that were sent before stay there, but for those in `removed`"}
+        removed: {type: array, description: "What was moved to Bambuddy's trash, of what `remove` named. What was gone before is in neither list", items: {type: object, properties: {id: {type: integer}, name: {type: string}}}}
+        not_removed: {type: array, description: "What was not. The new file was sent all the same", items: {type: object, properties: {id: {type: integer}, name: {type: string}, reason: {type: string, description: For people}}}}
         until: {type: string, format: date-time, description: When it is forgotten at the latest}
         error:
           type: string

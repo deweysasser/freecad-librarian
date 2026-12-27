@@ -34,7 +34,7 @@ var grantsSchema string
 
 // migrations bring a database up to date. The database's user_version counts those it has.
 // Only ever add to the end.
-var migrations = []string{schema, authSchema, secretSchema, linksSchema, grantsSchema, folderSchema}
+var migrations = []string{schema, authSchema, secretSchema, linksSchema, grantsSchema, folderSchema, sentSchema}
 
 // Store is the database. It is safe for concurrent use.
 type Store struct {

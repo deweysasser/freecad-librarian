@@ -52,6 +52,8 @@ const (
 	sending = "sending" // to Bambuddy
 	done    = "done"
 	broken  = "failed"
+
+	removing = "removing" // from Bambuddy what the person ticked. The new file has arrived
 )
 
 // job is an export that a person asked for. Only they can see it.
@@ -68,6 +70,9 @@ type job struct {
 	Error      string    `json:"error,omitempty"`
 	Message    string    `json:"message,omitempty"`
 	Detail     string    `json:"detail,omitempty"` // for the design's owner only
+
+	Removed    []outcome `json:"removed,omitempty"` // from Bambuddy, of what the person asked for
+	NotRemoved []outcome `json:"not_removed,omitempty"`
 
 	account   string // who asked
 	mine      bool   // the design is the person's own
@@ -314,11 +319,12 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 		BodiesID string    `json:"bodies_id"`
 		To       string    `json:"to"`
 		Folder   *int      `json:"folder"`
+		Remove   []removal `json:"remove"`
 	}
 	err := decode(r, &in)
 	in.To = cmp.Or(in.To, "download")
 	push := in.To == "bambuddy"
-	if err == nil && (!push && in.To != "download" || !push && in.Folder != nil || in.Bodies != nil && in.BodiesID == "") {
+	if err == nil && (!push && in.To != "download" || !push && in.Folder != nil || in.Bodies != nil && in.BodiesID == "" || !removable(in.Remove, push)) {
 		err = store.ErrBadQuery
 	}
 	if err == nil && push {
@@ -363,14 +369,15 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 		if push {
 			defer s.sends.free(account)
 		}
-		s.run(x, file, chosen, in.Folder, func() { s.exporting.free(account) })
+		s.run(x, file, chosen, in.Folder, in.Remove, func() { s.exporting.free(account) })
 	})
 	reply(w, http.StatusAccepted, now)
 }
 
 // run does a job. It calls made when the 3MF is made, or can't be.
-func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *int, made func()) {
+func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *int, remove []removal, made func()) {
 	id := 0
+	var removed, kept []outcome
 	data, err := s.queue.Export(s.life, x.account, file, chosen)
 	if err == nil {
 		err = s.jobs.keep(x, data)
@@ -379,7 +386,10 @@ func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *i
 	made()
 	if err == nil && x.To == "bambuddy" {
 		s.jobs.change(x, func() { x.State = sending })
-		id, err = s.push(x, folder)
+		var key string
+		if key, id, err = s.push(x, folder); err == nil { // only now it is sure that the new file is there
+			removed, kept = s.afterwards(x, key, id, folder, remove)
+		}
 	}
 	code, message, detail := "", "", ""
 	if err != nil {
@@ -396,35 +406,36 @@ func (s *Server) run(x *job, file store.File, chosen []convert.Chosen, folder *i
 			}
 			return
 		}
-		x.State, x.BambuddyID = done, id
+		x.State, x.BambuddyID, x.Removed, x.NotRemoved = done, id, removed, kept
 		if x.To == "download" {
 			x.Result = "/api/v1/jobs/" + x.ID + "/file"
 		}
 	})
 }
 
-// push sends a finished 3MF to Bambuddy, if the person may still have it.
-func (s *Server) push(x *job, folder *int) (int, error) {
+// push sends a finished 3MF to Bambuddy, if the person may still have it. It gives the key that it used, and the file's ID.
+func (s *Server) push(x *job, folder *int) (string, int, error) {
 	f, err := os.Open(s.jobs.path(x.ID))
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	defer f.Close()
 	account, err := s.st.Account(s.life, x.account)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	if account.Disabled {
-		return 0, store.ErrNotFound
+		return "", 0, store.ErrNotFound
 	}
 	key, err := s.bambuddyKey(s.life, x.account)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	if err := s.stillShown(s.life, *x); err != nil {
-		return 0, err
+		return "", 0, err
 	}
-	return s.bambuddy.Upload(s.life, key, folder, x.Name, f, x.Size)
+	id, err := s.bambuddy.Upload(s.life, key, folder, x.Name, f, x.Size)
+	return key, id, err
 }
 
 // explain says for the person why a job failed, and in the log what its operator should know.
@@ -555,7 +566,12 @@ func (s *Server) aboutBambuddy(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, failure)
 		return
 	}
-	reply(w, http.StatusOK, map[string]any{"on": problem == "", "problem": problem, "key": err == nil, "folder": folder})
+	older, failure := s.st.RemoveOlder(r.Context(), askOf(r).who.Account.ID)
+	if failure != nil {
+		s.fail(w, r, failure)
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{"on": problem == "", "problem": problem, "key": err == nil, "folder": folder, "remove_older": older})
 }
 
 func (s *Server) bambuddyFolders(w http.ResponseWriter, r *http.Request) {

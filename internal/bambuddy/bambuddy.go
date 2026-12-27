@@ -1,4 +1,5 @@
-// Package bambuddy puts files into the library of Bambuddy, which manages 3D printers. It never prints.
+// Package bambuddy puts files into the library of Bambuddy, which manages 3D printers, and moves such files to
+// its trash. It never prints, and never empties the trash.
 package bambuddy
 
 import (
@@ -26,6 +27,9 @@ var (
 	ErrRights = errors.New("Bambuddy does not let this API key manage its library, or not this folder")
 	ErrFolder = errors.New("Bambuddy does not have this folder any more")
 	ErrFailed = errors.New("Bambuddy could not be used")
+	ErrRead   = errors.New("Bambuddy does not let this API key see its files. It needs “Read Status”, and its owner the right to see their own files")
+	ErrDelete = errors.New("Bambuddy does not let this API key delete files. It needs “Manage Library”, and its owner the right to delete their own files")
+	ErrGone   = errors.New("Bambuddy does not have this file any more, or it is in the trash")
 )
 
 const (
@@ -139,7 +143,7 @@ func (c *Client) Upload(ctx context.Context, key string, folder *int, name strin
 	// The form around the file, so that the file itself need not be in memory.
 	var form bytes.Buffer
 	w := multipart.NewWriter(&form)
-	if _, err := w.CreateFormFile("file", accepted(name)); err != nil {
+	if _, err := w.CreateFormFile("file", Accepted(name)); err != nil {
 		return 0, ErrFailed
 	}
 	begin := form.Len()
@@ -173,8 +177,13 @@ func (c *Client) Upload(ctx context.Context, key string, folder *int, name strin
 	return saved.ID, nil
 }
 
-// accepted replaces what Bambuddy refuses in a name, because SD cards can't have it.
-func accepted(name string) string {
+// Address stands for the server: the IDs of its files mean nothing on another one.
+func (c *Client) Address() string {
+	return strings.ToLower(c.Base.Scheme+"://"+c.Base.Host) + strings.TrimRight(c.Base.Path, "/")
+}
+
+// Accepted replaces what Bambuddy refuses in a name, because SD cards can't have it.
+func Accepted(name string) string {
 	return strings.Map(func(c rune) rune {
 		if c < ' ' || strings.ContainsRune(`<>:"/\|?*`, c) {
 			return '_'

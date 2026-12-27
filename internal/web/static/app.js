@@ -759,13 +759,13 @@ $('export').addEventListener('close', () => { if (!$('export').open) choosing = 
 function openExport({file, design, mine}) {
   if (shown?.id !== design) return;
   const x = choosing = {file, mine, list: null, ticked: new Set(), folder: null, picked: null, folders: null, wait: false, result: results.get(file.id),
-    bodies: el('div'), targets: el('div'), status: el('div', {role: 'status'})};
+    sent: null, choices: new Map(), bodies: el('div'), targets: el('div'), others: el('div'), status: el('div', {role: 'status'})};
   x.download = button('Download', () => startExport(x, 'download'), {className: 'main'});
   x.send = button('Send to Bambuddy', () => startExport(x, 'bambuddy'));
   $('e-title').replaceChildren('3MF of “', named(base(file.path)), '”');
   $('e-body').replaceChildren(x.bodies,
     el('p', {className: 'd'}, 'Bambu Studio sets each body on the plate by itself, so there they don’t keep their heights.'),
-    x.targets, el('div', {className: 'actions'}, x.download, x.send), x.status);
+    x.targets, x.others, el('div', {className: 'actions'}, x.download, x.send), x.status);
   x.send.hidden = true;
   drawJob(x);
   if (!$('export').open) $('export').showModal();
@@ -838,7 +838,8 @@ async function foldersFor(select, wanted) {
 // at first. If that is gone, the person has to choose, so that nothing goes elsewhere unnoticed.
 async function loadTargets(x) {
   const turn = x.asked = (x.asked || 0) + 1, current = () => x === choosing && turn === x.asked;
-  x.folders = null;
+  x.folders = x.sent = null;
+  x.others.replaceChildren();
   drawJob(x);
   const again = () => button('Try again', () => loadTargets(x));
   try {
@@ -866,10 +867,55 @@ async function loadTargets(x) {
     }
     if (problem) x.targets.append(el('p', {className: 'w'}, 'The folders can’t be shown. ', problem.message, ' ', keyRefused(problem) ? changeKey() : again()));
     x.folders = paths;
+    if (problem && keyRefused(problem)) x.sent = []; // and sending will say so again
+    else await loadSent(x);
   } catch (e) {
     if (!current()) return;
     x.targets.replaceChildren(el('p', {className: 'w'}, e.message, ' ', e.status === 401 ? signInAgain() : again()));
   } finally { if (current()) drawJob(x); }
+}
+
+// loadSent lists what else the person has sent of this design, to tick what goes once the new file has arrived. Until it is
+// there, nothing can be sent, so that nothing is removed which the person has not seen.
+async function loadSent(x) {
+  if (!x.folders) return; // loadTargets is not done, and will come here
+  const asked = x.asked, turn = x.sentTurn = (x.sentTurn || 0) + 1, current = () => x === choosing && asked === x.asked && turn === x.sentTurn;
+  x.sent = null;
+  drawJob(x);
+  let sent = [];
+  try {
+    ({sent} = await get(`files/${x.file.id}/sent`));
+    if (!current()) return;
+    drawSent(x, sent);
+  } catch (e) {
+    if (!current()) return;
+    if (e.status === 401) signedOut();
+    x.others.replaceChildren(el('p', {className: 'w'}, 'What you have sent before can’t be shown, so nothing will be removed. ', e.message, ' ',
+      e.status === 401 ? signInAgain() : keyRefused(e) ? changeKey() : button('Try again', () => loadSent(x))));
+  }
+  x.sent = sent;
+  drawJob(x);
+}
+
+function drawSent(x, sent) {
+  if (!sent.length) { x.others.replaceChildren(); return; }
+  const line = f => {
+    // A choice that was made by hand stays while the list is loaded again, if the file is still as it was.
+    const choice = x.choices.get(f.id);
+    if (!f.seen) f.ticked = false;
+    else if (choice?.seen === f.seen) f.ticked = choice.ticked;
+    const box = el('input', {type: 'checkbox', checked: f.ticked, disabled: !f.seen, onchange: () => {
+      f.ticked = box.checked;
+      x.choices.set(f.id, {seen: f.seen, ticked: f.ticked});
+    }});
+    const folder = f.folder ? x.folders.get(String(f.folder)) || f.folder_name || 'another folder' : '';
+    const about = [folder && named(folder), 'sent ' + day(f.time), {same: 'the same version', newer: 'a newer version'}[f.order], f.moved && 'moved since then'];
+    return el('li', {}, el('label', {}, box, el('span', {className: 'f'}, named(f.name), ' ', el('span', {className: 'd'}, ...dotted(about)),
+      ...f.sent_as ? [el('span', {className: 'd'}, ' · it was “', named(f.sent_as), '” when you sent it')] : [],
+      ...f.problem ? [el('span', {className: 'w'}, ' It can’t be removed from here. ', f.problem)] : [])));
+  };
+  x.others.replaceChildren(el('p', {}, 'Also in Bambuddy. Tick what to remove:'), el('ul', {className: 'sent'}, ...sent.map(line)),
+    el('p', {className: 'd'}, 'What you tick goes to Bambuddy’s trash once the new file has arrived. Files that were sliced from it stay.'));
 }
 
 const keyRefused = e => e.code === 'bambuddy_key' || e.code === 'bambuddy_rights';
@@ -879,9 +925,11 @@ const changeKey = () => button('Change your API key', () => $('open-account').cl
 function drawJob(x) {
   const job = jobs.get(x.file.id), ready = x.list && !x.wait && !job && x.ticked.size > 0;
   x.download.disabled = !ready;
-  x.send.disabled = !ready || !x.folders || x.folder === null;
+  x.send.disabled = !ready || !x.folders || x.folder === null || !x.sent;
   for (const c of x.bodies.querySelectorAll('input, button')) c.disabled = !!job; // what is being made is as chosen before
   for (const c of x.targets.querySelectorAll('select')) c.disabled = !!job || !x.folders;
+  for (const c of x.others.querySelectorAll('button')) c.disabled = !!job;
+  for (const [i, c] of x.others.querySelectorAll('input').entries()) c.disabled = !!job || !x.sent?.[i]?.seen;
   const none = x.list && !job && !x.ticked.size;
   const now = job ? job.text : none ? 'Choose at least one body.' : '';
   if (x.now === now && x.told === x.result) return; // or it would be read out again
@@ -898,19 +946,21 @@ const lookFirst = 'It may have arrived in Bambuddy all the same, so look there b
 // about something else by then.
 async function startExport(x, to) {
   const {file, list} = x, push = to === 'bambuddy';
-  if (x !== choosing || !list || x.wait || !x.ticked.size || jobs.has(file.id) || push && (!x.folders || x.folder === null)) return;
+  if (x !== choosing || !list || x.wait || !x.ticked.size || jobs.has(file.id) || push && (!x.folders || x.folder === null || !x.sent)) return;
   const wanted = {to, bodies: [...x.ticked], bodies_id: list.bodies_id}, folder = push && x.folders.get(x.folder);
   if (push && x.folder) wanted.folder = Number(x.folder);
+  const ticked = push ? x.sent.filter(f => f.ticked) : []; // as they are now, whatever is ticked or loaded later
+  if (ticked.length) wanted.remove = ticked.map(({id, seen}) => ({id, seen}));
   const say = text => {
     jobs.set(file.id, {text});
     if (choosing?.file.id === file.id) drawJob(choosing);
   };
   // The dialog can have been closed and opened again for the same version.
-  const end = (parts, wrong, link) => {
+  const end = (parts, wrong, link, stay = wrong || !!link) => {
     jobs.delete(file.id);
     const at = choosing?.file.id === file.id && choosing, result = [el('p', {className: wrong ? 'w' : ''}, ...parts, ' ', link || '')];
     results.set(file.id, at ? result : [result[0].cloneNode(true)]); // the note over the page needs the link itself
-    if (!at) { tell(parts, wrong || !!link, ...link ? [link] : []); return; }
+    if (!at) { tell(parts, stay, ...link ? [link] : []); return; }
     at.result = result;
     drawJob(at);
     if (link && !wrong && at === x) link.click();
@@ -922,8 +972,9 @@ async function startExport(x, to) {
   try {
     const job = await finished(await begun(file, wanted), say);
     name = named(job.name);
-    if (push) end(['“', name, '” is in Bambuddy now', ...folder ? [', in the folder “', named(folder), '”'] : [], '.'], false);
-    else end(['“', name, '” is ready.'], false, el('a', {className: 'button', href: job.result, data: {download: ''}}, 'Save it'));
+    if (push) end(['“', name, '” is in Bambuddy now', ...folder ? [', in the folder “', named(folder), '”'] : [], '.', ...removed(job, ticked)], false, null, !!job.not_removed);
+    if (push && choosing?.file.id === file.id) loadSent(choosing);
+    if (!push) end(['“', name, '” is ready.'], false, el('a', {className: 'button', href: job.result, data: {download: ''}}, 'Save it'));
   } catch (e) {
     if (!(e instanceof Refused)) console.error(e);
     if (e.status === 401) signedOut();
@@ -931,13 +982,23 @@ async function startExport(x, to) {
     const parts = ['“', name, push ? '” was not sent. ' : '” was not made. ', why];
     if (e.unclear && push) parts.splice(2, 2, `”: it is not known what came of it. ${why} ${lookFirst}`);
     else if (e.code === 'bambuddy_failed') parts[2] = '”: '; // the message says if it may have arrived
+    if (ticked.length) parts.push(e.unclear ? ' What you ticked may be in Bambuddy’s trash.' : ' Nothing was removed.');
     if (e.detail) parts.push(el('details', {}, el('summary', {}, 'Details'), el('pre', {}, e.detail)));
     end(parts, true, e.status === 401 ? signInAgain() : push && keyRefused(e) ? changeKey() : null);
     const at = choosing?.file.id === file.id && choosing;
     if (!at) return;
+    if (push && !/^(no_)?bambuddy_(key|off|folder)$/.test(e.code)) loadSent(at);
     if (e.code === 'changed' || e.code === 'not_ready') { at.result = null; results.delete(file.id); await loadBodies(at, true); }
     if (/^(no_)?bambuddy_(key|off|folder)$/.test(e.code)) loadTargets(at);
   }
+}
+
+// removed tells what became of the files that were ticked, by the names they had then. Those that were gone before are not mentioned.
+function removed(job, ticked) {
+  const name = f => ['“', named(ticked.find(t => t.id === f.id).name), '”'];
+  const gone = job.removed || [], kept = job.not_removed || [];
+  return [...gone.length ? [' Moved to Bambuddy’s trash: ', ...gone.flatMap((f, i) => i ? [', ', ...name(f)] : name(f)), '.'] : [],
+    ...kept.map(f => el('span', {className: 'w'}, ' Not removed: ', ...name(f), '. ', f.reason))];
 }
 
 // begun asks for a job. If no answer comes, the server may have started it.
@@ -952,11 +1013,12 @@ async function begun(file, wanted) {
 
 // finished waits for the end of a job. While the server can't be reached, or is busy, it goes on asking.
 async function finished(job, say) {
-  for (let wait = 500; job.state === 'making' || job.state === 'sending'; wait = Math.min(1.3 * wait, 3000)) {
+  const steps = {making: 'FreeCAD is making the 3MF. That can take a few minutes…', sending: 'Sending it to Bambuddy…', removing: 'It has arrived in Bambuddy. Removing what you ticked…'};
+  for (let wait = 500; steps[job.state]; wait = Math.min(1.3 * wait, 3000)) {
     await pause(wait);
     try {
       job = await get('jobs/' + job.id);
-      say(job.state === 'sending' ? 'Sending it to Bambuddy…' : 'FreeCAD is making the 3MF. That can take a few minutes…');
+      if (steps[job.state]) say(steps[job.state]);
     } catch (e) {
       if (e.status === 401) throw Object.assign(e, {unclear: true});
       if (e.status === 404) {
@@ -1094,7 +1156,7 @@ $('account').addEventListener('close', () => { // a secret must not stay
 // It gives the line for what is told, and why the folders can't be had, or nothing if this is out of date.
 let keyTurn = 0;
 async function loadKey(...told) {
-  const turn = ++keyTurn, {on, problem, key, folder} = await get('bambuddy'), status = el('p', {role: 'status'}, ...told);
+  const turn = ++keyTurn, {on, problem, key, folder, remove_older: older} = await get('bambuddy'), status = el('p', {role: 'status'}, ...told);
   if (turn !== keyTurn) return;
   if (!on) { $('a-bambuddy').replaceChildren(el('p', {className: 'd'}, sentence(problem))); return; }
   const field = el('input', {type: 'password', maxLength: 200, required: true, autocomplete: 'off'}), folders = el('div'), save = el('button', {}, key ? 'Replace the key' : 'Save the key');
@@ -1104,7 +1166,7 @@ async function loadKey(...told) {
     await loadKey('The key is deleted here.');
   }));
   $('a-bambuddy').replaceChildren(
-    el('p', {className: 'd'}, 'With an API key of yours, 3MF files can be sent to Bambuddy, where they belong to you. You make the key in Bambuddy.'),
+    el('p', {className: 'd'}, 'With an API key of yours, 3MF files can be sent to Bambuddy, where they belong to you. You make the key in Bambuddy. It needs “Manage Library” and “Read Status” there.'),
     el('p', {}, key ? 'Your key is saved. It is not shown again.' : 'You have not saved a key.'),
     el('form', {className: 'actions', onsubmit: e => {
       e.preventDefault();
@@ -1121,6 +1183,24 @@ async function loadKey(...told) {
   if (!key) return;
   const select = el('select', {disabled: true}, el('option', {}, 'Loading…'));
   folders.append(el('p', {}, el('label', {}, 'Default folder ', select)), el('p', {className: 'd'}, 'It is chosen at first when you send a file. You can choose another for each file.'));
+  const olderBox = el('input', {type: 'checkbox', checked: older, onchange: doing(async () => {
+    const on = olderBox.checked;
+    olderBox.disabled = true;
+    status.textContent = '';
+    let saved = !on;
+    try {
+      await api('bambuddy/remove-older', {method: on ? 'PUT' : 'DELETE'});
+      saved = on;
+      status.textContent = on ? 'Older versions will be ticked for removal.' : 'Older versions will not be ticked any more.';
+      if (choosing && !$('account').open) loadTargets(choosing);
+    } finally {
+      olderBox.checked = saved;
+      olderBox.disabled = false;
+      if (document.activeElement === document.body) olderBox.focus();
+    }
+  })});
+  folders.append(el('p', {}, el('label', {}, olderBox, ' Remove older versions')),
+    el('p', {className: 'd'}, 'When you send a version, the older ones that you have sent are ticked for removal at first. You see the list each time before anything is sent.'));
   const found = await foldersFor(select, folder);
   if (turn !== keyTurn) return;
   if (found.problem) {
