@@ -189,9 +189,10 @@ those designs are not `public`. Their FreeCAD files are not downloadable. Adding
 agreement to share them. A version that links to anything else, directly or
 through a part, or whose links can't be read, is hidden from everybody else until
 the owner removes `public` and adds it again: code in a design made by somebody
-else could otherwise fetch a private file into a picture that others see. The
-same goes for exports and notes of that version, and for new ones of no certain
-version while the design has a hidden one.
+else could otherwise fetch a private file into a picture that others see.
+Exports and notes are never shared if the version they were made from is hidden,
+whatever the reason. New ones of no certain version are not shared by themselves
+while the design has a hidden version or a conflicting copy.
 
 **Losing access.** Sessions last 7 days, and signing in checks the group again.
 Tokens stop working when their owner has not signed in for 90 days. An operator

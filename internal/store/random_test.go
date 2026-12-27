@@ -67,9 +67,20 @@ func (m *model) place(p string) string {
 	return ""
 }
 
-// TestSharingAtRandom checks two promises over random changes to a library. Content that was
+// source is the version in the same folder that an export or note is named for, or "".
+func (m *model) source(p string) string {
+	stem, _, _ := strings.Cut(path.Base(p), ".")
+	version, _, _ := strings.Cut(stem, "-")
+	if v := path.Dir(p) + "/" + version + ".FCStd"; !isVersion(p) && m.files[v] != "" {
+		return v
+	}
+	return ""
+}
+
+// TestSharingAtRandom checks three promises over random changes to a library. Content that was
 // only ever in private designs is not served to others, unless public was added to the design
-// it is on after it got there. And what is new on a public design is served at once.
+// it is on after it got there. No export or note is served without the version it was made from. And
+// what is new on a public design is served at once, an export or note if the design has nothing hidden.
 //
 // SHARING_SEED=1000 SHARING_TIME=10m starts at another seed and runs for longer.
 func TestSharingAtRandom(t *testing.T) {
@@ -140,6 +151,7 @@ func TestSharingAtRandom(t *testing.T) {
 		}
 		gone := map[string]string{} // deleted content that may come back, by path
 		before := map[string]string{}
+		secretive := set{} // public designs that had a version or a conflicting copy that others don't see
 
 		for range 6 {
 			m.files[anyPath()] = fresh()
@@ -147,6 +159,7 @@ func TestSharingAtRandom(t *testing.T) {
 		history = append(history, "start", fmt.Sprint(m.files))
 		for range 25 {
 			_, wasPublic := designs()
+			made := map[string]string{} // new exports and notes, by path, with their design
 			switch r.IntN(9) {
 			case 0, 1: // the owner publishes
 				ids, public := designs()
@@ -245,14 +258,28 @@ func TestSharingAtRandom(t *testing.T) {
 						continue
 					}
 					add(m.published, d, content) // it was never anywhere else
-					if !old[content] {
+					if !old[content] && isVersion(p) {
 						add(m.promised, d, content)
+					} else if !old[content] {
+						made[p] = d
 					}
 				}
 			}
 
 			before = bob()
 			_, public := designs()
+			had := secretive
+			secretive = set{}
+			for p := range m.files {
+				if strings.HasSuffix(p, ".FCStd") && before[p] == "" {
+					secretive[designOf(p)] = true
+				}
+			}
+			for p, d := range made {
+				if !had[d] && !secretive[d] {
+					add(m.promised, d, m.files[p])
+				}
+			}
 			var orphans int
 			require.NoError(t, l.db.QueryRow(`SELECT count(*) FROM grants g
 				WHERE NOT EXISTS (SELECT 1 FROM tags t WHERE t.design = g.design AND t.tag = 'public')`).Scan(&orphans))
@@ -260,10 +287,12 @@ func TestSharingAtRandom(t *testing.T) {
 			for p, content := range before {
 				require.True(t, public[designOf(p)] && m.files[p] == content && m.published[designOf(p)][content],
 					"seed %d: others are served %s=%s: %v", seed, p, content, history)
+				v := m.source(p)
+				require.True(t, v == "" || before[v] != "", "seed %d: others are served %s, but not %s: %v", seed, p, v, history)
 			}
 			for p, content := range m.files {
 				d := m.place(p)
-				if public[d] && entry(p).Kind != KindConflict && m.promised[d][content] {
+				if public[d] && entry(p).Kind != KindConflict && m.promised[d][content] && (m.source(p) == "" || before[m.source(p)] != "") {
 					require.Equal(t, content, before[p], "seed %d: %s=%s is hidden: %v", seed, p, content, history)
 				}
 			}

@@ -286,9 +286,6 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 	if err := putFiles(ctx, tx, account, entries, places, had); err != nil {
 		return err
 	}
-	if err := hidden.add(ctx, tx, account); err != nil {
-		return err
-	}
 
 	// Where all content is, and where it was: what is no longer in a place goes to past_places.
 	is, known := whereabouts{}, whereabouts{}
@@ -438,14 +435,14 @@ func closures(entries []Entry) map[string][]string {
 	return all
 }
 
-// hiddenVersions are the versions of public designs, and those designs, with links that their owner has not
-// agreed to share.
+// hiddenVersions are the versions of public designs that others don't see, and those designs. A copy that Syncthing
+// made of a version is one too.
 type hiddenVersions struct{ files, designs map[string]bool }
 
 func (h hiddenVersions) add(ctx context.Context, tx *sql.Tx, account string) error {
 	rows, err := tx.QueryContext(ctx, `SELECT f.id, d.id FROM files f JOIN designs d ON d.id = f.design
-		WHERE f.account = ? AND f.kind = '`+KindDesign+`' AND `+isPublic+` AND EXISTS (`+unagreed("f")+`)
-			AND NOT EXISTS (SELECT 1 FROM links l WHERE l.file = f.id AND l.path = ?)`, account, fcstd.Unknown)
+		WHERE f.account = ? AND `+isPublic+`
+			AND (f.kind = '`+KindDesign+`' AND NOT `+sharedItself("f")+` OR f.kind = '`+KindConflict+`' AND lower(f.path) LIKE '%.fcstd')`, account)
 	found, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
 		err = rows.Scan(&f.id, &f.design)
 		return f, err
@@ -464,7 +461,7 @@ const fromHidden = "a hidden version"
 // is shared with its design, as the owner expects of a design they work on. Content that is or
 // was anywhere else is not: a file that is moved, copied or matched anew never shares itself.
 // Nor does an export or note of a hidden version, or of no certain one while the design has a hidden one: what is
-// in it can come from a file that its owner has not agreed to share.
+// in it can come from what its owner has not shared.
 func share(ctx context.Context, tx *sql.Tx, now time.Time, account string, entries []Entry, groups []*group, places map[string]place, had map[string]indexed,
 	known whereabouts, hidden hiddenVersions) error {
 	rows, err := tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND `+isPublic, account)
@@ -499,12 +496,28 @@ func share(ctx context.Context, tx *sql.Tx, now time.Time, account string, entri
 		}
 	}
 
+	grant := func(e Entry, design string) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256) VALUES (?, ?) ON CONFLICT DO NOTHING`, design, e.SHA256)
+		return err
+	}
+	// Versions first, as what others don't see of those decides about the rest.
 	for _, e := range entries {
 		design := places[e.Path].sureOf(e)
-		if e.Kind == KindConflict || !public[design] || !known.only(e.SHA256, design) {
+		if e.Kind == KindDesign && public[design] && known.only(e.SHA256, design) {
+			if err := grant(e, design); err != nil {
+				return err
+			}
+		}
+	}
+	if err := hidden.add(ctx, tx, account); err != nil {
+		return err
+	}
+	for _, e := range entries {
+		design := places[e.Path].sureOf(e)
+		if e.Kind == KindDesign || e.Kind == KindConflict || !public[design] || !known.only(e.SHA256, design) {
 			continue
 		}
-		if e.Kind != KindDesign && hidden.designs[design] {
+		if hidden.designs[design] {
 			from, err := madeFromID(ctx, tx, account, e.Path)
 			if err != nil {
 				return err
@@ -518,7 +531,7 @@ func share(ctx context.Context, tx *sql.Tx, now time.Time, account string, entri
 				continue
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256) VALUES (?, ?) ON CONFLICT DO NOTHING`, design, e.SHA256); err != nil {
+		if err := grant(e, design); err != nil {
 			return err
 		}
 	}

@@ -413,14 +413,44 @@ func TestHiddenVersion(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, f.Current, "as far as Bob can tell")
 
-	// An export of the hidden version is new, and does not name it.
+	// Nor does an export of the hidden version, though it is new.
 	l.replace(l.ann, v1, v2, lid)
-	d := l.design(l.bob, id)
-	assert.Equal(t, []string{lid.Path}, paths(d.LooseExports))
-	assert.Empty(t, d.LooseExports[0].From)
-	f, err = l.File(ctx, Viewer{l.bob}, d.LooseExports[0].ID)
-	require.NoError(t, err)
-	assert.Empty(t, f.From)
+	assert.Equal(t, before, l.design(l.bob, id))
+	mine = l.design(l.ann, id)
+	require.Len(t, mine.Exports, 1)
+	assert.Equal(t, mine.Versions[0].ID, mine.Exports[0].From)
+	assert.True(t, mine.Exports[0].OfHidden)
+	_, err = l.File(ctx, Viewer{l.bob}, mine.Exports[0].ID)
+	assert.Equal(t, ErrNotFound, err)
+}
+
+// Whatever hides a version hides what was made from it, also a reason that names don't give to versions today.
+func TestExportsFollowTheirVersion(t *testing.T) {
+	for reason, change := range map[string]string{
+		"grant":  `DELETE FROM grants WHERE sha256 = (SELECT sha256 FROM files WHERE id = ?)`,
+		"name":   `UPDATE files SET names_private = 1 WHERE id = ?`,
+		"folder": `UPDATE files SET folder = 'other' WHERE id = ?`,
+		"links":  `INSERT INTO links (file, path, direct) VALUES (?, 'Diary.FCStd', 1)`,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			l := newLib(t)
+			had := entries("Jar v1.FCStd", "Jar v2.FCStd", "Jar v2-Lid.stl", "Jar v2.md", "Jar v1-Lid.stl", "Jar-Rim.stl")
+			l.replace(l.ann, had...)
+			id := l.find(l.ann, "", "Jar")
+			l.tag(l.ann, id, Public)
+			require.Len(t, allFiles(l.design(l.bob, id)), 6)
+			_, err := l.db.Exec(change, l.design(l.ann, id).Versions[0].ID)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{"Jar v1.FCStd", "Jar v1-Lid.stl", "Jar-Rim.stl"}, paths(allFiles(l.design(l.bob, id))), "what was shared as of no version stays")
+
+			// New ones come while the version is as it was, and it is all right in the same run.
+			l.replace(l.ann, append(had, entries("Jar v2-Foot.stl", "Jar-Foot.stl", "Jar v1-Foot.stl")...)...)
+			theirs := paths(allFiles(l.design(l.bob, id)))
+			assert.Contains(t, theirs, "Jar v1-Foot.stl")
+			assert.NotContains(t, theirs, "Jar v2-Foot.stl")
+			assert.NotContains(t, theirs, "Jar-Foot.stl")
+		})
+	}
 }
 
 func TestSameContentPublishedTwice(t *testing.T) {

@@ -126,7 +126,7 @@ func TestExportsOfAHiddenVersion(t *testing.T) {
 		assert.Empty(t, f.seesOf(all...))
 		assert.Equal(t, []string{"Rack v1.stl"}, f.seesOf("Rack v1.stl"), "an ordinary one is shared as before")
 		assert.Equal(t, `Others don't see it, as the version that it was made from links to files that you have not agreed to share: "Diary.FCStd".`, f.why(f.idOf("Rack v3.3mf")))
-		assert.Contains(t, f.why(f.idOf("Rack.stl")), "may be made from a version that links to files that you had not agreed to share")
+		assert.Contains(t, f.why(f.idOf("Rack.stl")), "may be made from a version that they did not see")
 
 		f.shareAgain()
 		assert.Equal(t, all, f.seesOf(all...))
@@ -189,5 +189,71 @@ func TestExportsOfAHiddenVersion(t *testing.T) {
 		f.save("Rack v2.stl")
 		f.index(f.ann)
 		assert.Equal(t, []string{"Rack v2.stl"}, f.seesOf("Rack v2.stl"))
+	})
+	// The other reasons for which others don't see a version.
+	secret := freecad(t, "parts/Gone.FCStd")
+	t.Run("the version was elsewhere", func(t *testing.T) {
+		f := rackFixture(t)
+		f.put(f.ann, "Secret.FCStd", secret)
+		f.index(f.ann)
+		f.change("Rack v3.FCStd", secret)
+		f.save(all...)
+		f.save("Rack v1.stl")
+		f.index(f.ann)
+		assert.Empty(t, f.seesOf(all...))
+		assert.Equal(t, []string{"Rack v1.stl"}, f.seesOf("Rack v1.stl"))
+		assert.Equal(t, "Others don't see it, as they don't see the version that it was made from.", f.why(f.idOf("Rack v3.3mf")))
+		f.gone("Rack v3.FCStd")
+		f.index(f.ann)
+		assert.Empty(t, f.seesOf(all...))
+		f.change("Rack v3.FCStd", secret)
+		f.shareAgain()
+		assert.Equal(t, all, f.seesOf(all...))
+	})
+	t.Run("a version is moved there with its exports", func(t *testing.T) {
+		f := rackFixture(t)
+		f.put(f.ann, "Secret.FCStd", secret)
+		f.index(f.ann)
+		f.gone("Secret.FCStd")
+		f.save(all...)
+		f.change("Rack v3.FCStd", secret)
+		assert.Empty(t, f.seesOf(all...))
+	})
+	t.Run("a version that was hidden and is saved anew", func(t *testing.T) {
+		f := rackFixture(t)
+		f.put(f.ann, "Secret.FCStd", secret)
+		f.index(f.ann)
+		f.change("Rack v3.FCStd", secret)
+		f.save("Rack v3.3mf")
+		f.index(f.ann)
+		f.change("Rack v3.FCStd", freecad(t, "parts/Gone.FCStd", "parts/Foot.FCStd", "Rack v3.FCStd"))
+		f.save("Rack v3.stl")
+		f.index(f.ann)
+		assert.Equal(t, []string{"Rack v3.stl"}, f.seesOf("Rack v3.3mf", "Rack v3.stl"), "the older one shows what was there before")
+	})
+	t.Run("a conflicting copy", func(t *testing.T) {
+		f := rackFixture(t)
+		f.put(f.ann, "Rack v1.sync-conflict-20260101-120000-ABCDEFG.FCStd", secret)
+		f.save(all...)
+		f.save("Rack v1.stl")
+		f.save("Rack v1.sync-conflict-20260101-120000-ABCDEFG.stl")
+		f.index(f.ann)
+		assert.Empty(t, f.seesOf(all...))
+		assert.Equal(t, []string{"Rack v1.stl"}, f.seesOf("Rack v1.stl"), "its name says that it is of the version itself")
+		conflicts := f.design(f.ann, "Rack").Conflicts
+		require.Len(t, conflicts, 2)
+		for _, c := range conflicts {
+			assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/files/"+c.ID, "").StatusCode)
+		}
+	})
+	t.Run("a name for the owner only", func(t *testing.T) {
+		f := rackFixture(t)
+		f.put(f.ann, "Rack-Leg v1.FCStd", freecad(t, "Leg.FCStd")) // private, and "Rack v1-Leg" can be of it
+		f.save("Rack v1-Leg.stl", "Rack v1.stl", "Rack.stl")
+		f.index(f.ann)
+		assert.Equal(t, 404, f.as(f.bob, "GET", "/api/v1/files/"+f.idOf("Rack v1-Leg.stl"), "").StatusCode)
+		for _, name := range []string{"Rack v1.stl", "Rack.stl"} {
+			assert.Equal(t, 200, f.as(f.bob, "GET", "/api/v1/files/"+f.idOf(name), "").StatusCode, "no version is hidden")
+		}
 	})
 }

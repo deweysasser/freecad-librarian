@@ -37,16 +37,26 @@ func visibleFile(f string) string {
 
 // shared is the one rule for whether others may have a file of design d, in any form: the file, a
 // preview or a 3MF. Nothing else decides that. It is about the file with the content and the links
-// that the index has; see File.Same.
+// that the index has; see File.Same. An export or note tells of the version it was made from, so others
+// may have it only if they may have that one too.
 func shared(f string) string {
-	return `(` + isPublic + ` AND ` + publishable(f) + ` AND ` + granted(f) + ` AND NOT EXISTS (` + unagreed(f) + `))`
+	return `(` + sharedItself(f) + ` AND NOT ` + ofHidden(f) + `)`
 }
 
-// unagreed is the links of a file, however indirect and also those that lead nowhere, that the owner
-// of design d has not agreed to share. A preview shows what is linked, and code in a design made by
-// somebody else can give it away. For an export or note they are those of the version it was made from.
-func unagreed(f string) string {
-	return `SELECT l.path FROM links l WHERE l.file IN (` + f + `.id, ` + f + `.made_from)
+func sharedItself(f string) string {
+	return `(` + isPublic + ` AND ` + publishable(f) + ` AND ` + granted(f) + ` AND NOT EXISTS (` + unagreed(f+`.id`) + `))`
+}
+
+// ofHidden is which files were made from a version that others don't see.
+func ofHidden(f string) string {
+	return `EXISTS (SELECT 1 FROM files m WHERE m.id = ` + f + `.made_from AND NOT ` + sharedItself("m") + `)`
+}
+
+// unagreed is the links of a file, by its ID, however indirect and also those that lead nowhere, that the
+// owner of design d has not agreed to share. A preview shows what is linked, and code in a design made by
+// somebody else can give it away.
+func unagreed(id string) string {
+	return `SELECT l.path FROM links l WHERE l.file = ` + id + `
 		AND NOT EXISTS (SELECT 1 FROM agreed y WHERE y.design = d.id AND y.path = l.path)`
 }
 
@@ -171,6 +181,7 @@ type File struct {
 	// Only in a Design, and only for its owner; nil otherwise.
 	Shareable *bool    `json:",omitempty"` // others would see it if the owner added Public now
 	Unagreed  []string `json:"-"`          // of Links; why a version of a public design is not shared, or an export of it
+	OfHidden  bool     `json:"-"`          // it is not shared as it was made from a version that is not
 	Withheld  bool     `json:"-"`          // it is not shared as it may have been made from such a version
 }
 
@@ -395,13 +406,14 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `ifnull(f.made_from, '')`)+`,
 			CASE WHEN d.account = :viewer THEN `+shared("f")+` END,
 			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+shared("f")+` OR NOT `+isPublic+`) END,
-			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("f"))+` ELSE '' END,
+			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("ifnull(f.made_from, f.id)"))+` ELSE '' END,
+			d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` AND `+ofHidden("f")+`,
 			d.account = :viewer AND `+withheld("f")+`
 			FROM designs d JOIN files f ON `+visibleFile("f")+f.where+` ORDER BY f.rank, f.path`, f.args...)
 		files, err := collect(rows, err, func(rows *sql.Rows) (f File, err error) {
 			dest, done := f.into()
 			var unagreed string
-			err = rows.Scan(append(dest, &f.Shared, &f.Shareable, &unagreed, &f.Withheld)...)
+			err = rows.Scan(append(dest, &f.Shared, &f.Shareable, &unagreed, &f.OfHidden, &f.Withheld)...)
 			done()
 			f.Unagreed = unpack(unagreed)
 			return f, err

@@ -25,9 +25,10 @@ info:
     shared: if it is out of date, the answer is 412 and nothing has happened. Adding the tag answers with the same list as it then is.
 
     That is also the owner's agreement to share what the versions link to. A version that links to anything else, even
-    through another file, is not shared: nobody but the owner gets the file, its preview or a 3MF of it. The same
-    goes for its exports and notes, and for new ones that belong to no certain version. `hidden` says why, until
-    the owner removes `public` and adds it again. Code in a design that somebody else made could give away the files it links to.
+    through another file, is not shared: nobody but the owner gets the file, its preview or a 3MF of it. Exports
+    and notes are not shared if the version they were made from is not, for whatever reason, nor are new ones of no
+    certain version while the design has a hidden version or a conflicting copy. `hidden` says why, until the owner
+    removes `public` and adds it again. Code in a design that somebody else made could give away the files it links to.
 
     A file that comes to
     a public design from elsewhere in the library is not shared by itself: its `shared` and `shareable` are false,
@@ -670,7 +671,7 @@ components:
         from: {type: string, description: ID of the version that an export or note belongs to}
         shared: {type: boolean, description: "Others see it now. For the owner only, within a design"}
         shareable: {type: boolean, description: "Others would see it if the owner added `public` now. For the owner only, within a design"}
-        hidden: {type: string, description: "For people: why others don't see this version of a public design, or an export or note, if that is for what a version links to. For the owner only, within a design"}
+        hidden: {type: string, description: "For people: why others don't see this version of a public design, if that is for what it links to, or an export or note, if that is for its version. For the owner only, within a design"}
         conversion:
           type: object
           description: Of a version

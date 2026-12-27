@@ -576,7 +576,7 @@ function tests() {
     put('ann/shelf/Shelf v2.3mf', 'made of v2');
     put('ann/shelf/Shelf v7.stl', 'made of any');
     await sees('#d-versions .v li', 'as the version that it was made from links to files that you have not agreed to share: "shelf/Peg <b>.FCStd".', 20);
-    await sees('#d-rest li', 'as it may be made from a version that links to files that you had not agreed to share.');
+    await sees('#d-rest li', 'as it may be made from a version that they did not see.');
     assert.ok(!(await page.textContent('#design')).includes('elsewhere in your library'));
     await page.getByRole('button', {name: 'Remove the tag public'}).click();
     await until(async () => !(await areShared()).includes('Shelf'));

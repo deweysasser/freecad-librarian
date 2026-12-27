@@ -70,8 +70,8 @@ type file struct {
 	// For the owner only, and only within a design.
 	Shared    *bool `json:"shared,omitempty"`
 	Shareable *bool `json:"shareable,omitempty"`
-	// Why others don't see this version of a public design, or an export or note of it, if that is for what the
-	// version links to.
+	// Why others don't see this version of a public design, if that is for what it links to, or an export or note,
+	// if that is for the version it was made from.
 	Hidden string `json:"hidden,omitempty"`
 
 	Conversion *conversion `json:"conversion,omitempty"` // of a version
@@ -107,15 +107,18 @@ func (s *Server) file(f store.File, mine bool) file {
 	return out
 }
 
-// whyHidden tells the owner of links that they have not agreed to share.
+// whyHidden tells the owner of links that they have not agreed to share, or that an export is of a hidden version.
 func whyHidden(f store.File) string {
 	links, subject := f.Unagreed, "it"
 	if f.Kind != store.KindDesign {
 		subject = "the version that it was made from"
 	}
 	if len(links) == 0 {
+		if f.OfHidden {
+			return "Others don't see it, as they don't see the version that it was made from."
+		}
 		if f.Withheld {
-			return "Others don't see it, as it may be made from a version that links to files that you had not agreed to share."
+			return "Others don't see it, as it may be made from a version that they did not see."
 		}
 		return ""
 	}
