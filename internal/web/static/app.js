@@ -405,6 +405,7 @@ async function openDesign(id) {
 }
 
 function closeViewer() {
+  closeSharing(); // it is about the design that was open
   shown?.loading?.abort();
   shown?.viewer?.close();
   $('three').querySelector('canvas')?.remove();
@@ -444,7 +445,7 @@ function openedNothing() {
 }
 
 function drawDesign() {
-  const {d} = shown, isPublic = d.tags.includes('public');
+  const at = shown, {d} = at, isPublic = d.tags.includes('public');
   $('three').hidden = false;
   $('d-name').textContent = nameOf(d);
   $('d-about').textContent = [d.folder !== '.' && d.folder, plural(d.versions.length, 'version'), !d.mine && 'shared by ' + d.owner].filter(Boolean).join(' · ');
@@ -452,14 +453,14 @@ function drawDesign() {
 
   keep($('d-has'), d.tags.map(id => ({id, mine: d.mine})), ({id: tag, mine}) => {
     const label = tagLabel(tag);
-    if (mine) label.append(button('×', doing(() => changeTag('DELETE', tag)), {ariaLabel: 'Remove the tag ' + tag, title: 'Remove', data: {part: 'x'}}));
+    if (mine) label.append(button('×', doing(() => changeTag(at, 'DELETE', tag)), {ariaLabel: 'Remove the tag ' + tag, title: 'Remove', data: {part: 'x'}}));
     return label;
   });
   $('d-add').hidden = !d.mine;
   keep($('d-old'), d.old_tags?.length ? [{id: 'old', tags: d.old_tags}] : [], ({tags}) => el('div', {}, 'A design that is gone had one of these files. Add its tags: ',
-    ...tags.map(tag => button('#' + tag, doing(() => addTag(tag)), {data: {part: tag}}))));
+    ...tags.map(tag => button('#' + tag, doing(() => addTag(at, tag)), {data: {part: tag}}))));
   keep($('d-public'), d.mine && isPublic ? [{id: 'public'}] : [], () => el('div', {}, 'Everybody who can sign in sees this design, with later versions and changes. ',
-    button('What others see', doing(() => showSharing()), {data: {part: 'sharing'}})));
+    button('What others see', doing(() => showSharing(at)), {data: {part: 'sharing'}})));
 
   const of = (files, id) => files.filter(f => f.from === id);
   keep($('d-versions'), d.versions.map(file => ({id: file.id, file, exports: of(d.exports, file.id), notes: of(d.notes, file.id), folder: d.folder, mine: d.mine, isPublic})), versionRow);
@@ -582,8 +583,8 @@ async function showVersion(f) {
 
 // ---- Tags of a design, and sharing it ----
 
-async function changeTag(method, tag) {
-  const at = shown;
+// at is the design as it was open when the person asked. Another may be open by now.
+async function changeTag(at, method, tag) {
   const {tags, sharing} = await (await api(`designs/${encodeURIComponent(at.id)}/tags/${encodeURIComponent(tag)}`, {method})).json();
   if (at === shown) {
     at.d.tags = tags;
@@ -593,18 +594,18 @@ async function changeTag(method, tag) {
   return sharing;
 }
 
-async function addTag(text) {
+async function addTag(at, text) {
   const tag = text.trim().replace(/^#/, '').toLowerCase();
-  if (!tag || shown.d.tags.includes(tag)) return;
-  if (tag === 'public') await showSharing();
-  else await changeTag('PUT', tag);
+  if (!tag || at.d.tags.includes(tag)) return;
+  if (tag === 'public') await showSharing(at);
+  else await changeTag(at, 'PUT', tag);
 }
 
 $('d-add').onsubmit = e => {
   e.preventDefault();
   doing(async () => {
     const at = shown, text = $('d-tag').value;
-    await addTag(text);
+    await addTag(at, text);
     if (at === shown && $('d-tag').value === text) $('d-tag').value = '';
   })();
 };
@@ -612,9 +613,14 @@ $('d-add').onsubmit = e => {
 const paths = list => el('ul', {}, ...list.map(p => el('li', {className: 'f'}, p)));
 const partsOf = (sharing, kind) => [...new Set(sharing.files.flatMap(f => f[kind] || []))].sort();
 
+function closeSharing() {
+  $('s-yes').onclick = null;
+  $('sharing').close();
+}
+
 // showSharing lists what others see, and asks before anything becomes public.
-async function showSharing() {
-  const at = shown, s = await get(`designs/${encodeURIComponent(at.id)}/sharing`);
+async function showSharing(at) {
+  const s = await get(`designs/${encodeURIComponent(at.id)}/sharing`);
   if (at !== shown) return;
   const linked = partsOf(s, 'linked'), missing = partsOf(s, 'missing'), name = nameOf(at.d);
   $('s-title').textContent = s.public ? `What others see of “${name}”` : `Share “${name}” with everybody?`;
@@ -632,9 +638,10 @@ async function showSharing() {
   $('s-yes').hidden = s.public;
   $('s-no').textContent = s.public ? 'Close' : 'Don’t share';
   $('s-yes').onclick = doing(async () => {
+    if (at !== shown) return;
     $('s-yes').disabled = true;
     try {
-      const now = await changeTag('PUT', 'public');
+      const now = await changeTag(at, 'PUT', 'public');
       $('sharing').close();
       const all = s => [...s.files.map(f => f.path), ...partsOf(s, 'linked'), ...partsOf(s, 'missing')], before = new Set(all(s));
       const more = all(now).filter(p => !before.has(p));

@@ -83,6 +83,9 @@ function tests() {
     for (const t of tags) assert.ok((await fetch(`${base}/api/v1/designs/${designs.find(d => d.name === name).id}/tags/${t}`, {method: 'PUT'})).ok);
   };
 
+  const idOf = async name => (await api('designs?scope=mine&limit=500')).designs.find(d => d.name === name).id;
+  const areShared = async () => (await api('designs?scope=mine&tag=public')).designs.map(d => d.name);
+
   const cards = () => page.locator('#cards .c b').allTextContents();
   const open = async (name, address = '/?sort=name') => {
     await page.goto(base + address);
@@ -322,6 +325,49 @@ function tests() {
     assert.equal(await wide('#upload'), 0);
     await open('Jar');
     assert.equal(await wide('#design'), 0);
+  });
+
+  const askToShare = async () => {
+    await page.fill('#d-tag', 'public');
+    await page.keyboard.press('Enter');
+    await page.locator('#sharing[open]').waitFor();
+  };
+
+  test('what the sharing dialog names is what it shares, whatever the address does', async () => {
+    const ladle = await idOf('Ladle');
+    await open('Hook');
+    // An older entry of the history is another design, as after following a link.
+    await page.evaluate(id => {
+      const here = location.href;
+      history.replaceState({}, '', '/?design=' + id);
+      history.pushState({}, '', here);
+    }, ladle);
+    await askToShare();
+    await sees('#s-title', 'Hook');
+    await page.goBack();
+    await sees('#d-name', 'Ladle');
+    await page.evaluate(() => document.querySelector('#s-yes').click()); // even if it could be clicked still
+    await page.waitForTimeout(500);
+    assert.deepEqual(await areShared(), []);
+    assert.equal(await page.locator('#sharing[open]').count(), 0);
+  });
+
+  test('a late answer changes only the design it is about', async () => {
+    const ladle = await idOf('Ladle');
+    await open('Hook');
+    let go;
+    const held = new Promise(ok => { go = ok; });
+    await page.route('**/tags/slow', async r => { await held; await r.continue(); });
+    await page.fill('#d-tag', 'slow');
+    await page.keyboard.press('Enter');
+    await page.evaluate(id => { history.pushState({}, '', '/?design=' + id); dispatchEvent(new PopStateEvent('popstate')); }, ladle);
+    await sees('#d-name', 'Ladle');
+    await sees('#d-has', '#home');
+    go();
+    await until(async () => (await api('designs?tag=slow')).total === 1);
+    assert.ok(!(await page.textContent('#d-has')).includes('slow'));
+    assert.deepEqual((await api('designs?tag=slow')).designs.map(d => d.name), ['Hook']);
+    await fetch(`${base}/api/v1/designs/${await idOf('Hook')}/tags/slow`, {method: 'DELETE'});
   });
 
   // The last, as the server starts again for somebody else.
