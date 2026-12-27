@@ -292,6 +292,25 @@ func (q *Queue) drop(it *item) {
 	}
 }
 
+// ForgetFailures removes the outcomes that say Failed from a cache, so that the next server tries those
+// designs again. No server may be using it.
+func ForgetFailures(dir string) (n int, err error) {
+	names, err := filepath.Glob(filepath.Join(dir, "*", "*"+outcomeExt))
+	if err != nil {
+		return 0, err
+	}
+	for _, name := range names {
+		if o, err := readOutcome(name); err != nil || o.Status != Failed {
+			continue
+		}
+		if err := os.Remove(name); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
 // clean removes results that no design in the index has. It leaves alone the accounts whose
 // designs it doesn't know, and whatever is so new that it may belong to a design just now.
 func (q *Queue) clean() {

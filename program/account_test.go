@@ -272,3 +272,35 @@ func TestBlankSettings(t *testing.T) {
 	_, err = settings()
 	assert.ErrorContains(t, err, "FCL_PUBLIC_URL")
 }
+
+func TestRetryFailed(t *testing.T) {
+	data := t.TempDir()
+	_, err := run(t, "retry-failed", "--data", data)
+	assert.ErrorContains(t, err, "no database")
+	st, err := store.Open(filepath.Join(data, databaseName))
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	cache := filepath.Join(data, "cache", "ann")
+	require.NoError(t, os.MkdirAll(cache, 0o700))
+	for name, content := range map[string]string{
+		"a.json": `{"Status":"failed","Reason":"x"}`, "b.json": `{"Status":"failed"}`, "c.json": `{"Status":"ready"}`, "c.mesh.gz": "x", "d.json": `{"Status":"empty"}`, "e.json": "{",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(cache, name), []byte(content), 0o600))
+	}
+	unlock, err := lock(filepath.Join(data, "lock"))
+	require.NoError(t, err)
+	_, err = run(t, "retry-failed", "--data", data)
+	assert.ErrorContains(t, err, "another server is using this folder")
+	unlock()
+
+	out, err := run(t, "retry-failed", "--data", data)
+	require.NoError(t, err)
+	assert.Contains(t, out, "2 failures are forgotten")
+	left, err := os.ReadDir(cache)
+	require.NoError(t, err)
+	var names []string
+	for _, f := range left {
+		names = append(names, f.Name())
+	}
+	assert.Equal(t, []string{"c.json", "c.mesh.gz", "d.json", "e.json"}, names)
+}

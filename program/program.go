@@ -20,6 +20,7 @@ type Options struct {
 
 	Serve          Serve          `cmd:"" help:"Run the server"`
 	CheckConverter CheckConverter `cmd:"" help:"Convert a folder of designs to see whether the converter works, and compare them with a baseline if there is one"`
+	RetryFailed    RetryFailed    `cmd:"" help:"Forget all failed conversions, so that the server tries them again. The server must be stopped"`
 	Account        Account        `cmd:"" help:"Manage who may use the library"`
 
 	Debug        bool   `env:"FCL_DEBUG" group:"Info" help:"Show debugging information"`
