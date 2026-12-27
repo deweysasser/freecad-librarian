@@ -110,9 +110,15 @@ func (c *command) Close() error {
 // MaxBatch is how many requests one batch may hold.
 const MaxBatch = 20
 
-// exchangeLimit is the 120 seconds that the converter gives a job, and time to move the files.
-// The converter's own limit does not count here: a design may have taken it over.
-const exchangeLimit = 3 * time.Minute
+// exchangeLimit is what converter/worker.py gives a job, 2 minutes or 5 for a 3MF, and time to move the files.
+// The converter's own limit does not count here: a design may have taken it over. The unit in deploy/ must
+// give a container MaxBatch times the longest.
+func exchangeLimit(op string) time.Duration {
+	if op == "3mf" {
+		return 6 * time.Minute
+	}
+	return 3 * time.Minute
+}
 
 // endLimit is how long a converter may take to hear that a batch has ended.
 const endLimit = 10 * time.Second
@@ -139,7 +145,6 @@ func (c *Client) Batch(ctx context.Context, reqs iter.Seq[Request], got func(Rep
 	defer hangUp()
 
 	r, w := bufio.NewReader(conn), bufio.NewWriter(conn)
-	limit := cmp.Or(c.limit, exchangeLimit)
 	n := 0
 	for req := range reqs {
 		if n++; n > MaxBatch {
@@ -154,6 +159,7 @@ func (c *Client) Batch(ctx context.Context, reqs iter.Seq[Request], got func(Rep
 			got(Reply{ID: req.ID, Reason: "failed", Detail: err.Error()})
 			continue
 		}
+		limit := cmp.Or(c.limit, exchangeLimit(req.Op))
 		timer, cancel := context.WithTimeout(ctx, limit)
 		stop := context.AfterFunc(timer, hangUp)
 		reply, err := exchange(r, w, h, req)
@@ -171,7 +177,7 @@ func (c *Client) Batch(ctx context.Context, reqs iter.Seq[Request], got func(Rep
 		got(reply)
 	}
 	// Every reply is in, so it doesn't matter if the converter has already gone, or takes no more.
-	timer, cancel := context.WithTimeout(ctx, min(limit, endLimit))
+	timer, cancel := context.WithTimeout(ctx, min(cmp.Or(c.limit, endLimit), endLimit))
 	defer cancel()
 	defer context.AfterFunc(timer, hangUp)()
 	if h, err := encodeHeader(requestHeader{Op: "end"}); err == nil {

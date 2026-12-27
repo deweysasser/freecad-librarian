@@ -53,6 +53,7 @@ func convertAnything(in io.Reader, out io.Writer) {
 		reply, data := map[string]any{"id": req.ID}, new(bytes.Buffer)
 		if req.Op == "3mf" {
 			z := zip.NewWriter(data)
+			_, _ = z.Create("[Content_Types].xml")
 			_, _ = z.Create("3D/3dmodel.model")
 			_ = z.Close()
 		} else {

@@ -6,7 +6,8 @@ because one that crashes or hangs must cost only its own result.
 import ctypes, json, os, posixpath, select, shutil, signal, stat, struct, subprocess, sys, tempfile, time
 
 MAX_HEADER, MAX_BODY, MAX_PREVIEW = 1 << 20, 500 << 20, 100 << 20
-SECONDS = float(os.environ.get('JOB_SECONDS', 120))
+# A 3MF of an assembly of 16 parts took 101 seconds on a busy machine.
+SECONDS = {'preview': float(os.environ.get('JOB_SECONDS', 120)), '3mf': float(os.environ.get('EXPORT_SECONDS', 300))}
 JOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'job.py')
 
 # Where a job can leave something, in the container of deploy/ or in one that is less strict.
@@ -131,15 +132,16 @@ def result(path):
     return os.fdopen(fd, 'rb')
 
 
-def run(d):
+def run(d, op):
     """Run job.py for the request in d. Returns (reason, detail) if it failed."""
     job = subprocess.Popen(['freecadcmd', JOB], cwd=d, env={**os.environ, 'JOB': d, 'HOME': d + '/home'},
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    end = time.monotonic() + SECONDS
+    seconds = SECONDS.get(op, SECONDS['preview'])
+    end = time.monotonic() + seconds
     try:
         while job.poll() is None:
             if time.monotonic() > end:
-                return 'timeout', f'FreeCAD took more than {SECONDS:g} seconds'
+                return 'timeout', f'FreeCAD took more than {seconds:g} seconds'
             # The server sends nothing during a job, so input means that it hung up.
             if select.select([requests], [], [], 0.05)[0]:
                 sys.exit(0)
@@ -170,7 +172,7 @@ def main():
                 continue
             with open(d + '/request.json', 'w') as f:
                 json.dump(dict(op=req['op'], main=safe(req['main']), bodies=req.get('bodies', [])), f)
-            failed = run(d)
+            failed = run(d, req['op'])
             if failed:
                 reply(dict(id=req['id'], reason=failed[0], detail=failed[1]))
                 continue

@@ -149,6 +149,10 @@ def sleep():
     time.sleep(9999)
 
 
+def longer():
+    time.sleep(6)  # than a preview may take here
+
+
 def pipe():
     """Put a pipe where the worker expects a file."""
     os.mkfifo(d + '/reply.json')
@@ -196,7 +200,7 @@ def crash():
     os.kill(os.getpid(), signal.SIGSEGV)
 
 
-detail = json.dumps(globals()[request['op']]())
+detail = json.dumps(globals()['longer' if request['op'] == '3mf' else request['op']]())
 open(d + '/reply.bin', 'a').close()
 with open(d + '/reply.json', 'w') as f:
     json.dump(dict(detail=detail), f)
@@ -215,7 +219,7 @@ EOF
 podman build -q -t "$name-hostile" -f - "$work" >/dev/null <<EOF
 FROM $image
 COPY job.py /opt/converter/
-ENV JOB_SECONDS=5
+ENV JOB_SECONDS=5 EXPORT_SECONDS=20
 EOF
 podman build -q -t "$name-stubborn" -f - "$work" >/dev/null <<EOF
 FROM $image
@@ -371,6 +375,7 @@ marker = name + '-kept'
 equal('a detached process runs', len(c.told('detach', bodies=[marker])), 1)
 equal('and is gone before the next job', running(marker), False)
 equal('sleeping job', c.ask('sleep')[0]['reason'], 'timeout')
+equal('a job as long as a 3MF may take', [c.ask(op)[0].get('reason', '') for op in ('longer', '3mf')], ['timeout', ''])
 equal('pipe instead of a result', c.ask('pipe')[0]['reason'], 'failed')
 h, _ = c.ask('crash')
 equal('crash', (h['reason'], h['detail']), ('failed', 'FreeCAD stopped: Segmentation fault'))

@@ -212,3 +212,19 @@ func TestUnreadableFileSaysWhy(t *testing.T) {
 	assert.Equal(t, Reply{ID: "a", Reason: "failed", Detail: `"Hook.FCStd" could not be read: input/output error`}, replies[0])
 	assert.Equal(t, Reply{ID: "b", Data: []byte("zip")}, replies[1])
 }
+
+// A 3MF of a large assembly takes longer than its preview. The worker has these limits less a minute, and the unit
+// must not end a batch before.
+func TestLimits(t *testing.T) {
+	assert.Equal(t, 3*time.Minute, exchangeLimit("preview"))
+	assert.Equal(t, 6*time.Minute, exchangeLimit("3mf"))
+	worker, err := os.ReadFile("../../converter/worker.py")
+	require.NoError(t, err)
+	assert.Contains(t, string(worker), "'JOB_SECONDS', 120")
+	assert.Contains(t, string(worker), "'EXPORT_SECONDS', 300")
+	unit, err := os.ReadFile("../../deploy/freecad-convert@.service")
+	require.NoError(t, err)
+	assert.Contains(t, string(unit), "RuntimeMaxSec=105min\n")
+	assert.Contains(t, string(unit), " --timeout=6300 ")
+	assert.Less(t, MaxBatch*5*time.Minute, 105*time.Minute)
+}

@@ -9,7 +9,8 @@ CollectMode=inactive-or-failed
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
-RuntimeMaxSec=45min
+# Longer than 20 jobs of 5 minutes can take, which the server ends itself: a last resort.
+RuntimeMaxSec=105min
 # until-hangup returns when the server has closed the connection. What podman leaves behind, ExecStopPost removes:
 # by name, as podman may be killed before it has written an ID anywhere, and with its output thrown away, as that
 # would go to the closed connection and end podman before it is done.
@@ -23,6 +24,6 @@ ExecStart=/usr/local/lib/freecad-librarian/until-hangup \
     --name=freecad-convert-%i --log-driver=none \
     --network=none --read-only --read-only-tmpfs=false --tmpfs /tmp:rw,size=2g,mode=1777 \
     --cap-drop=ALL --security-opt=no-new-privileges \
-    --memory=4g --memory-swap=4g --cpus=2 --pids-limit=256 --timeout=2700 \
+    --memory=4g --memory-swap=4g --cpus=2 --pids-limit=256 --timeout=6300 \
     localhost/freecad-librarian-converter
 ExecStopPost=/bin/sh -c 'exec /usr/bin/podman rm --force --ignore --time=0 freecad-convert-%i >/dev/null'
