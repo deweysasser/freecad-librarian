@@ -1,0 +1,45 @@
+# Decisions made while building version 1
+
+Made without asking, on 2026-12-26 and 27, where the design left something open. Each says what it costs if it is wrong.
+
+## Sharing
+
+- **New links stay private.** A later version of a public design that links to parts the owner didn't agree to is hidden from others until
+  `public` is removed and added again. Renaming a linked part counts as a new link. Cost: adding `public` again.
+- **While any version is hidden, new exports and notes are hidden too.** Others see only those in the list when `public` was last added.
+  Nothing is guessed from file names, as that leaked three times. Cost: harmless exports stay hidden until `public` is added again.
+- **Others see a file only by a grant** for that design and content. A file moved in from another design needs publishing again.
+- **A public assembly shows its linked parts** in the 3D view, and its FreeCAD file contains their paths. The linked files stay private.
+  Parts copied in by an add-on, or as a "simple copy", can carry their names to others.
+- **A subfolder that disappears counts as deleted.** Tags come back within 90 days; `public` has to be added again.
+- **A preview made while a design was private is used again** when it is published.
+- **A disabled account's public designs are hidden.**
+
+## Bambuddy and 3MF
+
+- **Ticked at first:** every PartDesign body, hidden ones too; links and solids only if visible. Cost: a click.
+- **Older versions are found by the ID Bambuddy gave**, never by name, so files sent before this feature are not listed.
+- **Nothing is removed unless the new file is found in Bambuddy** with the right size, SHA-256 and owner. Sends to an external folder, or with
+  a key without "Read Status", therefore never remove anything.
+- **A version without a number is never ticked for removal**, as it may be the current one.
+
+## Server
+
+- **Converter outages:** a design that was dropped in two outages can be marked failed, and with several short outages that can be many designs.
+  `retry-failed` repairs it. A design that really breaks the converter may stay "waiting".
+- **Uploads:** missing folders are created, `If-Match: *` is refused, and replaced files are kept for 30 days without a size limit.
+- **Accounts belong to the OIDC issuer.** Another issuer means new accounts.
+- **Settings:** `--local-user`; `LIBRARIAN_KEY` is read outside the option parser so that no message can show it.
+- **Limits:** up to 4 converter containers at once, and 6,000,000 triangles for one design.
+
+## Before others use it
+
+- A version that can't be indexed (over 200 MB, or unreadable) doesn't hold back its exports, so they could be shared.
+
+## Later
+
+- `GET /files?path=` for a FreeCAD add-on; tags export without vanished designs.
+- A size metric or limit for `replaced/`; a limit on links per account, as a member could slow the server.
+- The converter's version in its reply, and codes instead of texts between Go and Python; the Go client against the real worker in CI.
+- An export as one object: Bambu Studio puts each body on the plate, so heights are lost.
+- Whether exports in a separate folder, such as `3MF-Models`, should be shared with their design. They aren't now.
