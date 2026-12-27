@@ -74,7 +74,9 @@ the same folder. The page lists what others will see before it adds the tag.
   the server makes the preview, and that code can write what it reads into the picture or the 3MF that others get. The list
   you see before sharing has all those files, also the missing ones. Share the design only if everybody may have them.
 - **A version that links to something you have not agreed to stays hidden from others**, also if it does so through a
-  part that you did agree to. The page says which file it is. Remove `public` and add it again to see the new list and share it.
+  part that you did agree to. So do its exports and notes, and new ones whose name does not say which version they are of
+  (`Rack.stl`), even if that version changes or goes later. What was shared before under such a name stays shared. The page
+  says which file it is. Remove `public` and add it again to see the new list and share it.
 - **Names of linked parts are left out of what others see, but not those of parts that an add-on such as A2plus has
   imported.** They look like any other solid.
 - **Taking somebody out of the sign-in group ends their access only with their session (up to 7 days) and their tokens

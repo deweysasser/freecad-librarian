@@ -70,7 +70,8 @@ type file struct {
 	// For the owner only, and only within a design.
 	Shared    *bool `json:"shared,omitempty"`
 	Shareable *bool `json:"shareable,omitempty"`
-	// Why others don't see this version of a public design, if that is for what it links to.
+	// Why others don't see this version of a public design, or an export or note of it, if that is for what the
+	// version links to.
 	Hidden string `json:"hidden,omitempty"`
 
 	Conversion *conversion `json:"conversion,omitempty"` // of a version
@@ -89,7 +90,7 @@ func (s *Server) file(f store.File, mine bool) file {
 	out := file{ID: f.ID, Design: f.Design, Path: f.Path, Kind: f.Kind, Size: f.Size, Modified: f.ModTime, SHA256: f.SHA256,
 		Version: f.Version, Current: f.Current, From: f.From, Shared: f.Shared, Shareable: f.Shareable}
 	if mine {
-		out.Hidden = whyHidden(f.Unagreed)
+		out.Hidden = whyHidden(f)
 	}
 	if f.Kind == store.KindDesign {
 		state := s.queue.State(f)
@@ -107,15 +108,22 @@ func (s *Server) file(f store.File, mine bool) file {
 }
 
 // whyHidden tells the owner of links that they have not agreed to share.
-func whyHidden(links []string) string {
+func whyHidden(f store.File) string {
+	links, subject := f.Unagreed, "it"
+	if f.Kind != store.KindDesign {
+		subject = "the version that it was made from"
+	}
 	if len(links) == 0 {
+		if f.Withheld {
+			return "Others don't see it, as it may be made from a version that links to files that you had not agreed to share."
+		}
 		return ""
 	}
 	const most = 5
 	var names []string
 	for _, l := range links {
 		if !fcstd.IsPath(l) {
-			return "Others don't see it, as it can't be told what it links to."
+			return "Others don't see it, as it can't be told what " + subject + " links to."
 		}
 		names = append(names, strconv.Quote(l))
 	}
@@ -124,7 +132,7 @@ func whyHidden(links []string) string {
 		more = fmt.Sprintf(" and %d more", len(names)-most)
 		names = names[:most]
 	}
-	return "Others don't see it, as it links to files that you have not agreed to share: " + strings.Join(names, ", ") + more + "."
+	return "Others don't see it, as " + subject + " links to files that you have not agreed to share: " + strings.Join(names, ", ") + more + "."
 }
 
 // previewID tells one preview of a file from the next. It comes only from the size of the converter's result

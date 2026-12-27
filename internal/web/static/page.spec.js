@@ -573,11 +573,16 @@ function tests() {
     put('ann/shelf/Shelf v2.FCStd', design('box 9 9 9', 'Peg <b>.FCStd'.replace(/[<>]/g, c => c === '<' ? '&lt;' : '&gt;')));
     await sees('#d-versions .v', 'links to files that you have not agreed to share: "shelf/Peg <b>.FCStd".', 20);
     assert.equal(await page.locator('#d-versions .v', {hasText: 'Others see this'}).count(), 1);
+    put('ann/shelf/Shelf v2.3mf', 'made of v2');
+    put('ann/shelf/Shelf v7.stl', 'made of any');
+    await sees('#d-versions .v li', 'as the version that it was made from links to files that you have not agreed to share: "shelf/Peg <b>.FCStd".', 20);
+    await sees('#d-rest li', 'as it may be made from a version that links to files that you had not agreed to share.');
+    assert.ok(!(await page.textContent('#design')).includes('elsewhere in your library'));
     await page.getByRole('button', {name: 'Remove the tag public'}).click();
     await until(async () => !(await areShared()).includes('Shelf'));
     await until(async () => !(await page.textContent('#d-versions')).includes('not agreed'));
     await askToShare();
-    await sees('#s-list', 'shelf/Peg <b>.FCStd');
+    for (const name of ['Peg <b>.FCStd', 'Shelf v2.3mf', 'Shelf v7.stl']) await sees('#s-list', 'shelf/' + name);
     await confirmShare();
     await until(async () => await page.locator('#d-versions .v', {hasText: 'Others see this'}).count() === 2);
     await unshare('Shelf');

@@ -279,7 +279,14 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 			return err
 		}
 	}
+	hidden := hiddenVersions{files: map[string]bool{}, designs: map[string]bool{}}
+	if err := hidden.add(ctx, tx, account); err != nil { // a new export may be of one that is changed or gone now
+		return err
+	}
 	if err := putFiles(ctx, tx, account, entries, places, had); err != nil {
+		return err
+	}
+	if err := hidden.add(ctx, tx, account); err != nil {
 		return err
 	}
 
@@ -309,13 +316,19 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 	for _, f := range past {
 		known.add(f.sha256, f.design)
 	}
-	if err := share(ctx, tx, account, entries, groups, places, had, known); err != nil {
+	if err := share(ctx, tx, now, account, entries, groups, places, had, known, hidden); err != nil {
 		return err
 	}
 
 	// A design with no version left is hidden.
 	return exec(`UPDATE designs SET vanished = ? WHERE account = ? AND vanished IS NULL
 		AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = designs.id)`, nanos(now), account)
+}
+
+// madeFromID is the ID of the version that an export or note belongs to, or "".
+func madeFromID(ctx context.Context, tx *sql.Tx, account, p string) (id string, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT ifnull(made_from, '') FROM files WHERE account = ? AND path = ?`, account, p).Scan(&id)
+	return id, err
 }
 
 // putFiles makes the files of an account those in entries.
@@ -425,10 +438,35 @@ func closures(entries []Entry) map[string][]string {
 	return all
 }
 
+// hiddenVersions are the versions of public designs, and those designs, with links that their owner has not
+// agreed to share.
+type hiddenVersions struct{ files, designs map[string]bool }
+
+func (h hiddenVersions) add(ctx context.Context, tx *sql.Tx, account string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT f.id, d.id FROM files f JOIN designs d ON d.id = f.design
+		WHERE f.account = ? AND f.kind = '`+KindDesign+`' AND `+isPublic+` AND EXISTS (`+unagreed("f")+`)
+			AND NOT EXISTS (SELECT 1 FROM links l WHERE l.file = f.id AND l.path = ?)`, account, fcstd.Unknown)
+	found, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
+		err = rows.Scan(&f.id, &f.design)
+		return f, err
+	})
+	for _, f := range found {
+		h.files[f.id], h.designs[f.design] = true, true
+	}
+	return err
+}
+
+// fromHidden is a place in past_places for exports and notes that came while a version was hidden that they may be
+// made from. So they never share themselves, whatever becomes of that version. No design has such an ID.
+const fromHidden = "a hidden version"
+
 // share decides what a change in the files means for the public designs. Content that is new
 // is shared with its design, as the owner expects of a design they work on. Content that is or
 // was anywhere else is not: a file that is moved, copied or matched anew never shares itself.
-func share(ctx context.Context, tx *sql.Tx, account string, entries []Entry, groups []*group, places map[string]place, had map[string]indexed, known whereabouts) error {
+// Nor does an export or note of a hidden version, or of no certain one while the design has a hidden one: what is
+// in it can come from a file that its owner has not agreed to share.
+func share(ctx context.Context, tx *sql.Tx, now time.Time, account string, entries []Entry, groups []*group, places map[string]place, had map[string]indexed,
+	known whereabouts, hidden hiddenVersions) error {
 	rows, err := tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND `+isPublic, account)
 	ids, err := collect(rows, err, scanString)
 	if err != nil {
@@ -465,6 +503,20 @@ func share(ctx context.Context, tx *sql.Tx, account string, entries []Entry, gro
 		design := places[e.Path].sureOf(e)
 		if e.Kind == KindConflict || !public[design] || !known.only(e.SHA256, design) {
 			continue
+		}
+		if e.Kind != KindDesign && hidden.designs[design] {
+			from, err := madeFromID(ctx, tx, account, e.Path)
+			if err != nil {
+				return err
+			}
+			if from == "" || hidden.files[from] {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO past_places (account, sha256, design, seen)
+					SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM grants WHERE design = ?5 AND sha256 = ?2)
+					ON CONFLICT DO UPDATE SET seen = excluded.seen`, account, e.SHA256, fromHidden, nanos(now), design); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256) VALUES (?, ?) ON CONFLICT DO NOTHING`, design, e.SHA256); err != nil {
 			return err

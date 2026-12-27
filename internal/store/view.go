@@ -44,9 +44,9 @@ func shared(f string) string {
 
 // unagreed is the links of a file, however indirect and also those that lead nowhere, that the owner
 // of design d has not agreed to share. A preview shows what is linked, and code in a design made by
-// somebody else can give it away.
+// somebody else can give it away. For an export or note they are those of the version it was made from.
 func unagreed(f string) string {
-	return `SELECT l.path FROM links l WHERE l.file = ` + f + `.id
+	return `SELECT l.path FROM links l WHERE l.file IN (` + f + `.id, ` + f + `.made_from)
 		AND NOT EXISTS (SELECT 1 FROM agreed y WHERE y.design = d.id AND y.path = l.path)`
 }
 
@@ -56,6 +56,12 @@ func unagreed(f string) string {
 func publishable(f string) string {
 	return `(` + f + `.folder = d.folder AND ` + f + `.names_private = 0
 		AND ` + f + `.kind IN ('` + KindDesign + `', '` + KindExport + `', '` + KindNote + `'))`
+}
+
+// withheld is which files of a public design got no grant as they may come from a hidden version.
+func withheld(f string) string {
+	return `(` + isPublic + ` AND ` + publishable(f) + ` AND NOT ` + granted(f) + ` AND EXISTS (SELECT 1 FROM past_places w
+		WHERE w.account = d.account AND w.sha256 = ` + f + `.sha256 AND w.design = '` + fromHidden + `'))`
 }
 
 func granted(f string) string {
@@ -164,7 +170,8 @@ type File struct {
 
 	// Only in a Design, and only for its owner; nil otherwise.
 	Shareable *bool    `json:",omitempty"` // others would see it if the owner added Public now
-	Unagreed  []string `json:"-"`          // of Links; why a version of a public design is not shared
+	Unagreed  []string `json:"-"`          // of Links; why a version of a public design is not shared, or an export of it
+	Withheld  bool     `json:"-"`          // it is not shared as it may have been made from such a version
 }
 
 // Same tells whether f and g are the same file with the same content and links, so that what the store
@@ -388,12 +395,13 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `ifnull(f.made_from, '')`)+`,
 			CASE WHEN d.account = :viewer THEN `+shared("f")+` END,
 			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+shared("f")+` OR NOT `+isPublic+`) END,
-			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("f"))+` ELSE '' END
+			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("f"))+` ELSE '' END,
+			d.account = :viewer AND `+withheld("f")+`
 			FROM designs d JOIN files f ON `+visibleFile("f")+f.where+` ORDER BY f.rank, f.path`, f.args...)
 		files, err := collect(rows, err, func(rows *sql.Rows) (f File, err error) {
 			dest, done := f.into()
 			var unagreed string
-			err = rows.Scan(append(dest, &f.Shared, &f.Shareable, &unagreed)...)
+			err = rows.Scan(append(dest, &f.Shared, &f.Shareable, &unagreed, &f.Withheld)...)
 			done()
 			f.Unagreed = unpack(unagreed)
 			return f, err

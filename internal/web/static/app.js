@@ -520,7 +520,7 @@ function drawDesign() {
 function others(f, {folder, isPublic}) {
   if (!isPublic || f.shared === undefined || f.kind === 'conflict') return '';
   if (f.shared) return el('span', {className: 'tag public'}, 'Others see this');
-  if (f.hidden) return el('span', {className: 'w'}, `${f.hidden} To share it, remove the tag “public” and add it again. You see the list of what it links to first.`);
+  if (f.hidden) return el('span', {className: 'w'}, `${f.hidden} To share it, remove the tag “public” and add it again. You see the list of all that is shared first.`);
   if (folderOf(f.path) !== folder) return el('span', {className: 'd'}, 'Only you see this, as it is in another folder than the design.');
   const why = f.kind === 'design' ? 'it was elsewhere in your library before' : 'it was elsewhere in your library before, or its name fits another design too';
   return el('span', {className: 'w'}, `Only you see this, as ${why}. If you remove the tag “public” and add it again, what was elsewhere is shared too.`);
@@ -710,7 +710,7 @@ function drawSharing() {
     missing.length && paths(missing),
     (linked.length || missing.length) && el('p', {}, 'The FreeCAD file of an assembly contains the paths of its linked parts, so others can read those. Later changes to linked parts show too.'),
     (linked.length || missing.length) && !s.public && el('p', {className: 'w'}, 'If somebody else made this design, code in it could give the files that it links to away. Share it only if everybody may have them.'),
-    el('p', {}, 'New versions of this design will be shared as well. If one links to other files than these, others don’t see it until you remove the tag “public” and add it again.'),
+    el('p', {}, 'New versions of this design will be shared as well. If one links to other files than these, others don’t see it, nor its exports and notes, until you remove the tag “public” and add it again.'),
     !s.complete && el('p', {className: 'w'}, 'This list may be incomplete, as it can’t be told what every file links to.'),
   ].filter(Boolean));
   $('s-yes').hidden = s.public;
