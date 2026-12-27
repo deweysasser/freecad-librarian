@@ -1,0 +1,359 @@
+// Tests of the page in a real browser, with a made-up library and converter. They need google-chrome, and
+// playwright-core in a folder outside this repo, as nothing of npm belongs in it:
+//
+//   npm install --ignore-scripts --prefix /some/folder playwright-core
+//   go build -o /some/folder/server .
+//   PLAYWRIGHT=/some/folder/node_modules/playwright-core SERVER=/some/folder/server node --test internal/web/static/page.spec.js
+//
+// The server runs this file too, with "--convert", as its converter.
+'use strict';
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), net = require('node:net');
+
+// convert answers requests as internal/convert describes. A "design" here is a text: "box 10 20 30", or BAD, or SKETCH.
+function convert() {
+  let data = Buffer.alloc(0);
+  const frame = (header, body) => {
+    const h = Buffer.from(JSON.stringify(header)), n = Buffer.alloc(4), m = Buffer.alloc(8);
+    n.writeUInt32BE(h.length);
+    m.writeBigUInt64BE(BigInt(body.length));
+    process.stdout.write(Buffer.concat([n, h, m, body]));
+  };
+  process.stdin.on('data', chunk => {
+    data = Buffer.concat([data, chunk]);
+    for (;;) {
+      if (data.length < 4) return;
+      const n = data.readUInt32BE();
+      if (data.length < 12 + n) return;
+      const end = 12 + n + Number(data.readBigUInt64BE(4 + n));
+      if (data.length < end) return;
+      const request = JSON.parse(data.subarray(4, 4 + n)), text = data.subarray(12 + n, end).toString();
+      data = data.subarray(end);
+      if (request.op === 'end') process.exit();
+      const size = text.match(/box (\d+) (\d+) (\d+)/);
+      if (size) frame({id: request.id, bodies: []}, box(size.slice(1).map(Number)));
+      else frame({id: request.id, reason: text.includes('SKETCH') ? 'empty' : 'failed', detail: text.includes('SKETCH') ? '' : 'Said by FreeCAD <b>'}, Buffer.alloc(0));
+    }
+  });
+}
+
+function box(size) {
+  const max = Math.max(...size), faces = [[0, 2, 1, 1, 2, 3], [4, 5, 6, 5, 7, 6], [0, 1, 4, 1, 5, 4], [2, 6, 3, 3, 6, 7], [0, 4, 2, 2, 4, 6], [1, 3, 5, 3, 7, 5]].flat();
+  const b = Buffer.alloc(24 + 4 * faces.length + 6 * 8);
+  b.writeUInt32LE(8, 0);
+  b.writeUInt32LE(faces.length / 3, 4);
+  [...size, max].forEach((v, i) => b.writeFloatLE(v, 8 + 4 * i));
+  faces.forEach((v, i) => b.writeUInt32LE(v, 24 + 4 * i));
+  for (let v = 0; v < 8; v++) size.forEach((s, k) => b.writeUInt16LE(v >> k & 1 ? Math.floor(65535 * s / max) : 0, 24 + 4 * faces.length + 6 * v + 2 * k));
+  return b;
+}
+
+if (process.argv.includes('--convert')) convert();
+else tests();
+
+function tests() {
+  const {test, before, after, beforeEach, afterEach} = require('node:test'), assert = require('node:assert/strict'), {spawn} = require('node:child_process');
+  const {chromium} = require(process.env.PLAYWRIGHT);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'page-')), library = path.join(dir, 'library');
+  let server, base, browser, page, problems;
+
+  const put = (name, text) => {
+    const file = path.join(library, name);
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.writeFileSync(file, text);
+  };
+  const freePort = () => new Promise(ok => { const s = net.createServer().listen(0, '127.0.0.1', () => { const {port} = s.address(); s.close(() => ok(port)); }); });
+  const stop = () => new Promise(ok => { server.once('exit', ok); server.kill(); });
+  const api = async (target, options) => (await fetch(base + '/api/v1/' + target, options)).json();
+
+  async function start(user) {
+    const listen = '127.0.0.1:' + await freePort();
+    base = 'http://' + listen;
+    server = spawn(process.env.SERVER, ['serve', '--listen', listen, '--data', path.join(dir, 'data'), '--library', library, '--local-user', user,
+      '--converter', `exec:${process.execPath} ${__filename} --convert`], {stdio: ['ignore', 'ignore', 'inherit'], env: {PATH: process.env.PATH, HOME: dir}});
+    await until(async () => (await fetch(base + '/healthz')).ok);
+  }
+  async function until(check, seconds = 40) {
+    for (const end = Date.now() + 1000 * seconds; ; await new Promise(ok => setTimeout(ok, 100))) {
+      if (await Promise.resolve().then(check).catch(() => false)) return;
+      if (Date.now() > end) assert.fail('waited too long for ' + check);
+    }
+  }
+  const tag = async (name, ...tags) => {
+    const {designs} = await api('designs?scope=mine&limit=500');
+    for (const t of tags) assert.ok((await fetch(`${base}/api/v1/designs/${designs.find(d => d.name === name).id}/tags/${t}`, {method: 'PUT'})).ok);
+  };
+
+  const cards = () => page.locator('#cards .c b').allTextContents();
+  const open = async (name, address = '/?sort=name') => {
+    await page.goto(base + address);
+    await page.locator('.c', {has: page.getByText(name, {exact: true})}).click();
+    await page.locator('#d-versions .v').first().waitFor();
+  };
+  const sees = (selector, text) => page.locator(selector, {hasText: text}).first().waitFor({timeout: 10_000});
+  const choose = (...files) => page.setInputFiles('#u-files', files.map(([name, text]) => ({name, mimeType: '', buffer: Buffer.from(text)})));
+  // As when the session has ended.
+  const endSession = () => page.route('**/api/v1/**', r => r.fulfill({status: 401, contentType: 'application/json', body: '{"error":"signed_out","message":"Sign in again, or check the token."}'}));
+
+  before(async () => {
+    fs.mkdirSync(path.join(dir, 'data'));
+    put('ann/kitchen/Jar v1.FCStd', 'box 10 20 30');
+    put('ann/kitchen/Jar v2.FCStd', 'box 11 22 33');
+    put('ann/kitchen/Jar v2.md', 'Print it <b>slowly</b>.');
+    put('ann/kitchen/Jar v2.stl', 'x');
+    put('ann/kitchen/Ladle.FCStd', 'box 90 9 9');
+    put('ann/clips/v2.FCStd', 'box 5 5 5');
+    put('ann/clips/Broken.FCStd', 'BAD');
+    put('ann/clips/Sketch.FCStd', 'SKETCH');
+    put('ann/clips/<img src=x onerror=alert(1)>.FCStd', 'box 6 6 6');
+    put('ann/clips/Hook v1.FCStd', 'box 1 2 3');
+    put('ann/clips/Hook v1.sync-conflict-20260101-101010-ABCDEFG.FCStd', 'box 1 2 4');
+    for (let i = 10; i < 160; i++) put(`ann/many/Part ${i}.FCStd`, `box ${i} 10 10`);
+    await start('ann');
+    await until(async () => (await api('designs?limit=500')).designs.filter(d => !/waiting|running/.test(d.current.conversion.status)).length === 157, 120);
+    await tag('Jar', 'home', 'food');
+    await tag('Ladle', 'home', 'food');
+    await tag('Hook', 'home');
+    browser = await chromium.launch({channel: 'chrome', args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
+  });
+  after(async () => { await browser?.close(); if (server) await stop(); fs.rmSync(dir, {recursive: true, force: true}); });
+  beforeEach(async () => {
+    page = await browser.newPage({acceptDownloads: true});
+    problems = [];
+    page.on('pageerror', e => problems.push(e.message));
+    page.on('dialog', d => d.accept());
+    page.on('console', m => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) problems.push(m.text()); });
+  });
+  afterEach(async () => { await page.close(); assert.deepEqual(problems, []); });
+
+  test('narrow by two tags and a word, then go back', async () => {
+    await page.goto(base);
+    await page.locator('#tags button', {hasText: 'home'}).click();
+    await sees('#count', /^3\sdesigns$/);
+    await page.locator('#tags button', {hasText: 'food'}).click();
+    await sees('#count', /^2\sdesigns$/);
+    await page.keyboard.press('/');
+    await page.keyboard.type('ladle', {delay: 60});
+    await sees('#count', /^1\sdesign$/);
+    assert.deepEqual(await cards(), ['Ladle']);
+    const bookmark = page.url();
+    await page.goBack();
+    await sees('#count', /^2\sdesigns$/);
+    assert.equal(await page.inputValue('#q'), '');
+    await page.goBack();
+    await sees('#count', /^3\sdesigns$/);
+    await page.goto(bookmark);
+    await sees('#count', /^1\sdesign$/);
+    await page.locator('#tags button', {hasText: 'untagged'}).click();
+    await sees('#none', 'No design matches.');
+    await page.getByRole('button', {name: 'Show all'}).click();
+    await sees('#count', /^157\sdesigns$/);
+  });
+
+  test('all designs come while scrolling', async () => {
+    await page.goto(base);
+    await sees('#count', /^157\sdesigns$/);
+    await until(async () => { await page.evaluate(() => scrollTo(0, 1e6)); return await page.locator('.c').count() === 157; });
+  });
+
+  test('older versions have a 3D view, notes and exports', async () => {
+    await open('Jar');
+    await sees('#t-text', '11.0 × 22.0 × 33.0 mm');
+    await page.getByRole('button', {name: 'Show v1 in 3D'}).click();
+    await sees('#t-text', '10.0 × 20.0 × 30.0 mm');
+    assert.equal(await page.textContent('#t-version'), 'v1');
+    await page.getByText('Notes: Jar v2.md').click();
+    await sees('pre', 'Print it <b>slowly</b>.');
+    assert.equal(await page.locator('.v a', {hasText: 'Jar v2.stl'}).count(), 1);
+    await page.keyboard.press('Escape');
+    await until(() => !page.url().includes('design='));
+    assert.equal(await page.locator('dialog[open]').count(), 0);
+    await page.goForward();
+    await sees('#d-name', 'Jar');
+    await page.goBack();
+    await until(async () => await page.locator('dialog[open]').count() === 0);
+  });
+
+  test('names are text, and every state is explained', async () => {
+    await open('<img src=x onerror=alert(1)>', '/?folder=clips');
+    assert.equal(await page.textContent('#d-name'), '<img src=x onerror=alert(1)>');
+    assert.equal(await page.locator('img[src="x"]').count(), 0);
+    assert.ok((await (await page.goto(base + '/?folder=clips')).text()).length);
+    await sees('.c', 'Nothing to show: only sketches');
+    await sees('.c', 'FreeCAD could not open or convert this design.');
+    await sees('.c b', /^clips$/); // the design without a name
+    await open('Broken', '/?folder=clips');
+    await page.getByText('Details').click();
+    await sees('pre', 'Said by FreeCAD <b>');
+    await page.getByRole('button', {name: 'Try again'}).click();
+    await sees('.v', 'FreeCAD could not open or convert this design.');
+    await open('Hook', '/?folder=clips');
+    await sees('#d-rest', 'Conflicting copies');
+  });
+
+  test('add and remove a tag', async () => {
+    await open('Hook');
+    await page.fill('#d-tag', 'Wall');
+    await page.keyboard.press('Enter');
+    await sees('#d-has', '#wall');
+    assert.equal(await page.inputValue('#d-tag'), '');
+    await sees('#tags button', 'wall');
+    await page.fill('#d-tag', 'no way');
+    await page.keyboard.press('Enter');
+    await sees('#note', 'A tag is 1 to 50 letters');
+    assert.equal(await page.inputValue('#d-tag'), 'no way');
+    await page.getByRole('button', {name: 'Remove the tag wall'}).click();
+    await until(async () => !(await page.textContent('#d-has')).includes('wall'));
+  });
+
+  test('with the session ended, a tag is not added', async () => {
+    await open('Hook');
+    await endSession();
+    await page.fill('#d-tag', 'late');
+    await page.keyboard.press('Enter');
+    await sees('#note a', 'Sign in again');
+    assert.ok(!(await page.textContent('#d-has')).includes('late'));
+    assert.equal(await page.inputValue('#d-tag'), 'late');
+  });
+
+  test('without a session there is only the way in', async () => {
+    await endSession();
+    await page.goto(base + '/?tag=home');
+    await sees('#none a', 'Sign in');
+    assert.equal(await page.getAttribute('#none a', 'href'), '/login?next=' + encodeURIComponent('/?tag=home'));
+    assert.equal(await page.isVisible('#controls'), false);
+  });
+
+  test('with the session ended, the file stays chosen', async () => {
+    await page.goto(base);
+    await page.click('#open-upload');
+    await choose(['Late.FCStd', 'box 1 1 1']);
+    await endSession();
+    await page.click('#u-start');
+    await sees('#u-list a', 'Sign in again');
+    await sees('#u-list', 'Late.FCStd');
+    await page.unroute('**/api/v1/**');
+    await page.locator('#u-list button', {hasText: 'Try again'}).click();
+    await sees('#u-list', 'Saved.');
+    assert.equal(fs.readFileSync(path.join(library, 'ann/Late.FCStd'), 'utf8'), 'box 1 1 1');
+  });
+
+  test('upload, find and download a file with an odd name', async () => {
+    const name = 'Tür #1 & 50%.FCStd';
+    await page.goto(base);
+    await page.click('#open-upload');
+    await page.fill('#u-folder', 'house/front');
+    await choose([name, 'box 7 8 9'], ['song.mp3', 'x']);
+    await sees('#u-list', 'This kind of file can’t be uploaded.');
+    await page.click('#u-start');
+    await sees('#u-list', 'house/front/' + name);
+    await sees('#u-list', 'Saved.');
+    await page.locator('#upload [data-close]').click();
+    await page.fill('#q', 'tür #1 & 50%');
+    await page.locator('.c', {hasText: 'Tür #1 & 50%'}).click({timeout: 40_000}); // it arrives by itself
+    await sees('#t-text', '7.0 × 8.0 × 9.0 mm');
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('.v .button', {hasText: 'Download'}).click()]);
+    assert.equal(fs.readFileSync(await download.path(), 'utf8'), 'box 7 8 9');
+    assert.equal(download.suggestedFilename(), name);
+  });
+
+  test('a taken name is never overwritten by itself', async () => {
+    const there = path.join(library, 'ann/kitchen/Ladle.FCStd');
+    await page.goto(base + '/?folder=kitchen');
+    await page.click('#open-upload');
+    assert.equal(await page.inputValue('#u-folder'), 'kitchen');
+    await choose(['Ladle.FCStd', 'box 91 9 9']);
+    await page.click('#u-start');
+    await sees('#u-list', 'There is a file with this name already.');
+    assert.equal(fs.readFileSync(there, 'utf8'), 'box 90 9 9');
+    await page.getByRole('button', {name: 'Save as next version'}).click();
+    await sees('#u-list', 'kitchen/Ladle v2.FCStd');
+    assert.equal(fs.readFileSync(there, 'utf8'), 'box 90 9 9');
+    await choose(['Ladle.FCStd', 'box 92 9 9']);
+    await page.click('#u-start');
+    await page.getByRole('button', {name: 'Replace the file there'}).click();
+    await sees('#u-list', 'Replaced.');
+    assert.equal(fs.readFileSync(there, 'utf8'), 'box 92 9 9');
+    await page.locator('#upload [data-close]').click();
+    await page.click('#open-account');
+    await sees('#a-replaced', 'kitchen/Ladle.FCStd');
+  });
+
+  test('a change arrives without losing the place or typed text', async () => {
+    await open('Jar');
+    await page.getByRole('button', {name: 'Show v1 in 3D'}).click();
+    await sees('#t-text', '10.0 × 20.0 × 30.0 mm');
+    await page.locator('#d-tag').focus();
+    await page.keyboard.type('half a t');
+    await page.evaluate(() => { document.querySelector('#design').scrollTop = 90; });
+    put('ann/kitchen/Jar v3.FCStd', 'box 12 24 36');
+    await page.getByRole('button', {name: 'Show v3 in 3D'}).waitFor({timeout: 40_000});
+    assert.equal(await page.textContent('#t-version'), 'v1');
+    assert.equal(await page.inputValue('#d-tag'), 'half a t');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'd-tag');
+    assert.equal(await page.evaluate(() => document.querySelector('#design').scrollTop), 90);
+  });
+
+  test('a token is shown once', async () => {
+    await page.goto(base);
+    await page.click('#open-account');
+    await page.fill('#a-token', 'plugin <i>');
+    await page.getByRole('button', {name: 'Make a token'}).click();
+    const secret = await page.locator('#a-secret input').inputValue();
+    assert.match(secret, /^fcl_/);
+    assert.equal((await fetch(base + '/api/v1/me', {headers: {Authorization: 'Bearer ' + secret}})).status, 200);
+    await page.locator('#account [data-close]').click();
+    await page.click('#open-account');
+    await sees('#a-tokens', 'plugin <i>');
+    assert.ok(!(await page.content()).includes(secret));
+    await page.getByRole('button', {name: 'Delete the token plugin <i>'}).click();
+    await sees('#a-tokens', 'You have no tokens.');
+  });
+
+  test('nothing scrolls sideways on a phone', async () => {
+    await page.setViewportSize({width: 390, height: 800});
+    const wide = selector => page.evaluate(s => { const e = document.querySelector(s); return e.scrollWidth - e.clientWidth; }, selector);
+    await page.goto(base);
+    await page.locator('.c').first().waitFor();
+    assert.equal(await wide('html'), 0);
+    await page.click('#open-account');
+    assert.equal(await wide('#account'), 0);
+    await page.locator('#account [data-close]').click();
+    await page.click('#open-upload');
+    assert.equal(await wide('#upload'), 0);
+    await open('Jar');
+    assert.equal(await wide('#design'), 0);
+  });
+
+  // The last, as the server starts again for somebody else.
+  test('public asks first, and others can only look', async () => {
+    await open('Jar');
+    await page.fill('#d-tag', 'public');
+    await page.keyboard.press('Enter');
+    await sees('#s-list', 'kitchen/Jar v1.FCStd');
+    await page.getByRole('button', {name: 'Don’t share'}).click();
+    assert.ok(!(await api('designs?tag=public')).total);
+    await page.fill('#d-tag', 'public');
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', {name: 'Share with everybody'}).click();
+    await sees('.v', 'Others see this');
+    await sees('#d-public', 'Everybody who can sign in sees this design');
+    // The same content as elsewhere is not shared by itself.
+    put('ann/kitchen/Jar v4.FCStd', 'box 10 10 10');
+    await sees('.v', 'Others see this');
+    await page.locator('.v', {hasText: 'Jar v4.FCStd'}).waitFor({timeout: 40_000});
+    await sees('.v', 'Only you see this, as it was elsewhere in your library before.');
+    await page.close();
+    await stop();
+    await start('bob');
+    page = await browser.newPage();
+    await page.goto(base);
+    await sees('#none', 'You have no designs yet.');
+    await page.getByRole('button', {name: 'Shared with me'}).click();
+    await page.locator('.c', {hasText: 'by ann'}).click();
+    await sees('#d-about', 'shared by ann');
+    await sees('#t-text', 'mm');
+    assert.equal(await page.isVisible('#d-add'), false);
+    assert.equal(await page.locator('#d-has button').count(), 0);
+    assert.equal(await page.locator('.v', {hasText: 'Jar v4'}).count(), 0);
+  });
+}
