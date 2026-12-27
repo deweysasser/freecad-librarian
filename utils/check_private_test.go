@@ -126,6 +126,11 @@ func TestCheckPrivate(t *testing.T) {
 		r := newRepo(t)
 		r.git("tag", "-a", "v1", "-m", "as run on secrethost")
 		refused(t, r, "tag ", "v1")
+		blob := r.git("hash-object", "-w", "README.md")
+		r.git("tag", "-a", "file", "-m", "fine", blob)
+		refused(t, r, "not a commit", "file")
+		r.git("tag", "light", blob)
+		refused(t, r, "not a commit", "light")
 	})
 	t.Run("as a hook", func(t *testing.T) {
 		r := newRepo(t)

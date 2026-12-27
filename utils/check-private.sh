@@ -131,6 +131,7 @@ for r in "${revs[@]}"; do
 		report "tag $(git rev-parse --short "$o")" <<<"$tag"
 		o=$(sed -n 's/^object //p;q' <<<"$tag")
 	done
+	[ -z "$o" ] || [ "$(git cat-file -t "$o")" = commit ] || fail "$r is not a commit, so it can't be checked."
 done
 
 commits=$(git rev-list "${revs[@]}" --not "${exclude[@]}" --)
