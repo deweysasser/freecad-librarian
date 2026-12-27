@@ -30,6 +30,9 @@ var (
 
 const (
 	maxAnswer   = 4 << 20
+	maxDepth    = 50      // of folders in folders
+	maxFolders  = 5000    // also those that are left out
+	maxPaths    = 1 << 20 // bytes in the paths of all, as each repeats those above it
 	listLimit   = 15 * time.Second
 	uploadLimit = 10 * time.Minute // for 500 MB, which Bambuddy also examines before it answers
 )
@@ -73,7 +76,8 @@ type folder struct {
 	Children []folder `json:"children"`
 }
 
-// Folders lists the folders that the key's owner can add files to, each after the one it is in.
+// Folders lists the folders that the key's owner can add files to, each after the one it is in. It
+// gives all or an error, also when there are too many.
 func (c *Client) Folders(ctx context.Context, key string) ([]Folder, error) {
 	ctx, cancel := context.WithTimeout(ctx, cmp.Or(c.limit, listLimit))
 	defer cancel()
@@ -86,16 +90,31 @@ func (c *Client) Folders(ctx context.Context, key string) ([]Folder, error) {
 		return nil, err
 	}
 	var out []Folder
-	var add func(above string, list []folder)
-	add = func(above string, list []folder) {
-		for _, f := range list {
-			if !f.ReadOnly && (f.CanWrite == nil || *f.CanWrite) {
-				out = append(out, Folder{f.ID, above + f.Name})
-			}
-			add(above+f.Name+"/", f.Children)
+	count, size := 0, 0
+	var add func(above string, list []folder, depth int) bool
+	add = func(above string, list []folder, depth int) bool {
+		if len(list) > 0 && depth > maxDepth {
+			return false
 		}
+		for _, f := range list {
+			count++
+			size += len(above) + len(f.Name)
+			if count > maxFolders || size > maxPaths {
+				return false
+			}
+			path := above + f.Name
+			if !f.ReadOnly && (f.CanWrite == nil || *f.CanWrite) {
+				out = append(out, Folder{f.ID, path})
+			}
+			if len(f.Children) > 0 && !add(path+"/", f.Children, depth+1) {
+				return false
+			}
+		}
+		return true
 	}
-	add("", tree)
+	if !add("", tree, 1) {
+		return nil, fmt.Errorf("%w: it has too many folders to list, or too many inside each other", ErrFailed)
+	}
 	return out, nil
 }
 

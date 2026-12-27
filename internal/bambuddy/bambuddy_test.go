@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +100,38 @@ func TestFolders(t *testing.T) {
 	folders, err := c.Folders(t.Context(), key)
 	require.NoError(t, err)
 	assert.Equal(t, []Folder{{3, "Parts"}, {7, "Parts/Lids"}, {5, "Old version"}}, folders)
+}
+
+// Each folder's path repeats those above it, so a small answer could become a huge list.
+func TestTooManyFolders(t *testing.T) {
+	chain := func(depth, name int) string {
+		return strings.Repeat(`[{"id":1,"can_write":false,"name":"`+strings.Repeat("x", name)+`","children":`, depth) + "[]" + strings.Repeat("}]", depth)
+	}
+	wide := func(n int) string { return "[" + strings.Repeat(`{"id":1,"name":"x"},`, n-1) + `{"id":1,"name":"x"}]` }
+	folders := func(answer string) ([]Folder, error) {
+		require.Less(t, len(answer), maxAnswer)
+		return start(t, &fake{answer: answer}).Folders(t.Context(), key)
+	}
+	for name, answer := range map[string]string{
+		"deep, with long names": chain(3000, 1000),
+		"long names":            chain(maxDepth, 5000),
+		"deep":                  chain(maxDepth+1, 1),
+		"many":                  wide(maxFolders + 1),
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		got, err := folders(answer)
+		runtime.ReadMemStats(&after)
+		assert.ErrorIs(t, err, ErrFailed, name)
+		assert.ErrorContains(t, err, "too many", name)
+		assert.Empty(t, got, name)
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(100<<20), name)
+	}
+	_, err := folders(chain(maxDepth, 100))
+	assert.NoError(t, err)
+	got, err := folders(wide(maxFolders))
+	assert.NoError(t, err)
+	assert.Len(t, got, maxFolders)
 }
 
 func TestRefusals(t *testing.T) {
