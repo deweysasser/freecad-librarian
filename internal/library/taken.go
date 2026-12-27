@@ -23,7 +23,9 @@ func (l *Library) Taken(ctx context.Context, a store.Account, p string) (e store
 	}
 	defer folder.Close()
 	dir, name := path.Split(p)
-	dir = path.Clean(dir)
+	if _, dir, err = existing(folder, path.Clean(dir)); err != nil {
+		return e, err
+	}
 	there, key := "", names.Key(name)
 	err = readDir(folder, dir, func(d fs.DirEntry) error {
 		if d.Name() == name || there == "" && names.Key(d.Name()) == key {

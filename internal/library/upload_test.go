@@ -889,3 +889,63 @@ func TestDescriptionIsWrittenApart(t *testing.T) {
 	assert.NoFileExists(t, name)
 	assert.NoFileExists(t, name+".tmp")
 }
+
+// Folders that only look different are one to Windows and macOS, so an upload makes no second one.
+func TestUploadToAFolderThatIsThere(t *testing.T) {
+	l := newUploads(t)
+	l.write("Kitchen/Jars/Jar v1.FCStd", "1")
+	l.write("caf\u00e9/Cup.FCStd", "1")
+	for p, want := range map[string]string{
+		"kitchen/jars/Lid.FCStd": "Kitchen/Jars/Lid.FCStd",
+		"KITCHEN/new/Hook.FCStd": "Kitchen/new/Hook.FCStd",
+		"cafe\u0301/Ladle.FCStd": "caf\u00e9/Ladle.FCStd",
+	} {
+		saved, err := l.upload(p, "x", Condition{})
+		require.NoError(t, err, p)
+		assert.Equal(t, want, saved)
+		assert.Equal(t, "x", l.content(want))
+	}
+	saved, err := l.upload("kitchen/jars/Jar.FCStd", "2", Condition{NextVersion: true})
+	require.NoError(t, err)
+	assert.Equal(t, "Kitchen/Jars/Jar v2.FCStd", saved)
+
+	_, err = l.upload("kitchen/JARS/Jar v1.FCStd", "2", Condition{})
+	assert.ErrorIs(t, err, ErrExists)
+	there, err := l.Taken(t.Context(), l.ann, "kitchen/JARS/jar v1.FCStd")
+	require.NoError(t, err)
+	assert.Equal(t, "Kitchen/Jars/Jar v1.FCStd", there.Path)
+	saved, err = l.upload("kitchen/JARS/Jar v1.FCStd", "3", Condition{IfMatch: sha("1")})
+	require.NoError(t, err)
+	assert.Equal(t, "Kitchen/Jars/Jar v1.FCStd", saved)
+	assert.Equal(t, []string{"Kitchen/Jars/Jar v1.FCStd=1"}, l.replaced())
+
+	// On Linux both can be there all the same. Then the exact name counts.
+	l.write("kitchen/Own.FCStd", "1")
+	for _, dir := range []string{"kitchen", "Kitchen"} {
+		saved, err = l.upload(dir+"/Two.FCStd", "x", Condition{})
+		require.NoError(t, err)
+		assert.Equal(t, dir+"/Two.FCStd", saved)
+	}
+
+	require.NoError(t, os.Symlink("Kitchen", filepath.Join(l.dir, "Link")))
+	_, err = l.upload("Link/x.FCStd", "x", Condition{})
+	assert.ErrorIs(t, err, ErrBadPath)
+	saved, err = l.upload("link/x.FCStd", "x", Condition{})
+	require.NoError(t, err)
+	assert.Equal(t, "link/x.FCStd", saved, "a symlink is no folder here")
+}
+
+func TestUploadsMakeOneFolder(t *testing.T) {
+	for range 10 {
+		l := newUploads(t)
+		var all sync.WaitGroup
+		for i, dir := range []string{"New/In", "new/in", "NEW/IN", "new/In"} {
+			all.Go(func() {
+				_, _, err := l.Upload(t.Context(), l.ann, fmt.Sprintf("%s/x%d.FCStd", dir, i), strings.NewReader("x"), Condition{})
+				assert.NoError(t, err)
+			})
+		}
+		all.Wait()
+		assert.Len(t, l.files(), 2+4, l.files())
+	}
+}

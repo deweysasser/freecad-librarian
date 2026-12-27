@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -49,7 +48,8 @@ const maxPath = 1000
 
 // Upload saves a file in an account's folder, in one step, and makes the folders it needs. It never
 // overwrites anything but the content that c names, and that is kept: see Replaced. savedAs is the
-// path, which differs only for a next version, and sha the SHA-256. The index follows later.
+// path, which differs for a next version, and if a folder is there under a name that only looks different.
+// sha is the SHA-256. The index follows later.
 //
 // An error other than those above is not the uploader's, or it is body's or ctx's.
 func (l *Library) Upload(ctx context.Context, a store.Account, p string, body io.Reader, c Condition) (savedAs, sha string, err error) {
@@ -66,10 +66,11 @@ func (l *Library) Upload(ctx context.Context, a store.Account, p string, body io
 	defer folder.Close()
 	dir, name := path.Split(p)
 	dir = path.Clean(dir)
-	there, err := existing(folder, dir)
+	there, dir, err := existing(folder, dir)
 	if err != nil {
 		return "", "", err
 	}
+	p = path.Join(dir, name)
 	if info, err := fcstd.Lstat(folder, p); err == nil && !info.Mode().IsRegular() {
 		return "", "", ErrBadPath
 	}
@@ -86,13 +87,23 @@ func (l *Library) Upload(ctx context.Context, a store.Account, p string, body io
 	if err != nil {
 		return "", "", err
 	}
+	// Uploads at least don't meet each other here.
+	turn, _ := l.turns.LoadOrStore(a.ID, &sync.Mutex{})
+	turn.(*sync.Mutex).Lock()
+	defer turn.(*sync.Mutex).Unlock()
 	target := home
 	if dir != there {
 		if c.IfMatch != "" {
 			_ = u.remove()
 			return "", "", ErrChanged
 		}
-		// Only now, so that an upload that fails leaves no folders.
+		// Another upload may have made some of the folders since, with other names that look the same.
+		_, now, err := existing(home, strings.TrimPrefix(dir, there+"/"))
+		if err != nil {
+			_ = u.remove()
+			return "", "", err
+		}
+		dir = path.Join(there, now)
 		missing := strings.TrimPrefix(dir, there+"/")
 		undo := func() {
 			for d := missing; d != "."; d = path.Dir(d) {
@@ -115,10 +126,6 @@ func (l *Library) Upload(ctx context.Context, a store.Account, p string, body io
 		}()
 	}
 
-	// Uploads at least don't meet each other here.
-	turn, _ := l.turns.LoadOrStore(a.ID, &sync.Mutex{})
-	turn.(*sync.Mutex).Lock()
-	defer turn.(*sync.Mutex).Unlock()
 	switch {
 	case c.IfMatch != "":
 		err = l.replace(ctx, a, u, p, name, c.IfMatch)
@@ -148,27 +155,46 @@ func uploadable(p string) bool {
 	return ok && kind != store.KindConflict
 }
 
-// existing is the part of dir that is there. It gives ErrBadPath if something in it is no folder.
-func existing(folder *os.Root, dir string) (string, error) {
-	for {
-		info, err := fcstd.Lstat(folder, dir)
-		switch {
-		case err == nil && info.IsDir():
-			return dir, nil
-		case err == nil:
-			return "", ErrBadPath
-		case !errors.Is(err, fs.ErrNotExist):
-			// Lstat has one error of its own, for a file or symlink on the way.
-			var no syscall.Errno
-			if errors.As(err, &no) {
-				return "", err
-			}
-			return "", ErrBadPath
-		case dir == ".":
-			return "", err
-		}
-		dir = path.Dir(dir)
+// existing is the part of dir that is there, and all of dir, with the names that the folders have. A name matches
+// one that differs only in case, or in how Unicode writes the same letters, as create says of files. It gives
+// ErrBadPath if something in dir is no folder.
+func existing(folder *os.Root, dir string) (there, all string, err error) {
+	there = "."
+	if dir == "." {
+		return ".", ".", nil
 	}
+	parts := strings.Split(dir, "/")
+	for i, part := range parts {
+		info, err := fcstd.Lstat(folder, path.Join(there, part))
+		if errors.Is(err, fs.ErrNotExist) {
+			if part, err = alike(folder, there, part); part == "" && err == nil {
+				return there, path.Join(there, path.Join(parts[i:]...)), nil
+			}
+			if err == nil {
+				info, err = fcstd.Lstat(folder, path.Join(there, part))
+			}
+		}
+		if err != nil {
+			return "", "", err
+		}
+		if !info.IsDir() {
+			return "", "", ErrBadPath
+		}
+		there = path.Join(there, part)
+	}
+	return there, there, nil
+}
+
+// alike finds a folder in dir whose name only looks different, or "".
+func alike(folder *os.Root, dir, name string) (found string, err error) {
+	key := names.Key(name)
+	err = readDir(folder, dir, func(d fs.DirEntry) error {
+		if d.IsDir() && names.Key(d.Name()) == key && !ignored(d.Name()) && (found == "" || d.Name() < found) {
+			found = d.Name()
+		}
+		return nil
+	})
+	return found, err
 }
 
 // openFolder opens a folder in root, unless there is a symlink in its path.
