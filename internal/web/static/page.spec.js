@@ -11,6 +11,7 @@
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), net = require('node:net'), zlib = require('node:zlib');
 
 // convert answers requests as internal/convert describes. A "design" here is a text: "box 10 20 30", or BAD, or SKETCH.
+// After it can come "bodies Lid,-Pin,@Leg": what it consists of. "-" is hidden, "~" a solid, and "@" a link.
 function convert() {
   let data = Buffer.alloc(0);
   const frame = (header, body) => {
@@ -31,7 +32,12 @@ function convert() {
       data = data.subarray(end);
       if (request.op === 'end') process.exit();
       const size = text.match(/box (\d+) (\d+) (\d+)/);
-      if (size) frame({id: request.id, bodies: []}, box(size.slice(1).map(Number)));
+      const bodies = (text.match(/bodies (\S+)/)?.[1].split(',') ?? []).map(b => ({name: b.replace(/^[-~@]+/, ''), label: b.replace(/^[-~@]+/, '') + ' <i>',
+        kind: b.includes('@') ? 'link' : b.includes('~') ? 'solid' : 'body', visible: !b.includes('-')}));
+      if (request.op === '3mf') {
+        if (text.includes('NO3MF')) frame({id: request.id, reason: 'failed', detail: 'Said by FreeCAD <b>'}, Buffer.alloc(0));
+        else frame({id: request.id}, design('3mf of ' + request.bodies.map(b => b.label ?? b).join(',')));
+      } else if (size) frame({id: request.id, bodies}, box(size.slice(1).map(Number)));
       else frame({id: request.id, reason: text.includes('SKETCH') ? 'empty' : 'failed', detail: text.includes('SKETCH') ? '' : 'Said by FreeCAD <b>'}, Buffer.alloc(0));
     }
   });
@@ -76,6 +82,20 @@ function tests() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'page-')), library = path.join(dir, 'library');
   let server, base, browser, page, problems;
 
+  // A Bambuddy with one key and two folders. What arrives is in got; hold makes it wait, and broken hangs up after that.
+  const prints = {got: [], hold: null, broken: false};
+  const bambuddy = require('node:http').createServer(async (r, w) => {
+    const chunks = [];
+    for await (const c of r) chunks.push(c);
+    const answer = (status, v) => { w.writeHead(status, {'Content-Type': 'application/json'}); w.end(JSON.stringify(v)); };
+    if (r.headers['x-api-key'] !== 'bb_good') return answer(401, {detail: 'no'});
+    if (r.method === 'GET') return answer(200, [{id: 7, name: 'Kitchen', children: [{id: 8, name: 'Lids <b>', children: []}]}]);
+    prints.got.push({url: r.url, text: Buffer.concat(chunks).toString()});
+    await prints.hold;
+    if (prints.broken) return r.socket.destroy();
+    answer(200, {id: prints.got.length});
+  });
+
   const put = (name, text) => {
     const file = path.join(library, name);
     fs.mkdirSync(path.dirname(file), {recursive: true});
@@ -85,11 +105,12 @@ function tests() {
   const stop = () => new Promise(ok => { server.once('exit', ok); server.kill(); });
   const api = async (target, options) => (await fetch(base + '/api/v1/' + target, options)).json();
 
-  async function start(user) {
+  async function start(user, withBambuddy = true) {
     const listen = '127.0.0.1:' + await freePort();
     base = 'http://' + listen;
     server = spawn(process.env.SERVER, ['serve', '--listen', listen, '--data', path.join(dir, 'data'), '--library', library, '--local-user', user,
-      '--converter', `exec:${process.execPath} ${__filename} --convert`], {stdio: ['ignore', 'ignore', 'inherit'], env: {PATH: process.env.PATH, HOME: dir}});
+      '--converter', `exec:${process.execPath} ${__filename} --convert`], {stdio: ['ignore', 'ignore', 'inherit'], env: {PATH: process.env.PATH, HOME: dir,
+      LIBRARIAN_KEY: Buffer.alloc(32, 7).toString('base64'), FCL_BAMBUDDY_URL: withBambuddy ? `http://127.0.0.1:${bambuddy.address().port}` : ''}});
     await until(async () => (await fetch(base + '/healthz')).ok);
   }
   async function until(check, seconds = 40) {
@@ -119,6 +140,7 @@ function tests() {
 
   before(async () => {
     fs.mkdirSync(path.join(dir, 'data'));
+    await new Promise(ok => bambuddy.listen(0, '127.0.0.1', ok));
     put('ann/kitchen/Jar v1.FCStd', 'box 10 20 30');
     put('ann/kitchen/Jar v2.FCStd', 'box 11 22 33');
     put('ann/kitchen/Jar v2.md', 'Print it <b>slowly</b>.');
@@ -138,7 +160,7 @@ function tests() {
     await tag('Hook', 'home');
     browser = await chromium.launch({channel: 'chrome', args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
   });
-  after(async () => { await browser?.close(); if (server) await stop(); fs.rmSync(dir, {recursive: true, force: true}); });
+  after(async () => { await browser?.close(); if (server) await stop(); bambuddy.closeAllConnections(); bambuddy.close(); fs.rmSync(dir, {recursive: true, force: true}); });
   beforeEach(async () => {
     page = await browser.newPage({acceptDownloads: true});
     problems = [];
@@ -785,6 +807,260 @@ function tests() {
     await sees('#a-replaced', 'only its folder is known');
   });
 
+  test('a held Enter key removes one tag', async () => {
+    await tag('Hook', 'one', 'two', 'three');
+    await open('Hook');
+    await page.getByRole('button', {name: 'Remove the tag one'}).focus();
+    await page.keyboard.down('Enter');
+    for (let i = 0; i < 10; i++) {
+      await page.waitForTimeout(80);
+      await page.keyboard.down('Enter'); // again without an "up": a repeated key
+    }
+    await page.keyboard.up('Enter');
+    assert.deepEqual(await tagsOf('Hook'), ['home', 'three', 'two']);
+    for (const t of ['two', 'three']) await fetch(`${base}/api/v1/designs/${await idOf('Hook')}/tags/${t}`, {method: 'DELETE'});
+  });
+
+  test('"public" entered twice asks once', async () => {
+    await open('Hook');
+    const list = await hold('**/sharing'), share = await hold('**/tags/public', 'PUT');
+    await page.fill('#d-tag', 'public');
+    await page.keyboard.press('Enter');
+    await until(list.asked);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(200);
+    assert.equal(list.asked(), 1);
+    list();
+    await confirmShare();
+    await until(share.asked);
+    assert.equal(await page.locator('#s-yes').isDisabled(), true);
+    share();
+    await sees('#note', 'is shared now');
+    await unshare('Hook');
+  });
+
+  test('a 3D view that goes away while it loads is no error', async () => {
+    put('ann/exports/Fading.FCStd', 'box 4 5 6');
+    await until(async () => (await api('designs/' + await idOf('Fading'))).current.conversion.status === 'ready');
+    const mesh = await hold('**/mesh');
+    await open('Fading');
+    await until(mesh.asked);
+    put('ann/exports/Fading.FCStd', 'BAD');
+    await sees('#t-text', 'No 3D view.', 40);
+    mesh();
+    await page.waitForTimeout(500);
+    assert.equal(await page.textContent('#t-text'), 'No 3D view. FreeCAD could not open or convert this design.');
+  });
+
+  test('the list goes on after a change while more of it loads', async () => {
+    await page.goto(base);
+    await until(async () => await page.locator('.c').count() === 100);
+    const more = await hold(url => url.pathname.endsWith('/designs') && url.searchParams.get('cursor'));
+    await page.evaluate(() => scrollTo(0, 1e6));
+    await until(more.asked);
+    const before = await page.textContent('#count');
+    put('ann/exports/Newcomer.FCStd', 'box 4 4 7');
+    await until(async () => await page.textContent('#count') !== before);
+    await page.waitForTimeout(300); // it has seen the end of the new list, too early
+    more();
+    await until(async () => await page.locator('.c').count() > 150, 5);
+  });
+
+  // A design of several bodies, open with its export dialog.
+  const several = 'box 8 8 8 bodies Pot,-Lid,~Knob,-~Spare,@Leg';
+  const makeable = async (name, text = several) => {
+    put(`ann/exports/${name} v1.FCStd`, text);
+    await until(async () => (await api('designs/' + await idOf(name))).current.conversion.status === 'ready');
+    await open(name);
+    await page.getByRole('button', {name: 'Export 3MF'}).click();
+    await page.locator('#export .bodies li').first().waitFor();
+  };
+  const boxes = () => page.locator('.bodies li').evaluateAll(all => all.map(li => [li.textContent.trim(), li.querySelector('input').checked]));
+  const download = () => page.locator('#export').getByRole('button', {name: 'Download', exact: true});
+  const sendIt = () => page.getByRole('button', {name: 'Send to Bambuddy'});
+  const setKey = async key => fetch(base + '/api/v1/bambuddy/key', {method: 'PUT', body: JSON.stringify({key})}).then(r => assert.equal(r.status, 204));
+  const dropKey = () => fetch(base + '/api/v1/bambuddy/key', {method: 'DELETE'});
+  const posts = () => {
+    const list = [];
+    page.on('request', r => { if (r.method() === 'POST' && r.url().endsWith('/3mf')) list.push(r.postDataJSON()); });
+    return list;
+  };
+
+  test('a 3MF has the bodies that are ticked', async () => {
+    await makeable('Crate');
+    assert.deepEqual(await boxes(), [['Pot <i>', true], ['Lid <i> hidden in FreeCAD', true], ['Knob <i>', true], ['Spare <i> hidden in FreeCAD', false], ['Leg <i> linked part', true]]);
+    assert.ok((await page.textContent('#e-body')).includes('Bambu Studio sets each body on the plate by itself'));
+    const save = async () => {
+      const [file] = await Promise.all([page.waitForEvent('download'), download().click()]);
+      assert.equal(file.suggestedFilename(), 'Crate v1.3mf');
+      await sees('#e-body [role=status]', '“Crate v1.3mf” is ready.');
+      return fs.readFileSync(await file.path(), 'utf8').match(/3mf of (\S+)/)[1];
+    };
+    assert.equal(await save(), 'Pot,Lid,Knob,Leg');
+    await page.getByLabel('Lid').uncheck();
+    await page.getByLabel('Spare').check();
+    assert.equal(await save(), 'Pot,Knob,Spare,Leg');
+    await page.getByRole('button', {name: 'None'}).click();
+    await sees('#e-body', 'Choose at least one body.');
+    assert.equal(await download().isDisabled(), true);
+  });
+
+  test('a list that has changed is shown before anything is made', async () => {
+    await makeable('Chest');
+    await page.getByLabel('Pot').uncheck();
+    const asked = posts();
+    // The page learns of it only from the refusal.
+    put('ann/exports/Chest v1.FCStd', 'box 8 8 9 bodies Pot,Shelf');
+    await until(async () => (await api(`files/${(await api('designs/' + await idOf('Chest'))).current.id}/3mf`)).bodies.length === 2);
+    assert.equal((await boxes()).length, 5);
+    await download().click();
+    await sees('#e-body', 'This version has just changed, so nothing was made. This is its list now');
+    assert.equal(await download().isDisabled(), true);
+    assert.deepEqual(await boxes(), [['Pot <i>', true], ['Shelf <i>', true]]);
+    const [file] = await Promise.all([page.waitForEvent('download'), download().click()]);
+    assert.ok(fs.readFileSync(await file.path(), 'utf8').includes('3mf of Pot,Shelf'));
+    assert.deepEqual(asked.map(a => a.bodies), [['Lid', 'Knob', 'Leg'], ['Pot', 'Shelf']]);
+    assert.notEqual(asked[0].bodies_id, asked[1].bodies_id);
+  });
+
+  test('a 3MF that FreeCAD can not make says why', async () => {
+    await makeable('Bent', 'box 1 1 1 NO3MF bodies Pot');
+    await download().click();
+    await sees('#e-body [role=status]', '“Bent v1.3mf” was not made.');
+    await page.locator('#e-body summary').click();
+    await sees('#e-body pre', 'Said by FreeCAD <b>');
+    assert.equal(await download().isDisabled(), false);
+  });
+
+  test('the Bambuddy key is set, replaced and deleted, and never shown', async () => {
+    await makeable('Kettle');
+    assert.equal(await sendIt().isVisible(), false);
+    await page.getByRole('button', {name: 'Set up Bambuddy'}).click();
+    await sees('#a-bambuddy', 'You have not saved a key.');
+    const save = async key => { await page.fill('#a-bambuddy input', key); await page.keyboard.press('Enter'); };
+    await save('bb_wrong');
+    await sees('#a-bambuddy', 'could not be tried. Bambuddy refused the API key.');
+    await sees('#a-bambuddy', 'Your key is saved. It is not shown again.');
+    await page.getByRole('button', {name: 'Replace the key'}).waitFor();
+    await save('bb_good');
+    await sees('#a-bambuddy', 'Bambuddy accepts it');
+    assert.equal(await page.inputValue('#a-bambuddy input'), '');
+    assert.ok(!(await page.content()).includes('bb_good'));
+    await page.locator('#account [data-close]').click();
+    await page.locator('#export option', {hasText: 'Kitchen/Lids <b>'}).waitFor({state: 'attached'});
+    assert.equal(await sendIt().isEnabled(), true);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await page.click('#open-account');
+    await page.getByRole('button', {name: 'Delete the key'}).click();
+    await sees('#a-bambuddy', 'The key is deleted here.');
+    await sees('#a-bambuddy', 'You have not saved a key.');
+    assert.equal((await api('bambuddy')).key, false);
+  });
+
+  test('a 3MF goes to a folder in Bambuddy, once', async () => {
+    await setKey('bb_good');
+    prints.got = [];
+    let go;
+    prints.hold = new Promise(ok => { go = ok; });
+    await makeable('Teapot');
+    const asked = posts();
+    await page.getByLabel('Folder in Bambuddy').selectOption('Kitchen/Lids <b>');
+    await sees('#e-body', 'If you send the same file again, Bambuddy keeps both copies.');
+    await sendIt().dblclick();
+    await page.keyboard.down('Enter');
+    await sees('#e-body', 'Sending it to Bambuddy…');
+    // Closed and opened again, it still can't be sent twice.
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', {name: 'Export 3MF'}).click();
+    await page.locator('#export .bodies li').first().waitFor();
+    await page.locator('#export option', {hasText: 'Kitchen/Lids'}).waitFor({state: 'attached'});
+    assert.equal(await sendIt().isDisabled(), true);
+    assert.equal(await download().isDisabled(), true);
+    go();
+    await sees('#e-body', '“Teapot v1.3mf” is in Bambuddy now, in the folder “Kitchen/Lids <b>”.');
+    assert.equal(await sendIt().isEnabled(), true);
+    await sendIt().focus();
+    await page.keyboard.down('Enter'); // held all the time
+    await page.keyboard.up('Enter');
+    assert.equal(asked.length, 1);
+    assert.deepEqual(prints.got.map(g => g.url), ['/api/v1/library/files?folder_id=8']);
+    assert.ok(prints.got[0].text.includes('3mf of Pot,Lid,Knob,Leg'));
+    prints.hold = null;
+    await dropKey();
+  });
+
+  test('after an uncertain end it says to look in Bambuddy first', async () => {
+    await setKey('bb_good');
+    prints.broken = true;
+    await makeable('Vase');
+    await sendIt().click();
+    await sees('#e-body', 'The file may have arrived all the same, so look in Bambuddy before you send it again.');
+    assert.ok(!(await page.textContent('#e-body')).includes('was not sent'));
+    prints.broken = false;
+    const look = async () => {
+      await sendIt().click();
+      await sees('#e-body', 'It may have arrived in Bambuddy all the same, so look there before you send it again.');
+      assert.equal(await sendIt().isEnabled(), true);
+    };
+    // The answer that it has begun does not arrive.
+    await page.route('**/3mf', r => r.request().method() === 'POST' ? r.abort() : r.fallback());
+    await look();
+    await page.unroute('**/3mf');
+    // It is forgotten, as after a new start of the server; and before that the server can't be reached for a while.
+    let lost = 0;
+    await page.route('**/jobs/*', r => ++lost < 3 ? r.abort() : r.fulfill({status: 404, contentType: 'application/json', body: '{"error":"not_found","message":"No."}'}));
+    await sendIt().click();
+    await sees('#e-body', 'The server can’t be reached. Trying again…');
+    assert.equal(await sendIt().isDisabled(), true);
+    await sees('#e-body', 'It may have arrived in Bambuddy all the same');
+    await page.unroute('**/jobs/*');
+    // A refusal is certain.
+    await setKey('bb_wrong');
+    await sendIt().click();
+    await sees('#e-body [role=status]', '“Vase v1.3mf” was not sent. Bambuddy refused the API key.');
+    assert.ok(!(await page.textContent('#e-body [role=status]')).includes('may have arrived'));
+    assert.equal(await page.locator('#account[open]').count(), 0);
+    await dropKey();
+  });
+
+  test('a job goes on when another design is opened, and says so there', async () => {
+    await setKey('bb_good');
+    prints.got = [];
+    await makeable('Bowl');
+    await makeable('Plate', 'box 3 3 3 bodies Rim');
+    let go;
+    prints.hold = new Promise(ok => { go = ok; });
+    await sendIt().click();
+    await sees('#e-body', 'Sending it to Bambuddy…');
+    await jump(await idOf('Bowl'));
+    await sees('#d-name', 'Bowl');
+    assert.equal(await page.locator('#export[open]').count(), 0);
+    await page.getByRole('button', {name: 'Export 3MF'}).click();
+    await sees('#export .bodies', 'Pot');
+    await until(() => sendIt().isEnabled(), 5); // for this one nothing runs
+    assert.equal(await page.textContent('#e-body [role=status]'), '');
+    go();
+    await sees('#note', '“Plate v1.3mf” is in Bambuddy now.');
+    assert.equal(await page.textContent('#e-body [role=status]'), '');
+    assert.equal(prints.got.length, 1);
+    prints.hold = null;
+
+    // A download does not begin by itself then.
+    const held = await hold('**/jobs/*'), files = [];
+    page.on('download', d => files.push(d));
+    await download().click();
+    await until(held.asked);
+    await jump(await idOf('Plate'));
+    await sees('#d-name', 'Plate');
+    held();
+    await sees('#note', '“Bowl v1.3mf” is ready.');
+    assert.equal(files.length, 0);
+    const [file] = await Promise.all([page.waitForEvent('download'), page.locator('#note a').click()]);
+    assert.equal(file.suggestedFilename(), 'Bowl v1.3mf');
+    await dropKey();
+  });
+
   // The last, as the server starts again for somebody else.
   test('public asks first, and others can only look', async () => {
     await open('Jar');
@@ -803,18 +1079,34 @@ function tests() {
     await sees('.v', 'Others see this');
     await page.locator('.v', {hasText: 'Jar v4.FCStd'}).waitFor({timeout: 40_000});
     await sees('.v', 'Only you see this, as it was elsewhere in your library before.');
+    await tag('Crate', 'public');
     await page.close();
     await stop();
-    await start('bob');
+    await start('bob', false);
     page = await browser.newPage();
     await page.goto(base);
     await sees('#none', 'You have no designs yet.');
     await page.getByRole('button', {name: 'Shared with me'}).click();
-    await page.locator('.c', {hasText: 'by ann'}).click();
+    await page.locator('.c', {hasText: 'by ann'}).filter({hasText: 'Jar'}).click();
     await sees('#d-about', 'shared by ann');
     await sees('#t-text', 'mm');
     assert.equal(await page.isVisible('#d-add'), false);
     assert.equal(await page.locator('#d-has button').count(), 0);
     assert.equal(await page.locator('.v', {hasText: 'Jar v4'}).count(), 0);
+  });
+
+  test('others get a 3MF without the names of linked parts', async () => {
+    await open('Crate', '/?scope=shared');
+    await page.getByRole('button', {name: 'Export 3MF'}).click();
+    await sees('.bodies', 'Linked part 5');
+    assert.ok(!(await page.textContent('#export')).includes('Leg'));
+    assert.equal(await sendIt().isVisible(), false);
+    const [file] = await Promise.all([page.waitForEvent('download'), download().click()]);
+    assert.ok(fs.readFileSync(await file.path(), 'utf8').includes('3mf of Pot,Lid,Knob,Part 5'));
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await page.click('#open-account');
+    await sees('#a-bambuddy', 'Sending to Bambuddy is off here, as whoever runs this server has not set --bambuddy-url.');
+    assert.equal(await page.locator('#a-bambuddy input').count(), 0);
   });
 }

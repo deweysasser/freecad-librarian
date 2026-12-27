@@ -266,7 +266,10 @@ async function loadMore() {
   loadingMore = true;
   try {
     const page = await designsAt(at.filter, pageSize, at.next);
-    if (at !== list || loading) return;
+    if (at !== list || loading) {
+      watchEnd(); // the new list may have come to its end already, while this ran
+      return;
+    }
     const have = new Set(at.designs.map(d => d.id));
     at.designs.push(...page.designs.filter(d => !have.has(d.id)));
     at.next = page.next;
@@ -277,12 +280,16 @@ async function loadMore() {
 // It says so only when the end comes near, so it is asked again after each change of the list.
 const nearEnd = new IntersectionObserver(([e]) => { if (e.isIntersecting) doing(loadMore)(); }, {rootMargin: '1200px'});
 
+function watchEnd() {
+  nearEnd.unobserve($('more'));
+  if (list.next) nearEnd.observe($('more'));
+}
+
 function drawCards() {
-  const {designs, total, next} = list, v = view(), filtered = v.q || v.tags.length || v.folder;
+  const {designs, total} = list, v = view(), filtered = v.q || v.tags.length || v.folder;
   $('count').textContent = plural(total, 'design');
   keep($('cards'), designs, card);
-  nearEnd.unobserve($('more'));
-  if (next) nearEnd.observe($('more'));
+  watchEnd();
   if (total) $('none').replaceChildren();
   else if (filtered) $('none').replaceChildren('No design matches.', button('Show all', () => { $('q').value = ''; go({q: '', tags: [], folder: ''}); }));
   else if (v.scope === 'shared') $('none').replaceChildren('Nobody shares a design with you.');
@@ -374,6 +381,9 @@ addEventListener('keydown', e => {
   $('q').select();
 });
 
+// A held Enter key presses one button once. The focus can move on to the next, and a button can be ready again.
+addEventListener('keydown', e => { if (e.repeat && e.key === 'Enter') e.preventDefault(); }, true);
+
 // ---- Dialogs ----
 
 for (const dialog of document.querySelectorAll('dialog')) {
@@ -433,7 +443,8 @@ function emptyDesign() {
 }
 
 function closeViewer() {
-  closeSharing(); // it is about the design that was open
+  closeSharing(); // they are about the design that was open
+  closeExport();
   shown?.loading?.abort();
   shown?.viewer?.close();
   $('three').querySelector('canvas')?.remove();
@@ -550,6 +561,7 @@ function versionRow(v) {
       detail ? el('details', {data: {part: 'detail'}}, el('summary', {className: 'd', data: {part: 'details'}}, 'Details'), el('pre', {}, detail)) : '',
       el('div', {className: 'actions'},
         el('a', {className: 'button', href: hrefOf(f), data: {download: '', part: 'get'}}, 'Download'),
+        status === 'ready' ? button('Export 3MF', () => openExport(v), {data: {part: '3mf'}}) : '',
         again ? button('Try again', doing(async () => { await api(`files/${f.id}/retry`, {method: 'POST'}); await refresh(); }), {data: {part: 'again'}}) : ''),
       v.exports.length ? el('details', {open: v.exports.length < 6, data: {part: 'exports'}}, el('summary', {data: {part: 'more'}}, plural(v.exports.length, 'export')), fileList(v.exports, v)) : '',
       ...v.notes.map(n => note(n, v))));
@@ -561,7 +573,8 @@ function chooseVersion() {
   const f = picked && d.versions.find(v => v.id === version?.id) || ready[0];
   $('three').classList.toggle('none', !f);
   if (!f) {
-    shown.version = null;
+    shown.loading?.abort();
+    shown.version = shown.source = null;
     if (shown.viewer) { shown.viewer.close(); shown.viewer = null; $('three').querySelector('canvas').remove(); }
     $('t-version').textContent = '';
     const {status, reason} = d.current.conversion;
@@ -653,9 +666,13 @@ $('sharing').addEventListener('close', () => { if (!$('sharing').open) asking = 
 $('sharing').addEventListener('cancel', e => { if (asking?.busy) e.preventDefault(); });
 
 // showSharing lists what others see, and asks before anything becomes public.
+let looking = null; // the design whose list is on its way
 async function showSharing(at) {
-  const now = await sharingOf(at);
-  if (at !== shown) return;
+  if (looking === at || asking) return;
+  looking = at;
+  let now;
+  try { now = await sharingOf(at); } finally { if (looking === at) looking = null; }
+  if (at !== shown || asking) return;
   asking = {at, ...now};
   drawSharing();
   if (!$('sharing').open) $('sharing').showModal();
@@ -722,6 +739,213 @@ $('s-yes').onclick = doing(async () => {
     else tell(['“', name, '” was not shared. ' + e.message], true);
   }
 });
+
+// ---- Making a 3MF of a version, to download or for Bambuddy ----
+
+let choosing = null; // what the export dialog is about: a version, its list of bodies, and what is chosen
+let lastFolder = '';
+const jobs = new Map(); // by the version's ID, what is being made of it. It goes on when the dialog closes
+
+function closeExport() {
+  choosing = null;
+  $('export').close();
+}
+$('export').addEventListener('close', () => { if (!$('export').open) choosing = null; });
+
+// openExport asks which bodies of a version to export. All that its buttons do is about that version, and
+// the list of bodies that the person sees.
+function openExport({file, design, mine}) {
+  if (shown?.id !== design) return;
+  const x = choosing = {file, mine, list: null, ticked: new Set(), folder: '', folders: null, wait: false,
+    bodies: el('div'), targets: el('div'), status: el('div', {role: 'status'})};
+  x.download = button('Download', () => startExport(x, 'download'), {className: 'main'});
+  x.send = button('Send to Bambuddy', () => startExport(x, 'bambuddy'));
+  $('e-title').replaceChildren('3MF of “', named(base(file.path)), '”');
+  $('e-body').replaceChildren(x.bodies,
+    el('p', {className: 'd'}, 'Bambu Studio sets each body on the plate by itself, so there they don’t keep their heights.'),
+    x.targets, el('div', {className: 'actions'}, x.download, x.send), x.status);
+  x.send.hidden = true;
+  drawJob(x);
+  if (!$('export').open) $('export').showModal();
+  loadBodies(x);
+  loadTargets(x);
+}
+
+// followExport asks again for a list that could not be had, such as while the version is converted.
+const followExport = async () => { if (choosing && !choosing.list) await loadBodies(choosing); };
+
+async function loadBodies(x, changed = false) {
+  const turn = x.turn = (x.turn || 0) + 1;
+  x.list = null;
+  x.changed ||= changed;
+  drawJob(x);
+  let list;
+  try { list = await get(`files/${x.file.id}/3mf`); } catch (e) {
+    if (turn !== x.turn) return;
+    if (e.status === 401) signedOut();
+    x.bodies.replaceChildren(...[x.changed && el('p', {className: 'w'}, 'This version has just changed, so nothing was made.'),
+      el('p', {className: 'w'}, e.message, ' ', e.status === 401 ? signInAgain() : e.code === 'not_ready' ? 'The list comes by itself.' : button('Try again', () => loadBodies(x)))].filter(Boolean));
+    return;
+  }
+  if (turn !== x.turn) return;
+  x.list = list;
+  x.ticked = new Set(list.bodies.filter(b => b.ticked).map(b => b.name));
+  if (x.changed) { // the person must have a moment to see that it is another list
+    x.wait = true;
+    setTimeout(() => { x.wait = false; drawJob(x); }, 1000);
+  }
+  drawBodies(x);
+  x.changed = false;
+  drawJob(x);
+}
+
+function drawBodies(x) {
+  const {bodies} = x.list, boxes = bodies.map(b => el('input', {type: 'checkbox', checked: x.ticked.has(b.name), onchange: e => {
+    e.target.checked ? x.ticked.add(b.name) : x.ticked.delete(b.name);
+    drawJob(x);
+  }}));
+  const all = on => () => {
+    x.ticked = new Set(on ? bodies.map(b => b.name) : []);
+    for (const box of boxes) box.checked = on;
+    drawJob(x);
+  };
+  // Of others' linked parts there is only the place in the list, as their names can be those of private files.
+  const label = b => !x.mine && b.kind === 'link' ? 'Linked part ' + b.name.replace('#', '') : named(blank(b.label) ? b.name : b.label);
+  const about = b => [x.mine && b.kind === 'link' && 'linked part', !b.visible && 'hidden in FreeCAD'].filter(Boolean).join(', ');
+  x.bodies.replaceChildren(...[
+    x.changed && el('p', {className: 'w'}, 'This version has just changed, so nothing was made. This is its list now: choose again.'),
+    el('p', {}, 'Each body becomes an object of its own:'),
+    el('ul', {className: 'bodies'}, ...bodies.map((b, i) => el('li', {}, el('label', {}, boxes[i], el('span', {className: 'f'}, label(b), ' ', el('span', {className: 'd'}, about(b))))))),
+    bodies.length > 2 && el('div', {className: 'actions'}, button('All', all(true)), button('None', all(false))),
+  ].filter(Boolean));
+}
+
+// loadTargets finds out if the person can send to Bambuddy, and which folders are there.
+async function loadTargets(x) {
+  const turn = x.asked = (x.asked || 0) + 1, current = () => x === choosing && turn === x.asked;
+  x.folders = null;
+  drawJob(x);
+  const again = () => button('Try again', () => loadTargets(x));
+  try {
+    const {on, key} = await get('bambuddy');
+    if (!current()) return;
+    x.send.hidden = !on || !key;
+    if (!on) { x.targets.replaceChildren(); return; }
+    if (!key) {
+      x.targets.replaceChildren(el('p', {}, 'To send it to Bambuddy, save your API key first. ', button('Set up Bambuddy', () => $('open-account').click())));
+      return;
+    }
+    const select = el('select', {disabled: true}, el('option', {value: ''}, 'Loading…'));
+    x.targets.replaceChildren(el('p', {}, el('label', {}, 'Folder in Bambuddy ', select)), el('p', {className: 'd'}, 'If you send the same file again, Bambuddy keeps both copies.'));
+    let folders = [], problem = '';
+    try { ({folders} = await get('bambuddy/folders')); } catch (e) { problem = e; }
+    if (!current()) return;
+    select.replaceChildren(el('option', {value: ''}, '(no folder)'), ...folders.map(f => el('option', {value: f.id}, visible(f.path))));
+    const names = new Map(folders.map(f => [String(f.id), f.path]));
+    x.folder = names.has(lastFolder) ? lastFolder : '';
+    select.value = x.folder;
+    select.disabled = false;
+    select.onchange = () => { x.folder = lastFolder = select.value; };
+    if (problem) x.targets.append(el('p', {className: 'w'}, 'The folders can’t be shown. ', problem.message, ' ', keyRefused(problem) ? changeKey() : again()));
+    x.folders = names;
+  } catch (e) {
+    if (!current()) return;
+    x.targets.replaceChildren(el('p', {className: 'w'}, e.message, ' ', e.status === 401 ? signInAgain() : again()));
+  } finally { if (current()) drawJob(x); }
+}
+
+const keyRefused = e => e.code === 'bambuddy_key' || e.code === 'bambuddy_rights';
+const changeKey = () => button('Change your API key', () => $('open-account').click());
+
+// drawJob shows how far the version of a dialog is, and lets nothing start twice.
+function drawJob(x) {
+  const job = jobs.get(x.file.id), ready = x.list && !x.wait && !job && x.ticked.size > 0;
+  x.download.disabled = !ready;
+  x.send.disabled = !ready || !x.folders;
+  const none = x.list && !job && !x.ticked.size;
+  const now = job ? job.text : none ? 'Choose at least one body.' : '';
+  if (x.now === now && x.told === x.result) return; // or it would be read out again
+  x.now = now;
+  x.told = x.result;
+  x.status.replaceChildren(...now ? [el('p', {}, now), job && el('progress', {ariaLabel: now})].filter(Boolean) : x.result || []);
+  if (x.status.firstChild) x.status.scrollIntoView({block: 'nearest'}); // on a phone it can be further down
+}
+
+const pause = ms => new Promise(ok => setTimeout(ok, ms));
+const lookFirst = 'It may have arrived in Bambuddy all the same, so look there before you send it again.';
+
+// startExport makes a 3MF of what is chosen in x, and tells what came of it in the dialog, or over the page if that is
+// about something else by then.
+async function startExport(x, to) {
+  const {file, list} = x, push = to === 'bambuddy';
+  if (x !== choosing || !list || x.wait || !x.ticked.size || jobs.has(file.id) || push && !x.folders) return;
+  const wanted = {to, bodies: [...x.ticked], bodies_id: list.bodies_id}, folder = push && x.folders.get(x.folder);
+  if (folder !== undefined && push) wanted.folder = Number(x.folder);
+  const say = text => {
+    jobs.set(file.id, {text});
+    if (choosing?.file.id === file.id) drawJob(choosing);
+  };
+  // The dialog can have been closed and opened again for the same version.
+  const end = (parts, wrong, link) => {
+    jobs.delete(file.id);
+    const at = choosing?.file.id === file.id && choosing;
+    if (!at) { tell(parts, wrong || !!link, ...link ? [link] : []); return; }
+    at.result = [el('p', {className: wrong ? 'w' : ''}, ...parts, ' ', link || '')];
+    drawJob(at);
+    if (link && !wrong && at === x) link.click();
+  };
+  x.result = null;
+  say('FreeCAD is making the 3MF. That can take a few minutes…');
+  let name = named(base(file.path).replace(/\.[^.]*$/, '') + '.3mf');
+  try {
+    const job = await finished(await begun(file, wanted), say);
+    name = named(job.name);
+    if (push) end(['“', name, '” is in Bambuddy now', ...folder ? [', in the folder “', named(folder), '”'] : [], '.'], false);
+    else end(['“', name, '” is ready.'], false, el('a', {className: 'button', href: job.result, data: {download: ''}}, 'Save it'));
+  } catch (e) {
+    if (!(e instanceof Refused)) console.error(e);
+    if (e.status === 401) signedOut();
+    const why = e.status === 401 ? 'You are signed out.' : e instanceof Refused ? e.message : 'Something went wrong in this page.';
+    const parts = ['“', name, push ? '” was not sent. ' : '” was not made. ', why];
+    if (e.unclear && push) parts.splice(2, 2, `”: it is not known what came of it. ${why} ${lookFirst}`);
+    else if (e.code === 'bambuddy_failed') parts[2] = '”: '; // the message says if it may have arrived
+    if (e.detail) parts.push(el('details', {}, el('summary', {}, 'Details'), el('pre', {}, e.detail)));
+    end(parts, true, e.status === 401 ? signInAgain() : push && keyRefused(e) ? changeKey() : null);
+    const at = choosing?.file.id === file.id && choosing;
+    if (!at) return;
+    if (e.code === 'changed' || e.code === 'not_ready') { at.result = null; await loadBodies(at, true); }
+    if (/^(no_)?bambuddy_(key|off|folder)$/.test(e.code)) loadTargets(at);
+  }
+}
+
+// begun asks for a job. If no answer comes, the server may have started it.
+async function begun(file, wanted) {
+  try {
+    return await (await api(`files/${file.id}/3mf`, {method: 'POST', body: JSON.stringify(wanted)})).json();
+  } catch (e) {
+    if (e instanceof Refused && e.code !== 'offline' && e.code !== 'unknown') throw e;
+    throw Object.assign(new Refused(0, 'offline', 'The server’s answer did not arrive.'), {unclear: true});
+  }
+}
+
+// finished waits for the end of a job. While the server can't be reached it goes on asking.
+async function finished(job, say) {
+  for (let wait = 500; job.state === 'making' || job.state === 'sending'; wait = Math.min(1.3 * wait, 3000)) {
+    await pause(wait);
+    try {
+      job = await get('jobs/' + job.id);
+      say(job.state === 'sending' ? 'Sending it to Bambuddy…' : 'FreeCAD is making the 3MF. That can take a few minutes…');
+    } catch (e) {
+      if (e.status === 401) throw Object.assign(e, {unclear: true});
+      if (e.status === 404) {
+        throw Object.assign(new Refused(404, 'not_found', 'The server has stopped meanwhile, or the design has changed or is no longer shared.'), {unclear: true});
+      }
+      say('The server can’t be reached. Trying again…');
+    }
+  }
+  if (job.state === 'done') return job;
+  throw Object.assign(new Refused(200, job.error, job.message), {detail: job.detail});
+}
 
 // ---- Uploads ----
 
@@ -831,10 +1055,47 @@ $('open-account').onclick = doing(async () => {
   $('a-about').textContent = `Your folder in the library is “${visible(me.folder)}”.` + (me.read_only ? ' It is read-only here, so nothing can be uploaded.' : '');
   $('a-out').hidden = me.local;
   $('a-secret').replaceChildren();
-  $('account').showModal();
-  await Promise.all([loadTokens(), loadReplaced()]);
+  $('a-bambuddy').replaceChildren();
+  if (!$('account').open) $('account').showModal();
+  await Promise.all([loadTokens(), loadReplaced(), loadKey()]);
 });
-$('account').addEventListener('close', () => $('a-secret').replaceChildren()); // a secret must not stay
+$('account').addEventListener('close', () => { // a secret must not stay
+  if ($('account').open) return;
+  keyTurn++;
+  $('a-secret').replaceChildren();
+  $('a-bambuddy').replaceChildren();
+  if (choosing) loadTargets(choosing);
+});
+
+// loadKey shows whether there is a Bambuddy key. The server never tells the key itself.
+let keyTurn = 0;
+async function loadKey(...told) {
+  const turn = ++keyTurn, {on, problem, key} = await get('bambuddy');
+  if (turn !== keyTurn) return;
+  if (!on) { $('a-bambuddy').replaceChildren(el('p', {className: 'd'}, sentence(problem))); return; }
+  const field = el('input', {type: 'password', maxLength: 200, required: true, autocomplete: 'off'}), save = el('button', {}, key ? 'Replace the key' : 'Save the key');
+  const remove = key && button('Delete the key', doing(async () => {
+    if (!confirm('Delete your Bambuddy key here? In Bambuddy it stays valid until you delete it there.')) return;
+    await api('bambuddy/key', {method: 'DELETE'});
+    await loadKey('The key is deleted here.');
+  }));
+  $('a-bambuddy').replaceChildren(
+    el('p', {className: 'd'}, 'With an API key of yours, 3MF files can be sent to Bambuddy, where they belong to you. You make the key in Bambuddy.'),
+    el('p', {}, key ? 'Your key is saved. It is not shown again.' : 'You have not saved a key.'),
+    el('form', {className: 'actions', onsubmit: e => {
+      e.preventDefault();
+      if (save.disabled) return;
+      doing(async () => {
+        save.disabled = true;
+        try { await api('bambuddy/key', {method: 'PUT', body: JSON.stringify({key: field.value})}); } finally { save.disabled = false; }
+        field.value = '';
+        await loadKey('The key is saved. Trying it…');
+        const tried = keyTurn, answer = await get('bambuddy/folders').then(() => 'The key is saved, and Bambuddy accepts it.', e => 'The key is saved, but could not be tried. ' + e.message);
+        if (tried === keyTurn) $('a-bambuddy').querySelector('[role=status]').textContent = answer;
+      })();
+    }}, el('label', {}, 'API key ', field), save, remove),
+    el('p', {role: 'status'}, ...told));
+}
 
 async function loadTokens() {
   const tokens = await all('tokens', 'tokens');
@@ -890,7 +1151,7 @@ async function refresh() {
     while (refreshAgain) {
       refreshAgain = false;
       await whoami();
-      await Promise.all([load(), loadIndex(), loadDesign(), followSharing()]);
+      await Promise.all([load(), loadIndex(), loadDesign(), followSharing(), followExport()]);
       if (view().design && !shown && !leaving) route();
     }
   } catch (e) {
