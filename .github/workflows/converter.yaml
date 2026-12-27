@@ -8,6 +8,7 @@ on:
       - converter/**
       - deploy/freecad-convert*
       - deploy/until-hangup
+      - internal/convert/**
       - .github/workflows/converter.yaml
 
 permissions:
