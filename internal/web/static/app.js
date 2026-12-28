@@ -668,12 +668,14 @@ $('sharing').addEventListener('cancel', e => { if (asking?.busy) e.preventDefaul
 
 // showSharing lists what others see, and asks before anything becomes public.
 let looking = null; // the design whose list is on its way
+// The window says if it is still asked: what closes it is told later, and a busy browser may take keys before that.
+const stillAsking = () => asking && $('sharing').open;
 async function showSharing(at) {
-  if (looking === at || asking) return;
+  if (looking === at || stillAsking()) return;
   looking = at;
   let now;
   try { now = await sharingOf(at); } finally { if (looking === at) looking = null; }
-  if (at !== shown || asking) return;
+  if (at !== shown || stillAsking()) return;
   asking = {at, ...now};
   drawSharing();
   if (!$('sharing').open) $('sharing').showModal();
