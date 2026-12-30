@@ -17,23 +17,27 @@ import (
 	"github.com/deweysasser/freecad-librarian/internal/names"
 )
 
-// visible is the rule for who may see what. It holds for a design d and the account :viewer:
+// reachable is the rule for who may see what. It holds for a design d and the account :viewer:
 // their own designs, and those of others with a version that is shared. A disabled account sees
-// nothing and shows nothing, and an unknown or empty one sees nothing. What its owner has deleted is for nobody else,
-// and for the owner only with :deleted; a design is deleted when all its versions are.
-var visible = `(d.vanished IS NULL
+// nothing and shows nothing, and an unknown or empty one sees nothing. What its owner has deleted is for nobody else.
+var reachable = `(d.vanished IS NULL
 	AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = :viewer AND a.disabled = 0)
 	AND (d.account = :viewer
-		AND (:deleted OR EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND NOT ` + marked("s") + `))
 		OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = d.account AND a.disabled = 0)
 		AND EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND ` + shared("s") + ` AND NOT ` + withdrawn("s") + `)))`
 
+// visible is that rule for a design in a list or by itself: its owner sees one that is deleted only with :deleted. A
+// design is deleted when all its versions are. This is not part of the rule for each file, which would look through
+// the versions once for every file.
+var visible = `(` + reachable + ` AND (d.account <> :viewer OR :deleted
+	OR EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND NOT ` + marked("s") + `)))`
+
 const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag = '` + Public + `')`
 
-// visibleFile is the same rule for a file of design d, whose table has the name f in the
-// query. Others see only content that was shared under this very design, and nothing that withdrawn tells of.
+// visibleFile is the rule for a file of design d, whose table has the name f in the
+// query. Its owner sees a deleted file only with :deleted. Others see only content that was shared under this very design, and nothing that withdrawn tells of.
 func visibleFile(f string) string {
-	return `(` + visible + ` AND ` + f + `.design = d.id
+	return `(` + reachable + ` AND ` + f + `.design = d.id
 		AND (d.account = :viewer AND (:deleted OR NOT ` + marked(f) + `) OR ` + shared(f) + ` AND NOT ` + withdrawn(f) + `))`
 }
 
