@@ -560,7 +560,7 @@ func closures(entries []Entry) map[string][]string {
 // is one too.
 func withHidden(ctx context.Context, tx *sql.Tx, account string) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT d.id FROM designs d JOIN files f ON f.design = d.id
-		WHERE d.account = ? AND `+isPublic+` AND NOT `+shared("f")+`
+		WHERE d.account = ? AND `+isPublic+` AND NOT (`+sharedNow("f")+`)
 			AND `+isUnseeable, account)
 	return collect(rows, err, scanString)
 }
@@ -619,10 +619,15 @@ func share(ctx context.Context, tx *sql.Tx, account string, entries []Entry, gro
 		}
 	}
 
+	rows, err = tx.QueryContext(ctx, `SELECT sha256 FROM marked WHERE account = ?`, account)
+	deleted, err := collect(rows, err, scanString)
+	if err != nil {
+		return err
+	}
 	for _, e := range entries {
 		design := places[e.Path].sureOf(e)
-		if e.Kind == KindConflict || !public[design] || !known.only(e.SHA256, design) {
-			continue
+		if e.Kind == KindConflict || !public[design] || !known.only(e.SHA256, design) || slices.Contains(deleted, e.SHA256) {
+			continue // nor does what its owner has deleted share itself
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256, kind) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, design, e.SHA256, e.Kind); err != nil {
 			return err

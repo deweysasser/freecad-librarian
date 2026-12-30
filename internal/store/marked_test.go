@@ -136,6 +136,22 @@ func TestMarkedEndsSharing(t *testing.T) {
 	for _, v := range versions {
 		assert.Equal(t, v.Path == "Cup v1.FCStd" || v.Path == "Bowl v1.FCStd", *v.Shared, "what the converter is told: %s", v.Path)
 	}
+
+	// That lasts when the deleted files are removed and their marks forgotten, and for exports that come later.
+	marks, err := l.Marks(ctx, l.now.Add(day))
+	require.NoError(t, err)
+	left := slices.DeleteFunc(had, func(e Entry) bool { return e.Path == "Part.FCStd" || e.Path == "Cup v2.FCStd" })
+	left = append(left, entry("Cup v2-Foot.stl"), entry("Bowl v2-Foot.stl"))
+	for i := range 2 {
+		l.replace(l.ann, append(left, entry(fmt.Sprintf("Other%d.stl", i)))...)
+		for _, m := range marks {
+			require.NoError(t, l.DropMark(ctx, m))
+		}
+		assert.Equal(t, []string{"Cup v1.FCStd", "Cup v1.stl"}, paths(allFiles(l.design(l.bob, cup))))
+		theirs := l.design(l.bob, bowl)
+		assert.Equal(t, []string{"Bowl v1.FCStd"}, paths(theirs.Versions), "a link that its owner never agreed to share")
+		assert.Empty(t, theirs.Exports)
+	}
 }
 
 // A file with the name of a public design, in another folder, is the owner's alone, also as the highest version.

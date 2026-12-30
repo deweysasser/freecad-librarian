@@ -39,7 +39,8 @@ func visibleFile(f string) string {
 
 // withdrawn is whether deleting keeps file f from others: it is deleted, or links to a deleted file, whose content its
 // preview would show, or it was made from a version that is one of the two. MarkFiles ends the sharing of a design
-// when that happens to a shared file. This is for what was deleted before it came to a public design.
+// when that happens to a shared file, and adding public leaves such files out: see grantAll. So this is a second
+// check, for content that comes to a public design by another way.
 func withdrawn(f string) string {
 	showsDeleted := func(f string) string {
 		return marked(f) + ` OR EXISTS (SELECT 1 FROM links l JOIN files t ON t.account = ` + f + `.account AND t.path = l.path
@@ -457,7 +458,7 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		// for every file.
 		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `ifnull(f.made_from, '')`)+`,
 			CASE WHEN d.account = :viewer THEN `+sharedNow("f")+` END,
-			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+shared("f")+` OR NOT `+isPublic+`) END,
+			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND NOT `+withdrawn("f")+` AND (`+shared("f")+` OR NOT `+isPublic+`) END,
 			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("f"))+` ELSE '' END,
 			d.account = :viewer AND `+withheld("f")+`
 			FROM designs d JOIN files f ON `+visibleFile("f")+f.where+` ORDER BY f.rank, f.path`, f.args...)
