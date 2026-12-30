@@ -507,6 +507,9 @@ func TestBigDesign(t *testing.T) {
 	l := newLib(t)
 	const small, big = 125, 1000
 	ids := l.bigDesigns(map[string]int{"Jar": small, "Pot": big})
+	// With something deleted, each file is looked at for whether it shows that.
+	_, err := l.db.Exec(`INSERT INTO marked (account, sha256, time) VALUES (?, 'content that is nowhere', 1)`, l.ann)
+	require.NoError(t, err)
 	for who, account := range map[string]string{"owner": l.ann, "other": l.bob} {
 		d := l.design(account, ids["Pot"])
 		assert.Len(t, d.Versions, big)

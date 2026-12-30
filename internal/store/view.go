@@ -43,7 +43,8 @@ func visibleFile(f string) string {
 // check, for content that comes to a public design by another way.
 func withdrawn(f string) string {
 	showsDeleted := func(f string) string {
-		return marked(f) + ` OR EXISTS (SELECT 1 FROM links l JOIN files t ON t.account = ` + f + `.account AND t.path = l.path
+		// CROSS JOIN keeps this order: the few links of the file first, then the one file at each path.
+		return marked(f) + ` OR EXISTS (SELECT 1 FROM links l CROSS JOIN files t ON t.account = ` + f + `.account AND t.path = l.path
 			WHERE l.file = ` + f + `.id AND ` + marked("t") + `)`
 	}
 	// Most accounts have nothing deleted, and then there is nothing to look up for each file.

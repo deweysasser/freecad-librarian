@@ -199,7 +199,8 @@ api --json '{"folder":"kitchen/jars"}' "$LIBRARIAN/api/v1/designs/$design/move" 
 Deleting marks files: they stay in the folder for 30 days, nobody else sees them, and the owner sees them with
 `deleted=1` on any list. `restore` takes it back. The same exist for one file, under `/files/{id}`.
 
-A move never replaces a file, and says in `left` which files stayed and why. The lists follow some seconds later, and
+A move takes the files that the lists have, so one that was uploaded seconds ago stays where it is. It never replaces
+a file, and says in `left` which files stayed and why. The lists follow some seconds later, and
 moved files have new IDs then. A public design whose versions all leave its folder has to get `public` again.
 
 ## Errors
