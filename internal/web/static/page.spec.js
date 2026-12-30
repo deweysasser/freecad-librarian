@@ -320,7 +320,7 @@ function tests() {
     await sees('#u-list', 'Saved.');
     await page.locator('#upload [data-close]').click();
     await page.fill('#q', 'tür #1 & 50%');
-    await page.locator('.c', {hasText: 'Tür #1 & 50%'}).click({timeout: 40_000}); // it arrives by itself
+    await page.locator('.c', {hasText: 'Tür #1 & 50%'}).dblclick({timeout: 40_000}); // it arrives by itself
     await sees('#t-text', '7.0 × 8.0 × 9.0 mm');
     const [download] = await Promise.all([page.waitForEvent('download'), page.locator('.v .button', {hasText: 'Download'}).click()]);
     assert.equal(fs.readFileSync(await download.path(), 'utf8'), 'box 7 8 9');
@@ -467,7 +467,7 @@ function tests() {
     await open(first);
     await page.keyboard.press('Escape');
     await until(async () => await page.locator('dialog[open]').count() === 0 && !page.url().includes('design='));
-    await page.locator('.c', {has: page.getByText(second, {exact: true})}).click();
+    await page.locator('.c', {has: page.getByText(second, {exact: true})}).dblclick();
     await sees('#d-name', second);
     await act();
     // And by the history, straight from one to the other.
@@ -659,7 +659,7 @@ function tests() {
     const ladle = await idOf('Ladle');
     await open('Hook');
     await page.evaluate(id => {
-      document.querySelector('#design').addEventListener('close', () => document.querySelector(`.c[data-id="${id}"]`).click(), {once: true});
+      document.querySelector('#design').addEventListener('close', () => document.querySelector(`.c[data-id="${id}"]`).dispatchEvent(new MouseEvent('dblclick', {bubbles: true})), {once: true});
       document.querySelector('#design').close();
     }, ladle);
     await sees('#d-name', 'Ladle');
@@ -748,7 +748,7 @@ function tests() {
     await page.goto(base + '/?folder=odd');
     await sees('.c b', 'Good ⟨U+202E⟩LTS');
     assert.equal((await cards()).filter(n => /[\p{L}\p{N}]/u.test(n)).length, 2); // the other has the name of its folder or file
-    await page.locator('.c', {hasText: 'Good'}).click();
+    await page.locator('.c', {hasText: 'Good'}).dblclick();
     await sees('.v .f', 'Good ⟨U+202E⟩LTS.FCStd');
     assert.ok(!(await page.evaluate(() => document.body.textContent)).includes('\u202e'));
     assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('#d-about bdi')).unicodeBidi), 'isolate');
@@ -783,7 +783,7 @@ function tests() {
       const q = document.querySelector('#q');
       q.value = 'ladle';
       q.dispatchEvent(new Event('input'));
-      document.querySelector(`.c[data-id="${id}"]`).click();
+      document.querySelector(`.c[data-id="${id}"]`).dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
     }, await idOf('Ladle'));
     await sees('#d-name', 'Ladle');
     await page.goBack();

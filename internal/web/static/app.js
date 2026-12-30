@@ -371,13 +371,17 @@ async function each(things, ask) {
 
 const showDeleted = () => button('Show deleted', () => go({deleted: true}));
 
+// Deleting a file that others see takes "public" off its design, and restoring does not put it back.
+const unshared = ' What was public is not shared any more: add “public” again to share it.';
+
 async function deleteDesigns(ids) {
+  const wasPublic = ids.some(id => known.get(id)?.tags.includes('public'));
   const failed = await each(ids, id => api('designs/' + encodeURIComponent(id), {method: 'DELETE'}));
   picked.clear();
   groupEpoch++;
   await refresh();
   if (failed.length) tell(`${plural(ids.length - failed.length, 'design')} deleted. ${failed[0]}`, true);
-  else tell(`${plural(ids.length, 'design')} deleted. The files stay in your folder for 30 days, and you can restore them until then.`, false, !view().deleted && showDeleted());
+  else tell(`${plural(ids.length, 'design')} deleted. The files stay in your folder for 30 days, and you can restore them until then.${wasPublic ? unshared : ''}`, false, !view().deleted && showDeleted());
 }
 
 async function restoreDesigns(ids) {
@@ -578,7 +582,7 @@ function fileActions(f, mine, small = true) {
     button('Delete', doing(async () => {
       await api('files/' + f.id, {method: 'DELETE'});
       await refresh();
-      tell(['“', named(base(f.path)), '” is deleted. It stays in your folder for 30 days, and you can restore it until then.'], false, !view().deleted && showDeleted());
+      tell(['“', named(base(f.path)), '” is deleted. It stays in your folder for 30 days, and you can restore it until then.' + (f.shared ? unshared : '')], false, !view().deleted && showDeleted());
     }), {className, data: {part: 'delete' + f.id}}));
 }
 
@@ -672,7 +676,8 @@ for (const dialog of document.querySelectorAll('dialog')) {
   };
   let began = false;
   dialog.addEventListener('pointerdown', e => { began = beside(e); });
-  dialog.addEventListener('click', e => { if (began && beside(e) && dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close(); });
+  // Not the second click of a double click: that opened the dialog, from a tile that opens at one click.
+  dialog.addEventListener('click', e => { if (began && e.detail < 2 && beside(e) && dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close(); });
   dialog.addEventListener('close', () => { if (dialog.contains($('note'))) { $('note').hidden = true; document.body.append($('note')); } });
 }
 
