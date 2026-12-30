@@ -46,7 +46,9 @@ func withdrawn(f string) string {
 		return marked(f) + ` OR EXISTS (SELECT 1 FROM links l JOIN files t ON t.account = ` + f + `.account AND t.path = l.path
 			WHERE l.file = ` + f + `.id AND ` + marked("t") + `)`
 	}
-	return `(` + showsDeleted(f) + ` OR EXISTS (SELECT 1 FROM files o WHERE o.id = ` + f + `.made_from AND (` + showsDeleted("o") + `)))`
+	// Most accounts have nothing deleted, and then there is nothing to look up for each file.
+	return `(EXISTS (SELECT 1 FROM marked any WHERE any.account = ` + f + `.account)
+		AND (` + showsDeleted(f) + ` OR EXISTS (SELECT 1 FROM files o WHERE o.id = ` + f + `.made_from AND (` + showsDeleted("o") + `))))`
 }
 
 // sharedNow is whether others get file f at this moment: for the owner's own view, and for the converter.
