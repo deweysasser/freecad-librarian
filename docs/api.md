@@ -49,6 +49,9 @@ designs | jq -r '[.id, .owner, .folder, .name, .current.path] | @tsv'
 `current` is the highest version; its `id` is a file's. `GET /designs/{id}` has all versions, exports and notes.
 `/tags`, `/folders` and `/replaced` have pages of the same kind.
 
+A design is all files with one name, in whatever folders. `folder` is its own one, and `folders` lists every folder
+with a version of it. `folder=` in a search takes the folders inside it along.
+
 ## Search
 
 ```sh
@@ -182,6 +185,22 @@ are going to remove.
 
 The 3MF has every body in its place in the design. Bambu Studio puts each object on the plate by itself, so there the
 heights between bodies are lost.
+
+## Delete and move
+
+```sh
+api -X DELETE "$LIBRARIAN/api/v1/designs/$design"
+designs --url-query scope=mine --url-query deleted=1 | jq -r 'select(.deleted) | .name'
+api -X POST "$LIBRARIAN/api/v1/designs/$design/restore"
+
+api --json '{"folder":"kitchen/jars"}' "$LIBRARIAN/api/v1/designs/$design/move" | jq -c '.done, .left'
+```
+
+Deleting marks files: they stay in the folder for 30 days, nobody else sees them, and the owner sees them with
+`deleted=1` on any list. `restore` takes it back. The same exist for one file, under `/files/{id}`.
+
+A move never replaces a file, and says in `left` which files stayed and why. The lists follow some seconds later, and
+moved files have new IDs then. A public design whose versions all leave its folder has to get `public` again.
 
 ## Errors
 

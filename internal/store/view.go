@@ -19,20 +19,24 @@ import (
 
 // visible is the rule for who may see what. It holds for a design d and the account :viewer:
 // their own designs, and those of others with a version that is shared. A disabled account sees
-// nothing and shows nothing, and an unknown or empty one sees nothing.
+// nothing and shows nothing, and an unknown or empty one sees nothing. What its owner has deleted is for nobody else,
+// and for the owner only with :deleted; a design is deleted when all its versions are.
 var visible = `(d.vanished IS NULL
 	AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = :viewer AND a.disabled = 0)
 	AND (d.account = :viewer
+		AND (:deleted OR EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND NOT ` + marked("s") + `))
 		OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = d.account AND a.disabled = 0)
-		AND EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND ` + shared("s") + `)))`
+		AND EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND ` + shared("s") + ` AND NOT ` + marked("s") + `)))`
 
 const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag = '` + Public + `')`
 
 // visibleFile is the same rule for a file of design d, whose table has the name f in the
-// query. Others see only content that was shared under this very design.
+// query. Others see only content that was shared under this very design, and nothing that was made from a version
+// that its owner has deleted.
 func visibleFile(f string) string {
 	return `(` + visible + ` AND ` + f + `.design = d.id
-		AND (d.account = :viewer OR ` + shared(f) + `))`
+		AND (d.account = :viewer AND (:deleted OR NOT ` + marked(f) + `) OR ` + shared(f) + ` AND NOT ` + marked(f) + `
+			AND NOT EXISTS (SELECT 1 FROM files o WHERE o.id = ` + f + `.made_from AND ` + marked("o") + `)))`
 }
 
 // shared is the one rule for whether others may have a file of design d, in any form: the file, a
@@ -52,10 +56,17 @@ func unagreed(f string) string {
 
 // publishable is which files of design d others see from the moment it is published. Exports
 // and notes are matched to designs by name, so it is only those in the design's own folder
-// that can belong to no other design.
+// that can belong to no other design. A design can have versions in other folders, which are its owner's alone, and
+// so is what was made from them.
 func publishable(f string) string {
-	return `(` + f + `.folder = d.folder AND ` + f + `.names_private = 0
+	return `(` + inOwnFolder(f) + ` AND ` + f + `.names_private = 0
 		AND ` + f + `.kind IN ('` + KindDesign + `', '` + KindExport + `', '` + KindNote + `'))`
+}
+
+// inOwnFolder is whether file f, and the version it was made from, are in the folder of design d. See place.sureOf,
+// which is the same rule for files that are not indexed yet.
+func inOwnFolder(f string) string {
+	return `(` + f + `.folder = d.folder AND NOT EXISTS (SELECT 1 FROM files o WHERE o.id = ` + f + `.made_from AND o.folder <> d.folder))`
 }
 
 // withheld is which files of a public design are not shared since holdBack ended that.
@@ -71,7 +82,7 @@ func granted(f string) string {
 // What depends on a design's versions is worked out from those that the viewer sees, so that
 // nothing tells of the others. A design that others see always has one that they see.
 var (
-	newestVersion = `(SELECT v.id FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + ` ORDER BY v.rank LIMIT 1)`
+	newestVersion = `(SELECT v.id FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + ` ORDER BY ` + marked("v") + `, v.rank LIMIT 1)` // one that is not deleted, if any
 	lastSaved     = `(SELECT max(v.modified) FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + `)`
 	versionCount  = `(SELECT count(*) FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + `)`
 	exportCount   = `(SELECT count(*) FROM files e WHERE e.design = d.id AND e.kind = '` + KindExport + `' AND ` + visibleFile("e") + `)`
@@ -101,14 +112,21 @@ const (
 // too long words.
 var ErrBadQuery = errors.New("bad query")
 
-// Viewer is who is asking.
-type Viewer struct{ Account string }
+// Viewer is who is asking. With Deleted they see what they have deleted themselves as well.
+type Viewer struct {
+	Account string
+	Deleted bool
+}
+
+func (v Viewer) args() []any {
+	return []any{sql.Named("viewer", v.Account), sql.Named("deleted", v.Deleted)}
+}
 
 // Query narrows a search. A design must match all of it.
 type Query struct {
 	Words  []string // each is in the name, a file's name, a note or a tag
 	Tags   []string // Untagged finds designs without any
-	Folder string   // exactly this one; "" is all, "." the top one
+	Folder string   // a version is in this one or inside it; "" is all, "." the top one alone
 	Scope  string
 	Sort   string
 	Cursor string // Page.Next of the page before
@@ -135,6 +153,10 @@ type Card struct {
 	Versions int
 	Exports  int
 	Current  File
+	Deleted  bool // by its owner: all its versions are
+	// Folders is every folder with a version that the viewer sees, and the folders those are in, sorted; the top one
+	// is left out. They are groups that a design is in by where its files are, as tags are by its owner's choice.
+	Folders []string
 }
 
 // Design is a design with all its files that the viewer may see.
@@ -158,9 +180,10 @@ type File struct {
 	Size    int64
 	ModTime time.Time
 	SHA256  string
-	Version string // "v5"; only on versions
-	Current bool   // it is the design's highest version, of those the viewer sees
-	From    string // ID of the version an export or note belongs to, if the viewer sees it
+	Deleted time.Time // when its owner deleted it, or zero
+	Version string    // "v5"; only on versions
+	Current bool      // it is the design's highest version, of those the viewer sees
+	From    string    // ID of the version an export or note belongs to, if the viewer sees it
 
 	// Links is all that a version links to, as unagreed says: paths in the owner's directory, sorted, and
 	// what fcstd.IsPath tells from paths if there is more. They are not for others than the owner.
@@ -198,15 +221,17 @@ func unpack(list string) (paths []string) {
 // and which one it was made from. What a viewer is told of those must depend on what they see.
 func fileColumns(current, from string) string {
 	return `f.id, f.account, f.design, f.path, f.kind, f.size, f.modified, f.sha256, ` + current + `, ` + from + `,
-		` + packed(`SELECT l.path FROM links l WHERE l.file = f.id`)
+		` + packed(`SELECT l.path FROM links l WHERE l.file = f.id`) + `,
+		ifnull((SELECT m.time FROM marked m WHERE m.account = f.account AND m.sha256 = f.sha256), 0)`
 }
 
 // into is where the values of fileColumns go. Call done after scanning.
 func (f *File) into() (dest []any, done func()) {
-	var modified int64
+	var modified, deleted int64
 	var links string
-	return []any{&f.ID, &f.Account, &f.Design, &f.Path, &f.Kind, &f.Size, &modified, &f.SHA256, &f.Current, &f.From, &links}, func() {
+	return []any{&f.ID, &f.Account, &f.Design, &f.Path, &f.Kind, &f.Size, &modified, &f.SHA256, &f.Current, &f.From, &links, &deleted}, func() {
 		f.Links = unpack(links)
+		f.Deleted = fromNanos(deleted)
 		f.ModTime = fromNanos(modified)
 		if f.Kind == KindDesign {
 			_, v := names.Split(stem(f.Path))
@@ -224,7 +249,32 @@ func scanFile(rows *sql.Rows) (f File, err error) {
 
 var cardColumns = `d.id, d.account = :viewer, d.folder, d.key, ` + lastSaved + `, ` + versionCount + `, ` + exportCount + `,
 	(SELECT name FROM accounts a WHERE a.id = d.account),
-	(SELECT ifnull(group_concat(tag, ' '), '') FROM tags t WHERE t.design = d.id), ` + fileColumns(`1`, `''`)
+	(SELECT ifnull(group_concat(tag, ' '), '') FROM tags t WHERE t.design = d.id),
+	NOT EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND NOT ` + marked("s") + `),
+	` + versionFolders + `, ` + fileColumns(`1`, `''`)
+
+// versionFolders is the folders of the versions of design d that the viewer sees, for unpack.
+var versionFolders = packed(`SELECT DISTINCT v.folder AS path FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v"))
+
+// inFolder is whether design d has a version that the viewer sees in the folder %s, or in one inside it.
+var inFolder = `EXISTS (SELECT 1 FROM files v WHERE v.kind = '` + KindDesign + `' AND ` + visibleFile("v") + `
+	AND (v.folder = %s OR substr(v.folder, 1, length(%s) + 1) = %s || '/'))`
+
+// withParents adds to folders those that they are in, without the top one, and sorts them.
+func withParents(folders []string) []string {
+	all := map[string]bool{}
+	for _, f := range folders {
+		for ; f != "." && f != "/" && !all[f]; f = path.Dir(f) {
+			all[f] = true
+		}
+	}
+	out := make([]string, 0, len(all))
+	for f := range all {
+		out = append(out, f)
+	}
+	slices.Sort(out)
+	return out
+}
 
 // cardTables has one row for each design that the viewer sees.
 var cardTables = ` FROM designs d JOIN files f ON f.id = ` + newestVersion + ` `
@@ -236,10 +286,11 @@ type cardRow struct {
 
 func scanCard(rows *sql.Rows) (c cardRow, err error) {
 	var modified int64
-	var tags string
+	var tags, folders string
 	dest, done := c.Current.into()
-	err = rows.Scan(append([]any{&c.ID, &c.Mine, &c.Folder, &c.key, &modified, &c.Card.Versions, &c.Card.Exports, &c.Owner, &tags}, dest...)...)
+	err = rows.Scan(append([]any{&c.ID, &c.Mine, &c.Folder, &c.key, &modified, &c.Card.Versions, &c.Card.Exports, &c.Owner, &tags, &c.Deleted, &folders}, dest...)...)
 	done()
+	c.Folders = withParents(unpack(folders))
 	c.Name, _ = names.Split(stem(c.Current.Path))
 	c.Modified = fromNanos(modified)
 	c.Stale = c.Modified.After(c.Current.ModTime)
@@ -255,7 +306,7 @@ type filter struct {
 }
 
 func (v Viewer) filter(scope string) (*filter, error) {
-	f := &filter{where: ` WHERE ` + visible, args: []any{sql.Named("viewer", v.Account)}}
+	f := &filter{where: ` WHERE ` + visible, args: v.args()}
 	switch scope {
 	case "":
 	case ScopeMine:
@@ -313,7 +364,7 @@ func (s *Store) Search(ctx context.Context, v Viewer, q Query) (Page, error) {
 		f.and(`EXISTS (SELECT 1 FROM tags t WHERE t.design = d.id AND t.tag = %s)`, tag)
 	}
 	if q.Folder != "" {
-		f.and(`d.folder = %s`, q.Folder)
+		f.and(inFolder, q.Folder)
 	}
 	order := cmp.Or(q.Sort, SortRecent)
 	if order != SortRecent && order != SortName {
@@ -393,7 +444,8 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		// Current and From are left to the loop below. Here each would search all versions again
 		// for every file.
 		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `ifnull(f.made_from, '')`)+`,
-			CASE WHEN d.account = :viewer THEN `+shared("f")+` END,
+			CASE WHEN d.account = :viewer THEN `+shared("f")+` AND NOT `+marked("f")+`
+				AND NOT EXISTS (SELECT 1 FROM files o WHERE o.id = f.made_from AND `+marked("o")+`) END,
 			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+shared("f")+` OR NOT `+isPublic+`) END,
 			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("f"))+` ELSE '' END,
 			d.account = :viewer AND `+withheld("f")+`
@@ -435,6 +487,9 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 			*list = append(*list, f)
 		}
 		d.Current = d.Versions[0]
+		if i := slices.IndexFunc(d.Versions, func(f File) bool { return f.Deleted.IsZero() }); i > 0 {
+			d.Current = d.Versions[i]
+		}
 		// For the owner only. Vanished designs are hidden from everything else, and lost Public as
 		// they went.
 		f.args = append(f.args, sql.Named("since", nanos(s.Now().Add(-keep))))
@@ -459,7 +514,7 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 // File is one file, or ErrNotFound if v may not see it.
 func (s *Store) File(ctx context.Context, v Viewer, id string) (File, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns(`f.id = `+newestVersion, madeFrom)+` FROM files f JOIN designs d ON `+visibleFile("f")+` WHERE f.id = :id`,
-		sql.Named("viewer", v.Account), sql.Named("id", id))
+		append(v.args(), sql.Named("id", id))...)
 	files, err := collect(rows, err, scanFile)
 	if err != nil {
 		return File{}, err
@@ -490,7 +545,8 @@ func (s *Store) Tags(ctx context.Context, v Viewer, scope string) ([]TagCount, e
 	})
 }
 
-// FolderCount is a folder, "." for the top one, and how many designs are right in it.
+// FolderCount is a folder, "." for the top one, and how many designs have a version in it or, but for the top one,
+// inside it.
 type FolderCount struct {
 	Folder string
 	Count  int
@@ -502,11 +558,27 @@ func (s *Store) Folders(ctx context.Context, v Viewer, scope string) ([]FolderCo
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT d.folder, count(*) FROM designs d`+f.where+` GROUP BY d.folder ORDER BY d.folder`, f.args...)
-	return collect(rows, err, func(rows *sql.Rows) (c FolderCount, err error) {
-		err = rows.Scan(&c.Folder, &c.Count)
-		return c, err
-	})
+	rows, err := s.db.QueryContext(ctx, `SELECT `+versionFolders+` FROM designs d`+f.where, f.args...)
+	designs, err := collect(rows, err, scanString)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	for _, packed := range designs {
+		folders := unpack(packed)
+		if slices.Contains(folders, ".") {
+			counts["."]++
+		}
+		for _, folder := range withParents(folders) {
+			counts[folder]++
+		}
+	}
+	list := make([]FolderCount, 0, len(counts))
+	for folder, n := range counts {
+		list = append(list, FolderCount{folder, n})
+	}
+	slices.SortFunc(list, func(a, b FolderCount) int { return cmp.Compare(a.Folder, b.Folder) })
+	return list, nil
 }
 
 // Versions lists every version of every design whose account is not disabled, for the
@@ -526,7 +598,7 @@ func (s *Store) Versions(ctx context.Context) ([]File, error) {
 
 // mustOwn is ErrNotFound unless account owns a design that it can see.
 func mustOwn(ctx context.Context, tx *sql.Tx, account, design string) error {
-	f, err := Viewer{account}.filter(ScopeMine)
+	f, err := Viewer{Account: account, Deleted: true}.filter(ScopeMine) // a deleted one can still lose its public tag
 	if err != nil {
 		return err
 	}

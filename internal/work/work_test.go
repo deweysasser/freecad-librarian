@@ -1418,12 +1418,12 @@ func TestExportForOthersIsAlone(t *testing.T) {
 func TestSharedAndPrivateDesignsNeverMeet(t *testing.T) {
 	f := newFixture(t)
 	for i := range 12 {
-		f.write(f.ann, fmt.Sprintf("%c/Jar.FCStd", 'a'+i), saved(fmt.Sprint(i)))
+		f.write(f.ann, fmt.Sprintf("%c/Jar%d.FCStd", 'a'+i, i), saved(fmt.Sprint(i)))
 	}
 	f.index(f.ann)
 	public := map[string]bool{}
 	for _, i := range []int{1, 2, 3, 7} {
-		jar := f.file(f.ann, fmt.Sprintf("%c/Jar.FCStd", 'a'+i))
+		jar := f.file(f.ann, fmt.Sprintf("%c/Jar%d.FCStd", 'a'+i, i))
 		require.NoError(t, f.st.AddTag(t.Context(), f.ann.ID, jar.Design, store.Public))
 		public[jar.Path] = true
 	}

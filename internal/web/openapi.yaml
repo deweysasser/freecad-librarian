@@ -3,8 +3,14 @@ info:
   title: freecad-librarian
   version: "1"
   description: |
-    A library of FreeCAD designs. A design is all files in one folder whose names differ only in the version:
-    `Jar v1.FCStd` and `Jar v2.FCStd`. People see their own designs, and those that others have tagged `public`.
+    A library of FreeCAD designs. A design is all files of one person whose names differ only in the version, in whatever
+    folders they are: `Jar v1.FCStd` and `old/Jar v2.FCStd`. People see their own designs, and those that others have
+    tagged `public`. Of a public design others see what is in its own folder, which is `folder`.
+
+    **Deleting.** `DELETE` on a design or a file marks it: it stays in the folder for 30 days and is then removed. Until
+    then nobody else sees it, its owner sees it only with `deleted=1`, and `restore` brings it back. A mark is for the
+    content: a file with the same content elsewhere in the folder is deleted with it, and a file that is saved again is
+    not deleted any more.
 
     **Signing in.** Programs send `Authorization: Bearer fcl_...` with a token that a person made in the browser. A token
     either only reads, or reads and writes. Browsers use their session. An ended session or a bad token gives 401.
@@ -154,8 +160,9 @@ paths:
       parameters:
         - {name: q, in: query, schema: {type: string}, description: "Up to 20 words. Each must be in the name, a file's name, a note or a tag"}
         - {name: tag, in: query, schema: {type: array, items: {type: string}}, explode: true, description: "The design must have all of these. An empty one means: without any tag"}
-        - {name: folder, in: query, schema: {type: string}, description: "Exactly this folder; `.` is the top one"}
+        - {name: folder, in: query, schema: {type: string}, description: "The design has a version in this folder or in one inside it; `.` is the top one alone"}
         - {$ref: "#/components/parameters/scope"}
+        - {$ref: "#/components/parameters/deleted"}
         - {name: sort, in: query, schema: {type: string, enum: [recent, name], default: recent}}
         - {$ref: "#/components/parameters/cursor"}
         - {$ref: "#/components/parameters/limit"}
@@ -188,6 +195,54 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Design"}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      summary: Delete an own design
+      x-error-codes: [not_found, not_yours, read_only_token, read_only]
+      description: |
+        Marks its versions, exports, notes and conflict copies as deleted; see above. Of the exports that only its name
+        puts with it, those in a folder with one of its versions.
+      responses:
+        "204": {description: They are deleted}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/designs/{id}/restore:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    post:
+      summary: Take back the deleting of an own design
+      x-error-codes: [not_found, not_yours, read_only_token, read_only]
+      responses:
+        "204": {description: None of its files is deleted}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/designs/{id}/move:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    post:
+      summary: Move all files of an own design into one folder
+      x-error-codes: [not_found, not_yours, read_only_token, bad_query]
+      description: |
+        Each file is moved by itself, and none ever replaces another. The answer is 200 also when some stayed: `left`
+        says which, each with a code of `x-errors` such as `exists`, `changed`, `read_only` or `bad_path`. The lists follow
+        some seconds later, and the files have new IDs then. A public design whose versions all leave its folder is not
+        public any more.
+      requestBody: {$ref: "#/components/requestBodies/Folder"}
+      responses:
+        "200":
+          description: What was moved and what was not
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  done: {type: array, items: {type: string}, description: The new paths}
+                  left:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        path: {type: string}
+                        error: {type: string}
+                        message: {type: string}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/designs/{id}/sharing:
     parameters:
@@ -282,7 +337,7 @@ paths:
         default: {$ref: "#/components/responses/Error"}
   /api/v1/folders:
     get:
-      summary: Folders, and how many designs are right in each
+      summary: Folders, and how many designs have a version in each or in a folder inside it
       x-error-codes: [bad_query]
       parameters:
         - {$ref: "#/components/parameters/scope"}
@@ -348,6 +403,37 @@ paths:
       responses:
         "200": {description: The file, content: {application/octet-stream: {}}}
         "304": {description: It is what `If-None-Match` names}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      summary: Delete an own file
+      x-error-codes: [not_found, not_yours, read_only_token, read_only]
+      description: Marks it as deleted; see above.
+      responses:
+        "204": {description: It is deleted}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/files/{id}/restore:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    post:
+      summary: Take back the deleting of an own file
+      x-error-codes: [not_found, not_yours, read_only_token, read_only]
+      responses:
+        "204": {description: It is not deleted}
+        default: {$ref: "#/components/responses/Error"}
+  /api/v1/files/{id}/move:
+    parameters:
+      - {$ref: "#/components/parameters/id"}
+    post:
+      summary: Move an own file into another folder
+      x-error-codes: [not_found, not_yours, read_only_token, bad_query, exists, changed, read_only, bad_path]
+      description: It never replaces a file. The lists follow some seconds later, and the file has a new ID then.
+      requestBody: {$ref: "#/components/requestBodies/Folder"}
+      responses:
+        "200":
+          description: It is there
+          content:
+            application/json:
+              schema: {type: object, properties: {path: {type: string}}}
         default: {$ref: "#/components/responses/Error"}
   /api/v1/files/{id}/mesh:
     parameters:
@@ -696,8 +782,19 @@ components:
   parameters:
     id: {name: id, in: path, required: true, schema: {type: string}}
     scope: {name: scope, in: query, schema: {type: string, enum: [mine, shared, "mine,shared"], default: "mine,shared"}, description: "Own designs, or public ones of others"}
+    deleted: {name: deleted, in: query, schema: {type: string, enum: ["1"]}, description: "With what the person has deleted. Nothing more of others"}
     cursor: {name: cursor, in: query, schema: {type: string}, description: "`next` of the page before"}
     limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+  requestBodies:
+    Folder:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [folder]
+            properties:
+              folder: {type: string, description: "In the person's own folder; `.` is the top one. It is made if it is missing"}
   responses:
     Error:
       description: What went wrong
@@ -749,7 +846,9 @@ components:
         id: {type: string}
         owner: {type: string, description: Name for show}
         mine: {type: boolean}
-        folder: {type: string}
+        folder: {type: string, description: "Its own folder: that of its current version, or for a public design the one it had when it became public"}
+        folders: {type: array, items: {type: string}, description: "Every folder with a version that the person sees, and the folders those are in. Never the top one"}
+        deleted: {type: boolean, description: "All its versions are deleted. For the owner only"}
         name: {type: string, description: Empty for a file called just `v2.FCStd`}
         tags: {type: array, items: {type: string}}
         modified: {type: string, format: date-time, description: When any version was last saved}
@@ -779,6 +878,7 @@ components:
         version: {type: string, description: "Such as `v5`"}
         current: {type: boolean, description: The highest version}
         from: {type: string, description: ID of the version that an export or note belongs to}
+        deleted: {type: string, format: date-time, description: "When its owner deleted it. For the owner only"}
         shared: {type: boolean, description: "Others see it now. For the owner only, within a design"}
         shareable: {type: boolean, description: "Others would see it if the owner added `public` now. For the owner only, within a design"}
         hidden: {type: string, description: "For people: why others don't see this version of a public design, if that is for what it links to, or an export or note, if that is for a version that they don't see. For the owner only, within a design"}

@@ -15,7 +15,13 @@ Made without asking, on 2026-12-26 and 27, where the design left something open.
 - **Others see a file only by a grant** for that design and content. A file moved in from another design needs publishing again.
 - **A public assembly shows its linked parts** in the 3D view, and its FreeCAD file contains their paths. The linked files stay private.
   Parts copied in by an add-on, or as a "simple copy", can carry their names to others.
-- **A subfolder that disappears counts as deleted.** Tags come back within 90 days; `public` has to be added again.
+- **A subfolder that disappears counts as deleted**, if the design has no version elsewhere. Tags come back within 90 days; `public` has to be added again.
+- **A design is its name, in any folder.** Versions in several folders are one design, so that an old version in a backup folder is found. Designs that had one name in several folders were merged, and stayed `public` only if every one was.
+- **A design has one folder of its own, and only what is there can be shared.** It is the folder of the current version. For a public design it stays what it was when `public` was added: a file with that name that turns up elsewhere, also as the highest version, is its owner's alone, and so are exports made from it. While there is such a version, new exports and notes are not shared by themselves, as for any version that others don't see. When no shared version is left in that folder the design is not public any more. Cost: after moving a public design, `public` has to be added again.
+- **Delete is a mark on content, and the file goes 30 days later.** Nobody else sees it meanwhile, and its owner only on asking. The mark is by content: a deleted file that is moved stays deleted, one that is saved again comes back, and a copy with the same content is deleted with it. What was made from a deleted version is not for others. After 30 days the file is removed if it still has that content and is still deleted; the mark goes once the index has the content nowhere.
+- **Deleting a design** takes its versions, their exports and notes, and conflict copies. Of exports that only the name puts with it, those beside a version: the others may be of something else.
+- **Moving** renames files inside the person's folder and never replaces one. The index follows by the ordinary scan, so IDs of moved files change.
+- **Folders are groups that can't be edited:** a design is in every folder that has a version of it, and in the folders those are in.
 - **A preview made while a design was private is used again** when it is published.
 - **A disabled account's public designs are hidden.**
 

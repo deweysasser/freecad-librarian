@@ -32,7 +32,8 @@ groups versions, draws every design from one angle, and turns any version in
 - The FreeCAD plugin itself. The API is built for it; the plugin comes later.
 - Editing designs, check-in/check-out, slicing, talking to printers.
 - Running git or Syncthing. Something else fills the folder.
-- Deleting or renaming files through the app.
+- Renaming files through the app, or removing one at once. (Since version 1: the app moves files between folders,
+  and deletes them by a mark that removes them 30 days later; see `docs/decisions.md`.)
 - Git history on a design, which the prototype had. Running git inside folders
   other people control can execute their configuration.
 - Cards for STL or 3MF files that match no design.
@@ -88,7 +89,7 @@ never followed. File identity is its SHA-256.
 
 **Designs and versions.** Exactly the prototype's `split()`: `Salt Jar v5` is
 version 5 of `Salt Jar`; `v0_4_1`, `v4b` and `Crate-v4-Assembly` work as they do
-there; no suffix sorts first. A design is (user, folder, name without version),
+there; no suffix sorts first. A design is (user, name without version) in whatever folders, since version 1; it was (user, folder, name without version),
 ignoring case. The highest version is the current one. The page keeps the
 warning when an older version was saved last.
 
@@ -177,7 +178,7 @@ account to an existing directory, and mark a directory read-only to the app
 | Push to Bambuddy | yes, own key | yes, own key | no |
 | Tag, upload, replace | yes | no | no |
 
-`public` covers every version of a design, including later ones that link to
+`public` covers every version of a design that is in its own folder, including later ones that link to
 nothing new, and the exports
 and notes **in the design's own folder**. Exports matched from other folders stay
 visible to the owner only: matching is by name, so sharing them could publish a
@@ -253,7 +254,9 @@ Authenticate with `Authorization: Bearer fcl_...`, or the browser's session.
 
 | | |
 |---|---|
-| `GET /designs?q=&tag=&folder=&scope=mine,shared` | search, in pages with a cursor |
+| `GET /designs?q=&tag=&folder=&scope=mine,shared` | search, in pages with a cursor; `folder` includes the folders inside it, and `deleted=1` what the person deleted |
+| `POST /designs/{id}/move`, `POST /files/{id}/move` | move into a folder of the person's own |
+| `DELETE /designs/{id}`, `DELETE /files/{id}`, `POST .../restore` | mark as deleted, and take that back |
 | `GET /designs/{id}` | versions, exports, tags, bodies, conversion state |
 | `PUT`, `DELETE /designs/{id}/tags/{tag}` | add, remove |
 | `GET /tags` | tags with counts |
@@ -282,7 +285,8 @@ Changing the `public` tag needs a read-and-write token.
 
 - `/data`: SQLite (accounts, tags, token hashes, Bambuddy keys encrypted with a
   key from the environment), replaced files, and the cache. **The database and the
-  replaced files need a backup**; the cache is rebuilt from the library.
+  replaced files need a backup**; the cache is rebuilt from the library. Deleted files stay in the library folder
+  for 30 days, and only the database knows that they are deleted.
 - Health endpoint, structured logs, and Prometheus metrics: designs, queue
   length, conversion failures, last completed scan.
 - Settings by flags and environment, as in the template; mappings in a file.

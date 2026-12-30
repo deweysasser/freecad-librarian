@@ -32,9 +32,12 @@ var linksSchema string
 //go:embed grants.sql
 var grantsSchema string
 
+//go:embed merge.sql
+var mergeSchema string
+
 // migrations bring a database up to date. The database's user_version counts those it has.
 // Only ever add to the end.
-var migrations = []string{schema, authSchema, secretSchema, linksSchema, grantsSchema, folderSchema, sentSchema}
+var migrations = []string{schema, authSchema, secretSchema, linksSchema, grantsSchema, folderSchema, sentSchema, mergeSchema, markedSchema}
 
 // Store is the database. It is safe for concurrent use.
 type Store struct {

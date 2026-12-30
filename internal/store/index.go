@@ -74,12 +74,10 @@ func Unseeable(p, kind string) bool {
 
 const isUnseeable = `(f.kind = '` + KindDesign + `' OR f.kind = '` + KindConflict + `' AND lower(f.path) LIKE '%.fcstd')`
 
-// designKey is what makes files one design: their folder, and names.Key of the name.
-type designKey struct{ folder, key string }
-
-func keyOf(p string) designKey {
+// keyOf is what makes files one design, in whatever folders they are: names.Key of the name.
+func keyOf(p string) string {
 	name, _ := names.Split(original(stem(p)))
-	return designKey{path.Dir(p), names.Key(name)}
+	return names.Key(name)
 }
 
 // place is where a file belongs.
@@ -90,7 +88,9 @@ type place struct {
 	namesPrivate bool   // the name fits another design as well
 }
 
-// group is a design as its files describe it.
+// group is a design as its files describe it. Its folder is that of its current version, or for a public design
+// the one it had when it became public; see replace. Only what is there
+// can be shared: see publishable.
 type group struct {
 	folder, key string
 	versions    []Entry // the current one first
@@ -196,7 +196,7 @@ func indexOf(ctx context.Context, tx *sql.Tx, account string) (map[string]indexe
 		return nil, ErrNotFound
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT f.id, f.path, f.kind, f.sha256, f.size, f.modified, f.text_unknown,
-			CASE WHEN f.folder = d.folder AND f.names_private = 0 THEN d.id ELSE '' END,
+			CASE WHEN `+inOwnFolder("f")+` AND f.names_private = 0 THEN d.id ELSE '' END,
 			EXISTS (SELECT 1 FROM links l WHERE l.file = f.id AND l.direct AND l.path = ?)
 		FROM files f LEFT JOIN designs d ON d.id = f.design WHERE f.account = ?`, fcstd.Unknown, account)
 	files, err := collect(rows, err, func(rows *sql.Rows) (f indexed, err error) {
@@ -239,10 +239,8 @@ func same(had map[string]indexed, entries []Entry) bool {
 //
 // The unseen versions take part in matching, so that what was made from one is found as such, and stays its owner's.
 func arrange(ctx context.Context, entries []Entry, unseen []string) ([]*group, map[string]place, error) {
-	type folderKey = designKey
 	var groups []*group
-	byKey := map[folderKey]*group{}
-	first := map[string]*group{} // by key, in any folder
+	byKey := map[string]*group{}
 	places := map[string]place{}
 	var versions []names.Item
 
@@ -253,19 +251,17 @@ func arrange(ctx context.Context, entries []Entry, unseen []string) ([]*group, m
 		k := keyOf(e.Path)
 		g := byKey[k]
 		if g == nil {
-			g = &group{folder: k.folder, key: k.key}
+			g = &group{key: k}
 			groups, byKey[k] = append(groups, g), g
-			if first[k.key] == nil {
-				first[k.key] = g
-			}
 		}
 		g.versions = append(g.versions, e)
-		versions = append(versions, names.Item{ID: e.Path, Folder: k.folder, Stem: stem(e.Path)})
+		versions = append(versions, names.Item{ID: e.Path, Folder: path.Dir(e.Path), Stem: stem(e.Path)})
 	}
 	for _, g := range groups {
 		slices.SortStableFunc(g.versions, func(a, b Entry) int {
 			return newestFirst(stem(a.Path), stem(b.Path), a.ModTime, b.ModTime)
 		})
+		g.folder = path.Dir(g.versions[0].Path)
 		for i, v := range g.versions {
 			places[v.Path] = place{design: g, rank: i}
 		}
@@ -305,8 +301,7 @@ func arrange(ctx context.Context, entries []Entry, unseen []string) ([]*group, m
 		} else if m.DesignStem != nil {
 			p.design, p.from = places[m.DesignStem.ID].design, m.DesignStem.ID
 		} else {
-			// Only a name is known. The design beside the export is the likely one.
-			p.design = cmp.Or(byKey[folderKey{folder, m.Loose}], first[m.Loose])
+			p.design = byKey[m.Loose] // only a name is known
 		}
 		places[e.Path] = p
 	}
@@ -320,10 +315,18 @@ func newestFirst(stemA, stemB string, savedA, savedB time.Time) int {
 	return cmp.Or(names.Compare(b, a), savedB.Compare(savedA))
 }
 
+// otherFolder is for a design whose folder is another one from now on. For sharing that is another place: all that
+// it had is content from elsewhere, and does not share itself when it turns up in the new folder.
+func otherFolder(ctx context.Context, tx *sql.Tx, design string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE OR REPLACE past_places SET design = '' WHERE design = ?`, design)
+	return err
+}
+
 // sureOf is the design that a file surely belongs to, or "". An export that was only matched
-// by name, from another folder or with another design as likely, may be a private one's.
+// by name, from another folder or with another design as likely, may be a private one's. So may a version of the
+// design in another folder than its own, and what was made from one.
 func (p place) sureOf(e Entry) string {
-	if p.design == nil || p.design.folder != path.Dir(e.Path) || p.namesPrivate {
+	if p.design == nil || p.design.folder != path.Dir(e.Path) || p.namesPrivate || p.from != "" && path.Dir(p.from) != p.design.folder {
 		return ""
 	}
 	return p.design.id
@@ -354,9 +357,21 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 	}
 	for _, g := range groups {
 		// A design that returns finds its ID and tags again.
-		err := tx.QueryRowContext(ctx, `INSERT INTO designs (id, account, folder, key) VALUES (?, ?, ?, ?)
-			ON CONFLICT (account, folder, key) DO UPDATE SET vanished = NULL RETURNING id`,
-			rand.Text(), account, g.folder, g.key).Scan(&g.id)
+		// A public design keeps its folder: what it shares is what is there, and a file with its name
+		// that turns up elsewhere, be it a higher version, must not move that.
+		var old string
+		err := tx.QueryRowContext(ctx, `SELECT id, folder FROM designs WHERE account = ? AND key = ?`, account, g.key).Scan(&g.id, &old)
+		if errors.Is(err, sql.ErrNoRows) {
+			g.id = rand.Text()
+			_, err = tx.ExecContext(ctx, `INSERT INTO designs (id, account, folder, key) VALUES (?, ?, ?, ?)`, g.id, account, g.folder, g.key)
+		} else if err == nil {
+			err = tx.QueryRowContext(ctx, `UPDATE designs SET vanished = NULL, folder = CASE WHEN EXISTS (
+					SELECT 1 FROM tags t WHERE t.design = designs.id AND t.tag = '`+Public+`') THEN folder ELSE ? END
+				WHERE id = ? RETURNING folder`, g.folder, g.id).Scan(&g.folder)
+			if err == nil && g.folder != old {
+				err = otherFolder(ctx, tx, g.id)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -375,12 +390,21 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 		is.add(e.SHA256, places[e.Path].sureOf(e))
 		known.add(e.SHA256, places[e.Path].sureOf(e))
 	}
+	folders := map[string]string{}
+	for _, g := range groups {
+		folders[g.id] = g.folder
+	}
 	for _, f := range had {
 		if is[f.sha256][f.design] {
 			continue
 		}
+		// A design that has another folder now is another place: what it had in the old one is from elsewhere.
+		was := f.design
+		if to, ok := folders[was]; ok && to != path.Dir(f.path) {
+			was = ""
+		}
 		if err := exec(`INSERT INTO past_places (account, sha256, design, seen) VALUES (?, ?, ?, ?)
-			ON CONFLICT DO UPDATE SET seen = excluded.seen`, account, f.sha256, f.design, nanos(now)); err != nil {
+			ON CONFLICT DO UPDATE SET seen = excluded.seen`, account, f.sha256, was, nanos(now)); err != nil {
 			return err
 		}
 	}
@@ -402,12 +426,12 @@ func replace(ctx context.Context, tx *sql.Tx, now time.Time, account string, ent
 	if err != nil {
 		return err
 	}
-	keys := map[designKey]bool{}
+	keys := map[string]bool{}
 	for _, p := range unseen {
 		keys[keyOf(p)] = true
 	}
 	for k := range keys { // a version that others don't see, as nobody does
-		rows, err := tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND d.folder = ? AND d.key = ? AND `+isPublic, account, k.folder, k.key)
+		rows, err := tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND d.key = ? AND `+isPublic, account, k)
 		ids, err := collect(rows, err, scanString)
 		if err != nil {
 			return err
@@ -608,7 +632,7 @@ func share(ctx context.Context, tx *sql.Tx, account string, entries []Entry, gro
 	// A public design has a version that others see. The last such one may have just gone, or
 	// every version: such a design is not public if it returns, as another file may take its name.
 	rows, err = tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND `+isPublic+`
-		AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = d.id AND f.kind = '`+KindDesign+`' AND `+granted("f")+`)`, account)
+		AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = d.id AND f.kind = '`+KindDesign+`' AND `+publishable("f")+` AND `+granted("f")+`)`, account)
 	bare, err := collect(rows, err, scanString)
 	if err != nil {
 		return err

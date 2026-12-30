@@ -124,8 +124,20 @@ func unpublish(ctx context.Context, tx *sql.Tx, design string) error {
 	if err := revoke(ctx, tx, design); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE design = ? AND tag = ?`, design, Public)
-	return err
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE design = ? AND tag = ?`, design, Public); err != nil {
+		return err
+	}
+	// Its folder was held while it was public, and is that of its current version again.
+	var was, is string
+	err := tx.QueryRowContext(ctx, `SELECT d.folder, coalesce((SELECT f.folder FROM files f
+		WHERE f.design = d.id AND f.kind = '`+KindDesign+`' ORDER BY f.rank LIMIT 1), d.folder) FROM designs d WHERE d.id = ?`, design).Scan(&was, &is)
+	if err != nil || was == is {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE designs SET folder = ? WHERE id = ?`, is, design); err != nil {
+		return err
+	}
+	return otherFolder(ctx, tx, design)
 }
 
 func revoke(ctx context.Context, tx *sql.Tx, design string) error {
