@@ -130,8 +130,8 @@ func TestExamplesInAPIDocument(t *testing.T) {
 		return string(b)
 	}
 	const before, after = "a design\n", "a design\nanother state\n"
-	assert.Equal(t, after, read(filepath.Join(lib, "ann", "kitchen", "Salt Jar v1.FCStd")))
-	assert.Equal(t, after, read(filepath.Join(lib, "ann", "kitchen", "Salt Jar v2.FCStd")))
+	assert.Equal(t, after, read(filepath.Join(lib, "ann", "kitchen", "jars", "Salt Jar v1.FCStd")))
+	assert.Equal(t, after, read(filepath.Join(lib, "ann", "kitchen", "jars", "Salt Jar v2.FCStd")))
 	assert.Equal(t, before, read(filepath.Join(dir, "before.FCStd")))
 	models, _ := filepath.Glob(filepath.Join(dir, "*.3mf"))
 	require.Len(t, models, 1)

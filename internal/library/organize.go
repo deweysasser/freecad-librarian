@@ -171,6 +171,9 @@ func (l *Library) purge(ctx context.Context, now time.Time) {
 			err = l.st.DropMark(ctx, m)
 		case err == nil && a.ReadOnly: // nothing is removed for it, and the files stay deleted
 		case err == nil:
+			if err = l.st.HoldBackMadeFrom(ctx, m); err != nil {
+				break
+			}
 			for _, p := range paths {
 				if e := l.Remove(ctx, a, p, m.SHA256); e != nil && !errors.Is(e, ErrChanged) && !errors.Is(e, ErrBadPath) {
 					err = e

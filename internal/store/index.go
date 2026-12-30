@@ -629,18 +629,26 @@ func share(ctx context.Context, tx *sql.Tx, account string, entries []Entry, gro
 		}
 	}
 
-	// A public design has a version that others see. The last such one may have just gone, or
-	// every version: such a design is not public if it returns, as another file may take its name.
-	rows, err = tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND `+isPublic+`
-		AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = d.id AND f.kind = '`+KindDesign+`' AND `+publishable("f")+` AND `+granted("f")+`)`, account)
+	_, err = unpublishBare(ctx, tx, account)
+	return err
+}
+
+// unpublishBare takes public off the designs of an account that have nothing to show for it, and gives their IDs. A
+// public design has a version that others can be given. The last such one may have just gone or been deleted, or
+// every version: such a design is not public if it returns, as another file may take its name. MarkFiles does this
+// at once, so that a new file never finds a deleted design public.
+func unpublishBare(ctx context.Context, tx *sql.Tx, account string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT d.id FROM designs d WHERE d.account = ? AND `+isPublic+`
+		AND NOT EXISTS (SELECT 1 FROM files f WHERE f.design = d.id AND f.kind = '`+KindDesign+`'
+			AND `+publishable("f")+` AND `+granted("f")+` AND NOT `+marked("f")+`)`, account)
 	bare, err := collect(rows, err, scanString)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, id := range bare {
 		if err := unpublish(ctx, tx, id); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return bare, nil
 }

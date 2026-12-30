@@ -26,7 +26,7 @@ var visible = `(d.vanished IS NULL
 	AND (d.account = :viewer
 		AND (:deleted OR EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND NOT ` + marked("s") + `))
 		OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = d.account AND a.disabled = 0)
-		AND EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND ` + shared("s") + ` AND NOT ` + marked("s") + `)))`
+		AND EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND ` + shared("s") + ` AND NOT ` + withdrawn("s") + `)))`
 
 const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag = '` + Public + `')`
 
@@ -35,8 +35,16 @@ const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag =
 // that its owner has deleted.
 func visibleFile(f string) string {
 	return `(` + visible + ` AND ` + f + `.design = d.id
-		AND (d.account = :viewer AND (:deleted OR NOT ` + marked(f) + `) OR ` + shared(f) + ` AND NOT ` + marked(f) + `
-			AND NOT EXISTS (SELECT 1 FROM files o WHERE o.id = ` + f + `.made_from AND ` + marked("o") + `)))`
+		AND (d.account = :viewer AND (:deleted OR NOT ` + marked(f) + `) OR ` + shared(f) + ` AND NOT ` + withdrawn(f) + `))`
+}
+
+// withdrawn is whether deleting keeps file f from others: it is deleted itself, or was made from a deleted version,
+// or links to a deleted file, whose content its preview would show.
+func withdrawn(f string) string {
+	return `(` + marked(f) + `
+		OR EXISTS (SELECT 1 FROM files o WHERE o.id = ` + f + `.made_from AND ` + marked("o") + `)
+		OR EXISTS (SELECT 1 FROM links l JOIN files o ON o.account = ` + f + `.account AND o.path = l.path
+			WHERE l.file = ` + f + `.id AND ` + marked("o") + `))`
 }
 
 // shared is the one rule for whether others may have a file of design d, in any form: the file, a
@@ -444,8 +452,7 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		// Current and From are left to the loop below. Here each would search all versions again
 		// for every file.
 		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `ifnull(f.made_from, '')`)+`,
-			CASE WHEN d.account = :viewer THEN `+shared("f")+` AND NOT `+marked("f")+`
-				AND NOT EXISTS (SELECT 1 FROM files o WHERE o.id = f.made_from AND `+marked("o")+`) END,
+			CASE WHEN d.account = :viewer THEN `+shared("f")+` AND NOT `+withdrawn("f")+` END,
 			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+shared("f")+` OR NOT `+isPublic+`) END,
 			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("f"))+` ELSE '' END,
 			d.account = :viewer AND `+withheld("f")+`

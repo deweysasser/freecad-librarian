@@ -32,7 +32,25 @@ func (s *Store) MarkFiles(ctx context.Context, account string, files []string) e
 				return err
 			}
 		}
-		return nil
+		// A design whose shared versions are all deleted is not public any more, also if they are restored.
+		_, err := unpublishBare(ctx, tx, account)
+		return err
+	})
+}
+
+// HoldBackMadeFrom ends the sharing of the exports and notes that were made from a version with this content, for
+// good: the version is about to be removed, and after that nothing tells what they were made from.
+func (s *Store) HoldBackMadeFrom(ctx context.Context, m Mark) error {
+	now := nanos(s.Now())
+	return s.write(ctx, func(tx *sql.Tx) error {
+		const made = ` FROM files e JOIN files v ON v.id = e.made_from WHERE v.account = ? AND v.sha256 = ? AND v.kind = '` + KindDesign + `'`
+		if _, err := tx.ExecContext(ctx, `INSERT INTO past_places (account, sha256, design, seen)
+			SELECT DISTINCT e.account, e.sha256, '`+heldBack+`', ?`+made+`
+			ON CONFLICT DO UPDATE SET seen = excluded.seen`, now, m.Account, m.SHA256); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE (design, sha256) IN (SELECT e.design, e.sha256`+made+`)`, m.Account, m.SHA256)
+		return err
 	})
 }
 
