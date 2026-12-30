@@ -155,7 +155,7 @@ function tests() {
   const cards = () => page.locator('#cards .c b').allTextContents();
   const open = async (name, address = '/?sort=name') => {
     await page.goto(base + address);
-    await page.locator('.c', {has: page.getByText(name, {exact: true})}).click();
+    await page.locator('.c', {has: page.getByText(name, {exact: true})}).dblclick(); // one click ticks it
     await page.locator('#d-versions .v').first().waitFor();
   };
   const sees = (selector, text, seconds = 10) => page.locator(selector, {hasText: text}).first().waitFor({timeout: 1000 * seconds});
