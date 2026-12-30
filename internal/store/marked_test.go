@@ -111,14 +111,31 @@ func TestMarkedEndsSharing(t *testing.T) {
 	gone(jar)
 	assert.Len(t, l.design(l.bob, cup).Versions, 2, "a design that has nothing to do with it stays")
 
-	// Content that was deleted before it came to a public design is not shown either.
-	cups := l.design(l.ann, cup).Versions
+	// Content that was deleted before it came to a public design is not shown either: not the file, nor what was made
+	// from it, nor what links to it or was made from that.
+	had = append(entries("Part.FCStd", "Cup v1.FCStd", "Cup v2.FCStd", "Cup v2-Lid.stl", "Cup v1.stl", "Bowl v1.FCStd"),
+		linked("Bowl v2.FCStd", "bowl", "Part.FCStd"), as("Bowl v2-Rim.stl", "rim"))
+	l.replace(l.ann, had...)
+	bowl := l.findMine(l.ann, "Bowl")
 	require.NoError(t, l.RemoveTag(ctx, l.ann, cup, Public))
-	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{cups[0].ID}))
+	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{l.design(l.ann, cup).Versions[0].ID}))
 	l.tag(l.ann, cup, Public)
-	assert.Equal(t, []string{"Cup v1.FCStd"}, paths(l.design(l.bob, cup).Versions))
+	l.tag(l.ann, bowl, Public)
+	for _, v := range []Viewer{{Account: l.bob}, {Account: l.bob, Deleted: true}} {
+		theirs, err := l.Design(ctx, v, cup)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"Cup v1.FCStd", "Cup v1.stl"}, paths(allFiles(theirs)))
+		theirs, err = l.Design(ctx, v, bowl)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"Bowl v1.FCStd"}, paths(allFiles(theirs)))
+	}
 	shared, _ := l.flagged(l.ann, cup)
-	assert.Equal(t, []string{"Cup v1.FCStd"}, shared, "and its owner is not told that others see what they don't")
+	assert.Equal(t, []string{"Cup v1.FCStd", "Cup v1.stl"}, shared, "and its owner is not told that others see what they don't")
+	versions, err := l.Versions(ctx)
+	require.NoError(t, err)
+	for _, v := range versions {
+		assert.Equal(t, v.Path == "Cup v1.FCStd" || v.Path == "Bowl v1.FCStd", *v.Shared, "what the converter is told: %s", v.Path)
+	}
 }
 
 // A file with the name of a public design, in another folder, is the owner's alone, also as the highest version.

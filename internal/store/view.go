@@ -26,18 +26,30 @@ var visible = `(d.vanished IS NULL
 	AND (d.account = :viewer
 		AND (:deleted OR EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND NOT ` + marked("s") + `))
 		OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = d.account AND a.disabled = 0)
-		AND EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND ` + shared("s") + ` AND NOT ` + marked("s") + `)))`
+		AND EXISTS (SELECT 1 FROM files s WHERE s.design = d.id AND s.kind = '` + KindDesign + `' AND ` + shared("s") + ` AND NOT ` + withdrawn("s") + `)))`
 
 const isPublic = `EXISTS (SELECT 1 FROM tags p WHERE p.design = d.id AND p.tag = '` + Public + `')`
 
 // visibleFile is the same rule for a file of design d, whose table has the name f in the
-// query. Others see only content that was shared under this very design. Deleting a file that is shared ends the
-// sharing of its whole design, see MarkFiles, so nothing that was made from it stays with others; that a deleted file
-// is left out here as well is for content that was deleted before it came to a public design.
+// query. Others see only content that was shared under this very design, and nothing that withdrawn tells of.
 func visibleFile(f string) string {
 	return `(` + visible + ` AND ` + f + `.design = d.id
-		AND (d.account = :viewer AND (:deleted OR NOT ` + marked(f) + `) OR ` + shared(f) + ` AND NOT ` + marked(f) + `))`
+		AND (d.account = :viewer AND (:deleted OR NOT ` + marked(f) + `) OR ` + shared(f) + ` AND NOT ` + withdrawn(f) + `))`
 }
+
+// withdrawn is whether deleting keeps file f from others: it is deleted, or links to a deleted file, whose content its
+// preview would show, or it was made from a version that is one of the two. MarkFiles ends the sharing of a design
+// when that happens to a shared file. This is for what was deleted before it came to a public design.
+func withdrawn(f string) string {
+	showsDeleted := func(f string) string {
+		return marked(f) + ` OR EXISTS (SELECT 1 FROM links l JOIN files t ON t.account = ` + f + `.account AND t.path = l.path
+			WHERE l.file = ` + f + `.id AND ` + marked("t") + `)`
+	}
+	return `(` + showsDeleted(f) + ` OR EXISTS (SELECT 1 FROM files o WHERE o.id = ` + f + `.made_from AND (` + showsDeleted("o") + `)))`
+}
+
+// sharedNow is whether others get file f at this moment: for the owner's own view, and for the converter.
+func sharedNow(f string) string { return shared(f) + ` AND NOT ` + withdrawn(f) }
 
 // shared is the one rule for whether others may have a file of design d, in any form: the file, a
 // preview or a 3MF. Nothing else decides that. It is about the file with the content and the links
@@ -444,7 +456,7 @@ func (s *Store) Design(ctx context.Context, v Viewer, id string) (Design, error)
 		// Current and From are left to the loop below. Here each would search all versions again
 		// for every file.
 		rows, err = tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `ifnull(f.made_from, '')`)+`,
-			CASE WHEN d.account = :viewer THEN `+shared("f")+` AND NOT `+marked("f")+` END,
+			CASE WHEN d.account = :viewer THEN `+sharedNow("f")+` END,
 			CASE WHEN d.account = :viewer THEN `+publishable("f")+` AND (`+shared("f")+` OR NOT `+isPublic+`) END,
 			CASE WHEN d.account = :viewer AND `+isPublic+` AND `+publishable("f")+` THEN `+packed(unagreed("f"))+` ELSE '' END,
 			d.account = :viewer AND `+withheld("f")+`
@@ -584,7 +596,7 @@ func (s *Store) Folders(ctx context.Context, v Viewer, scope string) ([]FolderCo
 // converter: current versions first, and the last saved first. It asks nobody's permission,
 // so nothing from it may go into an answer to a request.
 func (s *Store) Versions(ctx context.Context) ([]File, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns(`f.rank = 0`, `''`)+`, `+shared("f")+`
+	rows, err := s.db.QueryContext(ctx, `SELECT `+fileColumns(`f.rank = 0`, `''`)+`, `+sharedNow("f")+`
 		FROM files f JOIN designs d ON d.id = f.design JOIN accounts a ON a.id = f.account AND a.disabled = 0
 		WHERE f.kind = '`+KindDesign+`' ORDER BY min(f.rank, 1), f.modified DESC, f.id`)
 	return collect(rows, err, func(rows *sql.Rows) (f File, err error) {
