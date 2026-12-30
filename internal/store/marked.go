@@ -22,35 +22,35 @@ func marked(f string) string {
 }
 
 // MarkFiles marks files of an account as deleted, by their IDs. Those that are not the account's are left out.
+//
+// A design is not public any more when a file that it shares is deleted, or one that its files link to: exports,
+// previews and 3MF files may all show the deleted content, and taking public off is the one thing that ends all of
+// that, also after the file is removed or restored. Its owner can add public again, and sees then what that shares.
 func (s *Store) MarkFiles(ctx context.Context, account string, files []string) error {
 	now := nanos(s.Now())
 	return s.write(ctx, func(tx *sql.Tx) error {
 		for _, id := range files {
+			// All files with this content are deleted with it.
+			const same = `f.account = ?1 AND f.sha256 = (SELECT x.sha256 FROM files x WHERE x.account = ?1 AND x.id = ?2)`
+			rows, err := tx.QueryContext(ctx, `SELECT d.id FROM files f JOIN designs d ON d.id = f.design WHERE `+same+` AND `+shared("f")+`
+				UNION SELECT d.id FROM files f JOIN links l ON l.path = f.path JOIN files o ON o.id = l.file AND o.account = f.account
+					JOIN designs d ON d.id = o.design WHERE `+same+` AND `+isPublic, account, id)
+			showing, err := collect(rows, err, scanString)
+			if err != nil {
+				return err
+			}
+			for _, design := range showing {
+				if err := unpublish(ctx, tx, design); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO marked (account, sha256, time)
 				SELECT f.account, f.sha256, ? FROM files f WHERE f.account = ? AND f.id = ?
 				ON CONFLICT DO NOTHING`, now, account, id); err != nil {
 				return err
 			}
 		}
-		// A design whose shared versions are all deleted is not public any more, also if they are restored.
-		_, err := unpublishBare(ctx, tx, account)
-		return err
-	})
-}
-
-// HoldBackMadeFrom ends the sharing of the exports and notes that were made from a version with this content, for
-// good: the version is about to be removed, and after that nothing tells what they were made from.
-func (s *Store) HoldBackMadeFrom(ctx context.Context, m Mark) error {
-	now := nanos(s.Now())
-	return s.write(ctx, func(tx *sql.Tx) error {
-		const made = ` FROM files e JOIN files v ON v.id = e.made_from WHERE v.account = ? AND v.sha256 = ? AND v.kind = '` + KindDesign + `'`
-		if _, err := tx.ExecContext(ctx, `INSERT INTO past_places (account, sha256, design, seen)
-			SELECT DISTINCT e.account, e.sha256, '`+heldBack+`', ?`+made+`
-			ON CONFLICT DO UPDATE SET seen = excluded.seen`, now, m.Account, m.SHA256); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE (design, sha256) IN (SELECT e.design, e.sha256`+made+`)`, m.Account, m.SHA256)
-		return err
+		return nil
 	})
 }
 

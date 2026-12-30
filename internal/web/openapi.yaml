@@ -8,7 +8,8 @@ info:
     tagged `public`. Of a public design others see what is in its own folder, which is `folder`.
 
     **Deleting.** `DELETE` on a design or a file marks it: it stays in the folder for 30 days and is then removed. Until
-    then nobody else sees it, its owner sees it only with `deleted=1`, and `restore` brings it back. A mark is for the
+    then nobody else sees it, its owner sees it only with `deleted=1`, and `restore` brings it back. A design is not
+    `public` any more when a file that it shares is deleted, or one that its files link to; restoring does not undo that. A mark is for the
     content: a file with the same content elsewhere in the folder is deleted with it, and a file that is saved again is
     not deleted any more.
 

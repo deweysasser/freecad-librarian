@@ -14,26 +14,19 @@ func TestMarked(t *testing.T) {
 	l := newLib(t)
 	l.replace(l.ann, entries("Jar v1.FCStd", "Jar v2.FCStd", "Jar v2-Lid.stl", "old/Jar v0.FCStd", "Pot v1.FCStd")...)
 	jar, pot := l.findMine(l.ann, "Jar"), l.findMine(l.ann, "Pot")
-	assert.Len(t, l.design(l.ann, jar).Versions, 3, "a version in another folder is of the same design")
-	l.tag(l.ann, jar, Public)
 	l.tag(l.ann, pot, Public)
+	assert.Len(t, l.design(l.ann, jar).Versions, 3, "a version in another folder is of the same design")
 	all := Viewer{Account: l.ann, Deleted: true}
 	byPath := map[string]File{}
 	for _, f := range allFiles(l.design(l.ann, jar)) {
 		byPath[f.Path] = f
 	}
-	require.Len(t, l.design(l.bob, jar).Versions, 2, "of the versions, others see those in the design's folder")
 
 	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{byPath["Jar v2.FCStd"].ID}))
 	require.NoError(t, l.MarkFiles(ctx, l.bob, []string{byPath["Jar v1.FCStd"].ID}), "another's file is left alone")
 	mine := l.design(l.ann, jar)
 	assert.Equal(t, []string{"Jar v1.FCStd", "old/Jar v0.FCStd"}, paths(mine.Versions))
 	assert.Equal(t, "Jar v1.FCStd", mine.Current.Path)
-	assert.Equal(t, []string{"Jar v1.FCStd"}, paths(l.design(l.bob, jar).Versions))
-	_, err := l.File(ctx, Viewer{Account: l.bob}, byPath["Jar v2.FCStd"].ID)
-	assert.ErrorIs(t, err, ErrNotFound)
-	_, err = l.File(ctx, Viewer{Account: l.bob, Deleted: true}, byPath["Jar v2.FCStd"].ID)
-	assert.ErrorIs(t, err, ErrNotFound, "asking for what is deleted shows nothing of others")
 	with, err := l.Design(ctx, all, jar)
 	require.NoError(t, err)
 	require.Len(t, with.Versions, 3)
@@ -48,50 +41,84 @@ func TestMarked(t *testing.T) {
 	}
 	require.NoError(t, l.MarkFiles(ctx, l.ann, ids))
 	assert.Equal(t, []string{"Pot"}, l.found(l.ann, Query{}))
-	assert.Equal(t, []string{"Pot"}, l.found(l.bob, Query{}))
-	_, err = l.Design(ctx, Viewer{Account: l.bob, Deleted: true}, jar)
-	assert.ErrorIs(t, err, ErrNotFound)
 	p, err := l.Search(ctx, all, Query{Sort: SortName})
 	require.NoError(t, err)
 	require.Len(t, p.Designs, 2)
 	assert.True(t, p.Designs[0].Deleted)
 	assert.False(t, p.Designs[1].Deleted)
+	require.NoError(t, l.AddTag(ctx, l.ann, jar, "kept"), "a deleted design can be tagged")
 
-	// A file that is saved again is no longer the one that was deleted.
-	saved := entries("Jar v1.FCStd", "Jar v2.FCStd", "Jar v2-Lid.stl", "old/Jar v0.FCStd", "Pot v1.FCStd")
-	saved[0].SHA256 = "saved again"
+	// A file that is saved again is no longer the one that was deleted, and one that is moved still is.
+	saved := entries("Jar v1.FCStd", "moved/Jar v2.FCStd", "Jar v2-Lid.stl", "old/Jar v0.FCStd", "Pot v1.FCStd")
+	saved[0].SHA256, saved[1].SHA256 = "saved again", byPath["Jar v2.FCStd"].SHA256
 	l.replace(l.ann, saved...)
 	assert.Equal(t, []string{"Jar v1.FCStd"}, paths(l.design(l.ann, jar).Versions))
 
-	require.NoError(t, l.UnmarkFiles(ctx, l.ann, ids))
-	assert.Len(t, l.design(l.ann, jar).Versions, 3)
+	with, err = l.Design(ctx, all, jar)
+	require.NoError(t, err)
+	require.Equal(t, "moved/Jar v2.FCStd", with.Versions[0].Path)
+	require.NoError(t, l.UnmarkFiles(ctx, l.ann, []string{with.Versions[0].ID}))
+	assert.Len(t, l.design(l.ann, jar).Versions, 2)
+	assert.Equal(t, []string{"Pot"}, l.found(l.bob, Query{}), "nothing of this was ever shared")
+	_ = pot
 }
 
-// A mark is for content: a deleted file that is moved, by whatever, stays deleted, and what was made from a deleted
-// version is not for others.
-func TestMarkedContent(t *testing.T) {
+// Deleting a file that others see takes public off its design, and off every design that links to it: nothing that
+// shows the deleted content stays with others, also when it is restored or removed.
+func TestMarkedEndsSharing(t *testing.T) {
 	l := newLib(t)
-	l.replace(l.ann, entries("Jar v1.FCStd", "Jar v2.FCStd", "Jar v2-Lid.stl")...)
-	jar := l.findMine(l.ann, "Jar")
-	l.tag(l.ann, jar, Public)
-	mine := l.design(l.ann, jar)
-	v2, lid := mine.Versions[0], mine.Exports[0]
-	require.Equal(t, "Jar v2.FCStd", v2.Path)
-	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{v2.ID}))
+	had := append(entries("Part.FCStd", "Pot v1.FCStd", "Pot v2.FCStd", "Pot v2-Lid.stl", "old/Pot v0.FCStd", "Cup v1.FCStd", "Cup v2.FCStd"),
+		linked("Jar v1.FCStd", "jar", "Part.FCStd"))
+	l.replace(l.ann, had...)
+	jar, pot, part, cup := l.findMine(l.ann, "Jar"), l.findMine(l.ann, "Pot"), l.findMine(l.ann, "Part"), l.findMine(l.ann, "Cup")
+	for _, id := range []string{jar, pot, cup} {
+		l.tag(l.ann, id, Public)
+	}
+	require.Len(t, l.design(l.bob, jar).Versions, 1)
+	require.Len(t, allFiles(l.design(l.bob, pot)), 3)
+	gone := func(design string) {
+		t.Helper()
+		_, err := l.Design(ctx, Viewer{Account: l.bob}, design)
+		assert.ErrorIs(t, err, ErrNotFound)
+		_, err = l.Design(ctx, Viewer{Account: l.bob, Deleted: true}, design)
+		assert.ErrorIs(t, err, ErrNotFound, "asking for what is deleted shows nothing of others")
+		assert.NotContains(t, l.design(l.ann, design).Tags, Public)
+	}
+	byPath := map[string]File{}
+	for _, f := range allFiles(l.design(l.ann, pot)) {
+		byPath[f.Path] = f
+	}
 
-	assert.Equal(t, []string{"Jar v1.FCStd"}, paths(allFiles(l.design(l.bob, jar))))
-	_, err := l.File(ctx, Viewer{Account: l.bob}, lid.ID)
+	// A version that is its owner's alone changes nothing for others.
+	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{byPath["old/Pot v0.FCStd"].ID}))
+	assert.Len(t, allFiles(l.design(l.bob, pot)), 3)
+
+	// A shared one ends it, with the export that was made from it.
+	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{byPath["Pot v2.FCStd"].ID}))
+	gone(pot)
+	_, err := l.File(ctx, Viewer{Account: l.bob}, byPath["Pot v2-Lid.stl"].ID)
 	assert.ErrorIs(t, err, ErrNotFound)
 	assert.Empty(t, l.found(l.bob, Query{Words: []string{"lid"}}))
-	assert.Equal(t, []string{"Jar v1.FCStd", "Jar v2-Lid.stl"}, paths(allFiles(l.design(l.ann, jar))), "its owner still has the export")
-	shared, _ := l.flagged(l.ann, jar)
-	assert.Equal(t, []string{"Jar v1.FCStd"}, shared, "and is not told that others see what they don't")
+	require.NoError(t, l.UnmarkFiles(ctx, l.ann, []string{byPath["Pot v2.FCStd"].ID}))
+	gone(pot)
+	for i := range 2 { // nor when the file is removed, and something else changes
+		l.replace(l.ann, append(slices.DeleteFunc(slices.Clone(had), func(e Entry) bool { return e.Path == "Pot v2.FCStd" }), entry(fmt.Sprintf("Unrelated%d.stl", i)))...)
+		gone(pot)
+	}
 
-	moved := entries("Jar v1.FCStd", "Jar v3.FCStd", "Jar v2-Lid.stl")
-	moved[1].SHA256 = v2.SHA256
-	l.replace(l.ann, moved...)
-	assert.Equal(t, []string{"Jar v1.FCStd"}, paths(l.design(l.ann, jar).Versions))
-	assert.Equal(t, []string{"Jar v1.FCStd"}, paths(l.design(l.bob, jar).Versions))
+	// A file that links to a deleted one would show it in its preview.
+	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{l.design(l.ann, part).Current.ID}))
+	gone(jar)
+	assert.Len(t, l.design(l.bob, cup).Versions, 2, "a design that has nothing to do with it stays")
+
+	// Content that was deleted before it came to a public design is not shown either.
+	cups := l.design(l.ann, cup).Versions
+	require.NoError(t, l.RemoveTag(ctx, l.ann, cup, Public))
+	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{cups[0].ID}))
+	l.tag(l.ann, cup, Public)
+	assert.Equal(t, []string{"Cup v1.FCStd"}, paths(l.design(l.bob, cup).Versions))
+	shared, _ := l.flagged(l.ann, cup)
+	assert.Equal(t, []string{"Cup v1.FCStd"}, shared, "and its owner is not told that others see what they don't")
 }
 
 // A file with the name of a public design, in another folder, is the owner's alone, also as the highest version.
@@ -139,48 +166,4 @@ func TestPublicDesignKeepsItsFolder(t *testing.T) {
 	assert.Equal(t, "crate", l.design(l.ann, pot).Folder)
 	_, err := l.Design(ctx, Viewer{Account: l.bob}, pot)
 	assert.ErrorIs(t, err, ErrNotFound)
-}
-
-// Deleting withdraws more than the file: what links to it, the public tag of a design with nothing else to show, and
-// for good the exports of a version that is removed.
-func TestMarkedWithdraws(t *testing.T) {
-	l := newLib(t)
-	had := append(entries("Part.FCStd", "Pot v1.FCStd", "Pot v2.FCStd", "Pot v2-Lid.stl"), linked("Jar v1.FCStd", "jar", "Part.FCStd"))
-	l.replace(l.ann, had...)
-	jar, pot, part := l.findMine(l.ann, "Jar"), l.findMine(l.ann, "Pot"), l.findMine(l.ann, "Part")
-	l.tag(l.ann, jar, Public)
-	l.tag(l.ann, pot, Public)
-	require.Len(t, l.design(l.bob, jar).Versions, 1)
-
-	// A file that links to a deleted one would show it in its preview.
-	linkedTo := l.design(l.ann, part).Current.ID
-	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{linkedTo}))
-	_, err := l.Design(ctx, Viewer{Account: l.bob}, jar)
-	assert.ErrorIs(t, err, ErrNotFound)
-	shared, _ := l.flagged(l.ann, jar)
-	assert.Empty(t, shared)
-	require.NoError(t, l.UnmarkFiles(ctx, l.ann, []string{linkedTo}))
-	assert.Len(t, l.design(l.bob, jar).Versions, 1)
-
-	// A version that is removed after it was deleted takes the sharing of its exports along.
-	v2 := l.design(l.ann, pot).Versions[0]
-	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{v2.ID}))
-	require.NoError(t, l.HoldBackMadeFrom(ctx, Mark{Account: l.ann, SHA256: v2.SHA256}))
-	gone := slices.DeleteFunc(slices.Clone(had), func(e Entry) bool { return e.Path == "Pot v2.FCStd" })
-	for range 2 {
-		l.replace(l.ann, gone...)
-		assert.Equal(t, []string{"Pot v1.FCStd"}, paths(allFiles(l.design(l.bob, pot))))
-		assert.Equal(t, []string{"Pot v2-Lid.stl"}, paths(l.design(l.ann, pot).LooseExports), "its owner still has the export")
-		gone = append(gone, entry(fmt.Sprintf("Unrelated%d.stl", len(gone))))
-	}
-
-	// A public design with all its shared versions deleted is not public, and a new file does not make it so.
-	require.NoError(t, l.MarkFiles(ctx, l.ann, []string{l.design(l.ann, pot).Versions[0].ID}))
-	deleted, err := l.Design(ctx, Viewer{Account: l.ann, Deleted: true}, pot)
-	require.NoError(t, err)
-	assert.NotContains(t, deleted.Tags, Public)
-	l.replace(l.ann, append(gone, entry("Pot v3.FCStd"))...)
-	_, err = l.Design(ctx, Viewer{Account: l.bob}, pot)
-	assert.ErrorIs(t, err, ErrNotFound)
-	assert.NotContains(t, l.design(l.ann, pot).Tags, Public)
 }

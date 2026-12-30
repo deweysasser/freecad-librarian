@@ -27,7 +27,7 @@ Links are relative to this server. These documents need no sign-in. Everything e
 
 **Deleting, and what is kept**
 
-- `DELETE /api/v1/designs/{id}` and `DELETE /api/v1/files/{id}` mark files as deleted. They stay in the folder for 30 days and are removed then. Until then others don't see them, the owner sees them with `deleted=1`, and `POST .../restore` brings them back. Ask the person first. The mark is for the content: a copy with the same content is deleted with it, and a file that is saved again is not deleted any more.
+- `DELETE /api/v1/designs/{id}` and `DELETE /api/v1/files/{id}` mark files as deleted. They stay in the folder for 30 days and are removed then. Until then others don't see them, the owner sees them with `deleted=1`, and `POST .../restore` brings them back. Ask the person first. Deleting a file that others see takes `public` off its design, and restoring does not put it back. The mark is for the content: a copy with the same content is deleted with it, and a file that is saved again is not deleted any more.
 - A file that an upload replaces is kept for 30 days, for its owner to download.
 - The server keeps no other copies and makes no backup. The files are ordinary files in the folder, and whoever runs the server backs them up.
 
