@@ -114,3 +114,39 @@ dialog h3{margin:0;font-size:16px}
   dialog{padding:16px}
   .v{grid-template-columns:96px 1fr;gap:12px}
 }
+
+#show-deleted{font-size:13px;color:var(--dim);white-space:nowrap}
+.c{position:relative}
+.pick{position:absolute;top:6px;left:6px;width:20px;height:20px;margin:0;padding:0;accent-color:var(--mark);opacity:.35}
+.c:hover .pick,.pick:checked,.pick:focus-visible,.picking .pick{opacity:1}
+.c:has(.pick:checked){outline:2px solid var(--mark)}
+#selection{position:sticky;bottom:0;z-index:1;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 20px;background:var(--card);border-top:2px solid var(--mark);box-shadow:0 -4px 20px #0003}
+#selection[hidden]{display:none}
+.del{display:inline-block;font-size:12px;font-weight:600;color:#fff;background:#b3261e;border-radius:9px;padding:1px 8px;margin:5px 4px 0 0}
+.gone{border-color:#b3261e;border-style:dashed}
+.gone .p{opacity:.45;filter:grayscale(1)}
+.gone b,.gone>a,.gone .f{text-decoration:line-through;text-decoration-color:#b3261e}
+li.gone{border:0}
+.mini{font-size:12px;padding:1px 7px;margin-left:4px}
+.actions>span{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.c{cursor:pointer;user-select:none}
+#mode{display:flex}
+#mode button:first-child{border-radius:6px 0 0 6px}
+#mode button:last-child{border-radius:0 6px 6px 0;margin-left:-1px}
+.tag.folder{border:1px solid var(--line);background:none}
+#heading:not(:empty){display:flex;flex-wrap:wrap;gap:10px;align-items:baseline;padding:16px 20px 0}
+#heading h2{margin:0;font-size:20px;overflow-wrap:anywhere}
+#groups{padding:6px 20px 20px}
+#groups h3{margin:22px 0 4px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--dim)}
+.g{padding:12px 0;border-top:1px solid var(--line)}
+.g>button{border:0;background:none;padding:0;font-weight:600;font-size:16px;text-align:left;overflow-wrap:anywhere}
+.g>button:hover{color:var(--mark)}
+.g>button i{font-style:normal;font-weight:400;font-size:13px;color:var(--dim);margin-left:8px}
+.strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,150px));gap:10px;margin-top:8px;min-height:60px}
+.strip .c .t{padding:6px 8px 8px;font-size:13px}
+.strip .c .tag{font-size:11px}
+.strip .more{display:grid;place-items:center;border:1px dashed var(--line);border-radius:8px;color:var(--dim);font-size:13px;background:none}
+#g-has{margin:6px 0 12px}
+#groups-none:not(:empty){padding:20px;text-align:center}
+#home{color:inherit;text-decoration:none}
+#heading button{font-size:13px;padding:3px 10px}

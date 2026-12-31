@@ -74,12 +74,18 @@ func (s *Server) routes() []Route {
 		{"GET /api/v1/designs/{id}/sharing", Owner, s.sharing},
 		{"PUT /api/v1/designs/{id}/tags/{tag...}", OwnerWrite, s.addTag},
 		{"DELETE /api/v1/designs/{id}/tags/{tag...}", OwnerWrite, s.removeTag},
+		{"POST /api/v1/designs/{id}/move", OwnerWrite, s.moveDesign},
+		{"DELETE /api/v1/designs/{id}", OwnerWrite, s.deleteDesign},
+		{"POST /api/v1/designs/{id}/restore", OwnerWrite, s.restoreDesign},
 
 		{uploadRoute, OwnerWrite, s.upload},
 		{"GET /api/v1/files/{id}", Reader, s.limited(s.download)},
 		{"GET /api/v1/files/{id}/mesh", Reader, s.mesh},
 		{"GET /api/v1/files/{id}/thumbnail", Reader, s.thumbnail},
 		{"POST /api/v1/files/{id}/retry", OwnerWrite, s.retry},
+		{"POST /api/v1/files/{id}/move", OwnerWrite, s.moveFile},
+		{"DELETE /api/v1/files/{id}", OwnerWrite, s.deleteFile},
+		{"POST /api/v1/files/{id}/restore", OwnerWrite, s.restoreFile},
 		{"GET /api/v1/files/{id}/3mf", Reader, s.exportable},
 		{"POST /api/v1/files/{id}/3mf", Reader, s.export},
 		{"GET /api/v1/files/{id}/sent", Reader, s.listSent},
@@ -193,17 +199,21 @@ func (s *Server) Handler() http.Handler {
 
 // ask is what guard has found out about a request.
 type ask struct {
-	who    auth.Who
-	mine   bool          // the design or file is the person's own
-	design *store.Design // for a route with a design's {id}, as the person may see it
-	file   *store.File   // the same for a file
+	who     auth.Who
+	mine    bool          // the design or file is the person's own
+	design  *store.Design // for a route with a design's {id}, as the person may see it
+	file    *store.File   // the same for a file
+	deleted bool          // the request has deleted=1
 }
 
 type askKey struct{}
 
 func askOf(r *http.Request) ask { return r.Context().Value(askKey{}).(ask) }
 
-func (a ask) viewer() store.Viewer { return store.Viewer{Account: a.who.Account.ID} }
+// viewer is who asks for a list, with what they have deleted if they ask for that too.
+func (a ask) viewer() store.Viewer {
+	return store.Viewer{Account: a.who.Account.ID, Deleted: a.deleted}
+}
 
 // guard lets only those through whom the route is for.
 func (s *Server) guard(route Route) http.HandlerFunc {
@@ -234,16 +244,17 @@ func (s *Server) guard(route Route) http.HandlerFunc {
 			return
 		}
 
-		a := ask{who: who, mine: true}
+		a := ask{who: who, mine: true, deleted: r.URL.Query().Get("deleted") == "1"}
+		byID := store.Viewer{Account: who.Account.ID, Deleted: true} // what has an ID is found, deleted or not
 		var err error
 		switch id := r.PathValue("id"); {
 		case strings.Contains(route.Pattern, "/designs/{id}"):
 			var d store.Design
-			d, err = s.st.Design(r.Context(), a.viewer(), id)
+			d, err = s.st.Design(r.Context(), byID, id)
 			a.design, a.mine = &d, d.Mine
 		case strings.Contains(route.Pattern, "/files/{id}"):
 			var f store.File
-			f, err = s.st.File(r.Context(), a.viewer(), id)
+			f, err = s.st.File(r.Context(), byID, id)
 			a.file, a.mine = &f, f.Account == who.Account.ID
 		}
 		if err != nil {

@@ -925,7 +925,7 @@ func (s *stream) rest() (events []string) {
 		select {
 		case e := <-s.events:
 			events = append(events, e)
-		case <-time.After(3 * time.Second): // a busy machine needs more than one
+		case <-time.After(6 * time.Second): // a busy machine needs more than one, and with -race more than three
 			return events
 		}
 	}

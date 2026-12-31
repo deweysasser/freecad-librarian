@@ -74,6 +74,8 @@ type file struct {
 	Version  string    `json:"version,omitempty"`
 	Current  bool      `json:"current,omitempty"`
 	From     string    `json:"from,omitempty"`
+	// When its owner deleted it. It stays in the folder for 30 days from then, and only its owner sees it.
+	Deleted *time.Time `json:"deleted,omitempty"`
 
 	// For the owner only, and only within a design.
 	Shared    *bool `json:"shared,omitempty"`
@@ -99,6 +101,9 @@ func (s *Server) file(f store.File, mine bool) file {
 		Version: f.Version, Current: f.Current, From: f.From, Shared: f.Shared, Shareable: f.Shareable}
 	if mine {
 		out.Hidden = whyHidden(f)
+	}
+	if !f.Deleted.IsZero() {
+		out.Deleted = &f.Deleted
 	}
 	if f.Kind == store.KindDesign {
 		state := s.queue.State(f)
@@ -183,19 +188,22 @@ func (s *Server) files(list []store.File, mine bool) []file {
 
 // card is a design in a list.
 type card struct {
-	ID       string    `json:"id"`
-	Owner    string    `json:"owner"`
-	Mine     bool      `json:"mine"`
-	Folder   string    `json:"folder"`
-	Name     string    `json:"name"`
-	Tags     []string  `json:"tags"`
+	ID     string   `json:"id"`
+	Owner  string   `json:"owner"`
+	Mine   bool     `json:"mine"`
+	Folder string   `json:"folder"`
+	Name   string   `json:"name"`
+	Tags   []string `json:"tags"`
+	// The folders its versions are in, and those around them: groups like tags, which nobody sets.
+	Folders  []string  `json:"folders"`
 	Modified time.Time `json:"modified"`
 	Stale    bool      `json:"stale"`
+	Deleted  bool      `json:"deleted,omitempty"` // by its owner: all its versions are
 	Current  file      `json:"current"`
 }
 
 func (s *Server) card(c store.Card) card {
-	return card{c.ID, c.Owner, c.Mine, c.Folder, c.Name, some(c.Tags), c.Modified, c.Stale, s.file(c.Current, c.Mine)}
+	return card{c.ID, c.Owner, c.Mine, c.Folder, c.Name, some(c.Tags), some(c.Folders), c.Modified, c.Stale, c.Deleted, s.file(c.Current, c.Mine)}
 }
 
 // some is never nil, which would be null in JSON.

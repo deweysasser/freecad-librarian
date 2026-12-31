@@ -76,10 +76,10 @@ func (l *lib) replace(account string, es ...Entry) bool {
 	return changed
 }
 
-// find is the ID of the one design with this folder and name that v sees in a search.
+// find is the ID of the one design with this name that v sees in a search of a folder, with those inside it.
 func (l *lib) find(account, folder, name string) string {
 	l.t.Helper()
-	p, err := l.Search(ctx, Viewer{account}, Query{Folder: folder})
+	p, err := l.Search(ctx, Viewer{Account: account}, Query{Folder: folder})
 	require.NoError(l.t, err)
 	id := ""
 	for _, c := range p.Designs {
@@ -94,7 +94,7 @@ func (l *lib) find(account, folder, name string) string {
 
 func (l *lib) design(account, id string) Design {
 	l.t.Helper()
-	d, err := l.Design(ctx, Viewer{account}, id)
+	d, err := l.Design(ctx, Viewer{Account: account}, id)
 	require.NoError(l.t, err)
 	return d
 }
@@ -109,7 +109,7 @@ func (l *lib) tag(account, id string, tags ...string) {
 // found is the names of the designs a search returns, and checks the count beside them.
 func (l *lib) found(account string, q Query) []string {
 	l.t.Helper()
-	p, err := l.Search(ctx, Viewer{account}, q)
+	p, err := l.Search(ctx, Viewer{Account: account}, q)
 	require.NoError(l.t, err)
 	require.Equal(l.t, len(p.Designs), p.Total)
 	out := []string{}
@@ -151,7 +151,7 @@ func allFiles(d Design) []File {
 // seesNothing checks every read there is.
 func (l *lib) seesNothing(viewer, design string, files []File) {
 	l.t.Helper()
-	v := Viewer{viewer}
+	v := Viewer{Account: viewer}
 	_, err := l.Design(ctx, v, design)
 	assert.Equal(l.t, ErrNotFound, err)
 	for _, f := range files {
@@ -182,7 +182,7 @@ func TestPrivateDesignIsAbsentForOthers(t *testing.T) {
 	files := allFiles(d)
 	require.Len(t, files, 9, "the owner sees every file")
 	for _, f := range files {
-		got, err := l.File(ctx, Viewer{l.ann}, f.ID)
+		got, err := l.File(ctx, Viewer{Account: l.ann}, f.ID)
 		require.NoError(t, err)
 		f.Shared, f.Shareable = nil, nil // only a Design has these
 		assert.Equal(t, f, got)
@@ -192,9 +192,9 @@ func TestPrivateDesignIsAbsentForOthers(t *testing.T) {
 	l.seesNothing("", id, files)
 	l.seesNothing("no such account", id, files)
 
-	_, missing := l.Design(ctx, Viewer{l.bob}, "no such design")
+	_, missing := l.Design(ctx, Viewer{Account: l.bob}, "no such design")
 	assert.Equal(t, ErrNotFound, missing, "private and missing look the same")
-	_, missing = l.File(ctx, Viewer{l.bob}, "no such file")
+	_, missing = l.File(ctx, Viewer{Account: l.bob}, "no such file")
 	assert.Equal(t, ErrNotFound, missing)
 }
 
@@ -222,7 +222,7 @@ func TestPublicDesign(t *testing.T) {
 		seen[f.ID] = true
 	}
 	for _, f := range allFiles(mine) {
-		_, err := l.File(ctx, Viewer{l.bob}, f.ID)
+		_, err := l.File(ctx, Viewer{Account: l.bob}, f.ID)
 		if seen[f.ID] {
 			assert.NoError(t, err, f.Path)
 		} else {
@@ -242,10 +242,10 @@ func TestPublicDesign(t *testing.T) {
 	assert.Empty(t, l.found(l.bob, Query{Scope: ScopeMine}))
 	assert.Empty(t, l.found(l.ann, Query{Scope: ScopeShared}))
 
-	tags, err := l.Tags(ctx, Viewer{l.bob}, "")
+	tags, err := l.Tags(ctx, Viewer{Account: l.bob}, "")
 	require.NoError(t, err)
 	assert.Equal(t, []TagCount{{"kitchen", 1}, {"public", 1}}, tags)
-	folders, err := l.Folders(ctx, Viewer{l.bob}, "")
+	folders, err := l.Folders(ctx, Viewer{Account: l.bob}, "")
 	require.NoError(t, err)
 	assert.Equal(t, []FolderCount{{"box", 1}}, folders)
 
@@ -275,33 +275,61 @@ func TestOldTagsAreTheOwnersAlone(t *testing.T) {
 
 func (l *lib) findMine(account, name string) string {
 	l.t.Helper()
-	p, err := l.Search(ctx, Viewer{account}, Query{Scope: ScopeMine, Words: []string{name}})
+	p, err := l.Search(ctx, Viewer{Account: account}, Query{Scope: ScopeMine, Words: []string{name}})
 	require.NoError(l.t, err)
 	require.Len(l.t, p.Designs, 1)
 	return p.Designs[0].ID
 }
 
-// One name in two folders: a loose export belongs to the design beside it, and never shows
-// up under a public design from another folder.
-func TestLooseExportWithTwoFolders(t *testing.T) {
+// One name in two folders is one design, and its folder is that of its current version. Others see only what is there.
+func TestDesignInTwoFolders(t *testing.T) {
 	l := newLib(t)
-	l.replace(l.ann, entries("open/Jar v1.FCStd", "shut/Jar v1.FCStd",
+	l.replace(l.ann, entries("open/Jar v2.FCStd", "shut/Jar v1.FCStd",
 		"open/Jar v7-Open.stl", "shut/Jar v7-Shut.stl", "out/Jar v7-Out.stl")...)
-	open, shut := l.find(l.ann, "open", "Jar"), l.find(l.ann, "shut", "Jar")
-	l.tag(l.ann, open, "public")
+	id := l.find(l.ann, "open", "Jar")
+	assert.Equal(t, id, l.find(l.ann, "shut", "Jar"), "it is found by any folder with a version")
+	_, err := l.Search(ctx, Viewer{Account: l.ann}, Query{Folder: "out"})
+	require.NoError(t, err)
+	assert.Empty(t, l.found(l.ann, Query{Folder: "out"}), "an export alone does not put it in a folder")
+	l.tag(l.ann, id, "public")
 
-	assert.Equal(t, []string{"shut/Jar v7-Shut.stl"}, paths(l.design(l.ann, shut).LooseExports))
-	all := l.design(l.ann, open).LooseExports
-	assert.Equal(t, []string{"open/Jar v7-Open.stl", "out/Jar v7-Out.stl"}, paths(all))
+	mine := l.design(l.ann, id)
+	assert.Equal(t, "open", mine.Folder)
+	assert.Equal(t, []string{"open", "shut"}, mine.Folders)
+	assert.Equal(t, []string{"open/Jar v2.FCStd", "shut/Jar v1.FCStd"}, paths(mine.Versions))
+	all := mine.LooseExports
+	assert.Equal(t, []string{"open/Jar v7-Open.stl", "out/Jar v7-Out.stl", "shut/Jar v7-Shut.stl"}, paths(all))
 
-	assert.Equal(t, []string{"open/Jar v7-Open.stl"}, paths(l.design(l.bob, open).LooseExports))
+	theirs := l.design(l.bob, id)
+	assert.Equal(t, []string{"open/Jar v2.FCStd"}, paths(theirs.Versions))
+	assert.Equal(t, []string{"open"}, theirs.Folders, "nor are they told where the rest is")
+	assert.Equal(t, []string{"open/Jar v7-Open.stl"}, paths(theirs.LooseExports))
 	for _, w := range []string{"out", "shut"} {
 		assert.Empty(t, l.found(l.bob, Query{Words: []string{"v7-" + w}}), w)
 	}
-	_, err := l.File(ctx, Viewer{l.bob}, all[1].ID)
-	assert.Equal(t, ErrNotFound, err)
-	_, err = l.Design(ctx, Viewer{l.bob}, shut)
-	assert.Equal(t, ErrNotFound, err)
+	assert.Empty(t, l.found(l.bob, Query{Folder: "shut"}))
+	for _, f := range append(all[1:], mine.Versions[1]) {
+		_, err := l.File(ctx, Viewer{Account: l.bob}, f.ID)
+		assert.Equal(t, ErrNotFound, err, f.Path)
+	}
+	folders, err := l.Folders(ctx, Viewer{Account: l.bob}, "")
+	require.NoError(t, err)
+	assert.Equal(t, []FolderCount{{"open", 1}}, folders)
+}
+
+// A folder has the designs in the folders inside it as well, and the top one only its own.
+func TestFoldersWithin(t *testing.T) {
+	l := newLib(t)
+	l.replace(l.ann, entries("Top.FCStd", "a/Jar.FCStd", "a/b/Pot.FCStd", "a/b/c/Pot v2.FCStd", "ab/Lid.FCStd")...)
+	assert.ElementsMatch(t, []string{"Jar", "Pot"}, l.found(l.ann, Query{Folder: "a"}))
+	assert.Equal(t, []string{"Pot"}, l.found(l.ann, Query{Folder: "a/b"}))
+	assert.Equal(t, []string{"Top"}, l.found(l.ann, Query{Folder: "."}))
+	assert.Empty(t, l.found(l.ann, Query{Folder: "a/"}))
+	assert.Empty(t, l.found(l.ann, Query{Folder: "b"}))
+	folders, err := l.Folders(ctx, Viewer{Account: l.ann}, "")
+	require.NoError(t, err)
+	assert.Equal(t, []FolderCount{{".", 1}, {"a", 2}, {"a/b", 1}, {"a/b/c", 1}, {"ab", 1}}, folders)
+	assert.Equal(t, []string{"a", "a/b", "a/b/c"}, l.design(l.ann, l.findMine(l.ann, "Pot")).Folders)
 }
 
 // The owner is told what others see, and it is what they really see.
@@ -356,7 +384,7 @@ func TestAtOnce(t *testing.T) {
 			return []func(context.Context, string, string, string) error{l.AddTag, l.RemoveTag}[i%2](ctx, l.ann, id, "public")
 		},
 		func(int) error {
-			d, err := l.Design(ctx, Viewer{l.bob}, id)
+			d, err := l.Design(ctx, Viewer{Account: l.bob}, id)
 			if err == ErrNotFound {
 				return nil
 			}
@@ -366,7 +394,7 @@ func TestAtOnce(t *testing.T) {
 			return err
 		},
 		func(int) error {
-			p, err := l.Search(ctx, Viewer{l.bob}, Query{Words: []string{"jar"}})
+			p, err := l.Search(ctx, Viewer{Account: l.bob}, Query{Words: []string{"jar"}})
 			assert.Len(t, p.Designs, p.Total)
 			return err
 		},
@@ -399,13 +427,13 @@ func TestOwnerOnlyExport(t *testing.T) {
 			`DELETE FROM grants WHERE sha256 = (SELECT sha256 FROM files WHERE id = ?)`}[reason], files[0].ID)
 		require.NoError(t, err)
 		assert.Empty(t, list(l.design(l.bob, id)))
-		_, err = l.File(ctx, Viewer{l.bob}, files[0].ID)
+		_, err = l.File(ctx, Viewer{Account: l.bob}, files[0].ID)
 		assert.Equal(t, ErrNotFound, err)
 		assert.Empty(t, l.found(l.bob, Query{Words: []string{word}}))
 
 		assert.Len(t, list(l.design(l.ann, id)), 1)
 		assert.Len(t, l.found(l.ann, Query{Words: []string{word}}), 1)
-		_, err = l.File(ctx, Viewer{l.ann}, files[0].ID)
+		_, err = l.File(ctx, Viewer{Account: l.ann}, files[0].ID)
 		assert.NoError(t, err)
 	}
 }
@@ -479,6 +507,9 @@ func TestBigDesign(t *testing.T) {
 	l := newLib(t)
 	const small, big = 125, 1000
 	ids := l.bigDesigns(map[string]int{"Jar": small, "Pot": big})
+	// With something deleted, each file is looked at for whether it shows that.
+	_, err := l.db.Exec(`INSERT INTO marked (account, sha256, time) VALUES (?, 'content that is nowhere', 1)`, l.ann)
+	require.NoError(t, err)
 	for who, account := range map[string]string{"owner": l.ann, "other": l.bob} {
 		d := l.design(account, ids["Pot"])
 		assert.Len(t, d.Versions, big)
@@ -517,7 +548,7 @@ func BenchmarkBigDesign(b *testing.B) {
 		file := l.design(account, id).Current.ID
 		b.Run("File/"+who, func(b *testing.B) {
 			for b.Loop() {
-				_, err := l.File(ctx, Viewer{account}, file)
+				_, err := l.File(ctx, Viewer{Account: account}, file)
 				require.NoError(b, err)
 			}
 		})

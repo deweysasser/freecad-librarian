@@ -10,11 +10,12 @@
 </head>
 <body>
 <header>
-  <h1>FreeCAD designs</h1>
+  <h1><a id="home" href="/" title="All designs">FreeCAD designs</a></h1>
   <div id="controls" hidden>
     <input id="q" type="search" placeholder="Search names, files, notes and tags" aria-label="Search" title="Press / to get here">
     <select id="sort" aria-label="Sort"><option value="recent">Recently saved</option><option value="name">Name</option></select>
     <select id="folder" aria-label="Folder"></select>
+    <label id="show-deleted" title="Show what you have deleted. It stays in your folder for 30 days"><input id="deleted" type="checkbox"> Deleted</label>
     <span id="count" role="status"></span>
     <button id="open-upload" type="button">Upload</button>
     <button id="open-account" type="button" title="Tokens, replaced files, sign out"></button>
@@ -25,9 +26,24 @@
   <span id="scope" role="group" aria-label="Whose designs">
     <button type="button" data-scope="mine">Mine</button><button type="button" data-scope="shared">Shared with me</button>
   </span>
+  <span id="mode" role="group" aria-label="What to show">
+    <button type="button" data-groups="">Designs</button><button type="button" data-groups="1">Groups</button>
+  </span>
   <span id="tags" role="group" aria-label="Tags"></span>
 </div>
+<div id="heading"></div>
+<div id="groups" hidden></div>
+<div id="groups-none" class="d"></div>
 <main id="cards"></main>
+<div id="selection" role="toolbar" aria-label="The designs you have ticked" hidden>
+  <b id="sel-count"></b>
+  <button id="sel-move" type="button">Move…</button>
+  <button id="sel-tag" type="button">Tags…</button>
+  <button id="sel-delete" type="button">Delete</button>
+  <button id="sel-restore" type="button">Restore</button>
+  <button id="sel-all" type="button">Tick all shown</button>
+  <button id="sel-none" type="button">Clear selection</button>
+</div>
 <div id="none"></div>
 <div id="more"></div>
 
@@ -37,12 +53,14 @@
   <div id="d-about" class="d"></div>
   <div id="d-stale" class="w" hidden>An older version was saved more recently than the highest-numbered one.</div>
   <div id="d-tags">
+    <span id="d-folders"></span>
     <span id="d-has" data-next="d-tag"></span>
     <form id="d-add">
       <input id="d-tag" list="known-tags" placeholder="Add a tag" aria-label="Add a tag" maxlength="50" autocomplete="off" autocapitalize="none" spellcheck="false">
       <button>Add</button>
     </form>
   </div>
+  <div id="d-actions" class="actions"></div>
   <div id="d-old" class="d" data-next="d-tag"></div>
   <div id="d-public" class="d" data-next="d-tag"></div>
   <div id="three"><b id="t-version"></b><span id="t-text"></span></div>
@@ -60,6 +78,28 @@
   <button class="x" type="button" data-close>Close</button>
   <h2 id="e-title"></h2>
   <div id="e-body"></div>
+</dialog>
+
+<dialog id="move" aria-labelledby="m-title">
+  <button class="x" type="button" data-close>Close</button>
+  <h2 id="m-title">Move</h2>
+  <p class="d" id="m-what"></p>
+  <form id="m-form">
+    <p><label>To folder <input id="m-folder" list="known-folders" placeholder="(top level)" autocomplete="off" autocapitalize="off"></label></p>
+    <p class="d">A folder that is not there yet is made. Nothing is replaced: a file stays where it is if the folder has one with its name. FreeCAD links to files in other folders by where they are from here, so a design that links to others may not find them from a folder at another depth.</p>
+    <div class="actions"><button class="main">Move</button></div>
+  </form>
+</dialog>
+
+<dialog id="tagging" aria-labelledby="g-title">
+  <button class="x" type="button" data-close>Close</button>
+  <h2 id="g-title">Tags</h2>
+  <p class="d" id="g-what"></p>
+  <div id="g-has"></div>
+  <form id="g-form">
+    <p><label>Add to all <input id="g-tag" list="known-tags" placeholder="A tag" maxlength="50" autocomplete="off" autocapitalize="none" spellcheck="false"></label> <button class="main">Add</button></p>
+  </form>
+  <p class="d">Folders are groups as well, but nobody sets those: a design is in the folders that its files are in. Move it to change them.</p>
 </dialog>
 
 <dialog id="upload" aria-labelledby="u-title">

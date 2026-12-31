@@ -58,6 +58,14 @@ var access = map[string]struct {
 	"PUT /api/v1/designs/{id}/tags/{tag...}":    {target: "/api/v1/designs/{design}/tags/x", owner: 200, other: 404, public: 403, out: 401, read: 403, write: 200, disabled: 401},
 	"DELETE /api/v1/designs/{id}/tags/{tag...}": {target: "/api/v1/designs/{design}/tags/x", owner: 200, other: 404, public: 403, out: 401, read: 403, write: 200, disabled: 401},
 
+	// Moving to where it is moves nothing, and what is deleted here is restored after each request.
+	"POST /api/v1/designs/{id}/move":    {target: "/api/v1/designs/{design}/move", body: `{"folder":"."}`, owner: 200, other: 404, public: 403, out: 401, read: 403, write: 200, disabled: 401},
+	"DELETE /api/v1/designs/{id}":       {target: "/api/v1/designs/{design}", owner: 204, other: 404, public: 403, out: 401, read: 403, write: 204, disabled: 401},
+	"POST /api/v1/designs/{id}/restore": {target: "/api/v1/designs/{design}/restore", owner: 204, other: 404, public: 403, out: 401, read: 403, write: 204, disabled: 401},
+	"POST /api/v1/files/{id}/move":      {target: "/api/v1/files/{file}/move", body: `{"folder":"."}`, owner: 200, other: 404, public: 403, out: 401, read: 403, write: 200, disabled: 401},
+	"DELETE /api/v1/files/{id}":         {target: "/api/v1/files/{file}", owner: 204, other: 404, public: 403, out: 401, read: 403, write: 204, disabled: 401},
+	"POST /api/v1/files/{id}/restore":   {target: "/api/v1/files/{file}/restore", owner: 204, other: 404, public: 403, out: 401, read: 403, write: 204, disabled: 401},
+
 	"GET /api/v1/files/{id}":           {target: "/api/v1/files/{file}", owner: 200, other: 404, public: 200, out: 401, read: 200, write: 200, disabled: 401},
 	"GET /api/v1/files/{id}/mesh":      {target: "/api/v1/files/{file}/mesh", owner: 200, other: 404, public: 200, out: 401, read: 200, write: 200, disabled: 401},
 	"GET /api/v1/files/{id}/thumbnail": {target: "/api/v1/files/{file}/thumbnail", owner: 200, other: 404, public: 200, out: 401, read: 200, write: 200, disabled: 401},
@@ -179,6 +187,11 @@ func TestAccess(t *testing.T) {
 			assert.Equal(t, c.want, resp.StatusCode, "%s as %s", route.Pattern, c.who)
 			cancel() // an event stream has no end
 			_ = resp.Body.Close()
+			marks, err := f.st.Marks(t.Context(), time.Now().Add(time.Hour))
+			require.NoError(t, err)
+			for _, m := range marks { // what a request deleted is there for the next one
+				require.NoError(t, f.st.DropMark(t.Context(), m))
+			}
 			if route.Pattern == "POST /logout" { // which did what it should
 				for _, p := range []*person{f.ann, f.bob} {
 					_ = f.st.AddSession(t.Context(), p.ID, sha256.Sum256([]byte(p.session)), time.Now().Add(time.Hour))

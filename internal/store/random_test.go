@@ -17,7 +17,8 @@ import (
 )
 
 // model is what the random test knows by itself: files as the owner put them, and where each
-// content came from. A design is named "folder/Name".
+// content came from. A design is named "folder/Name": what has that name in other folders is of the same design for
+// its owner, and for sharing it is as far away as another design.
 type model struct {
 	files     map[string]string // content by path
 	places    map[string]set    // by content: the designs it has been on, "" for none
@@ -122,7 +123,7 @@ func TestSharingAtRandom(t *testing.T) {
 		// designs is the IDs of all designs, and which are public, as the owner sees them.
 		designs := func() (ids map[string]string, public set) {
 			ids, public = map[string]string{}, set{}
-			p, err := l.Search(ctx, Viewer{l.ann}, Query{})
+			p, err := l.Search(ctx, Viewer{Account: l.ann}, Query{})
 			require.NoError(t, err)
 			for _, c := range p.Designs {
 				ids[c.Folder+"/"+c.Name] = c.ID
@@ -135,7 +136,7 @@ func TestSharingAtRandom(t *testing.T) {
 		// bob is the content that Bob is served, by path.
 		bob := func() map[string]string {
 			out := map[string]string{}
-			p, err := l.Search(ctx, Viewer{l.bob}, Query{})
+			p, err := l.Search(ctx, Viewer{Account: l.bob}, Query{})
 			require.NoError(t, err)
 			require.Len(t, p.Designs, p.Total)
 			for _, c := range p.Designs {
@@ -273,6 +274,11 @@ func TestSharingAtRandom(t *testing.T) {
 			for p := range m.files {
 				if strings.HasSuffix(p, ".FCStd") && before[p] == "" {
 					secretive[designOf(p)] = true
+					for d := range public { // a version in another folder is one of the design that others don't see
+						if path.Base(d) == path.Base(designOf(p)) {
+							secretive[d] = true
+						}
+					}
 				}
 			}
 			for p, d := range made {
@@ -332,7 +338,7 @@ func TestSharingAtRandom(t *testing.T) {
 
 // ids is the designs that Ann sees.
 func ids(l *lib) []string {
-	p, err := l.Search(ctx, Viewer{l.ann}, Query{})
+	p, err := l.Search(ctx, Viewer{Account: l.ann}, Query{})
 	require.NoError(l.t, err)
 	var out []string
 	for _, c := range p.Designs {

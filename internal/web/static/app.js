@@ -72,7 +72,7 @@ function tell(message, error = false, ...more) { // message can be a list of tex
   const note = $('note'), open = [...document.querySelectorAll('dialog[open]')].pop();
   (open || document.body).append(note);
   note.hidden = false;
-  note.replaceChildren(el('span', {className: 'f'}, ...[message].flat()), ...more, button('OK', () => { note.hidden = true; }));
+  note.replaceChildren(el('span', {className: 'f'}, ...[message].flat()), ...more.filter(Boolean), button('OK', () => { note.hidden = true; }));
   clearTimeout(noteTimer);
   if (!error) noteTimer = setTimeout(() => { note.hidden = true; }, 6000);
 }
@@ -133,7 +133,7 @@ async function whoami() {
 function view() {
   const p = new URLSearchParams(location.search);
   return {q: p.get('q') || '', tags: p.getAll('tag'), folder: p.get('folder') || '', scope: p.get('scope') === 'shared' ? 'shared' : 'mine',
-    sort: p.get('sort') === 'name' ? 'name' : 'recent', design: p.get('design') || ''};
+    sort: p.get('sort') === 'name' ? 'name' : 'recent', design: p.get('design') || '', deleted: p.get('deleted') === '1', groups: p.get('view') === 'groups'};
 }
 
 function filterOf(v) {
@@ -143,6 +143,7 @@ function filterOf(v) {
   if (v.folder) p.set('folder', v.folder);
   if (v.scope !== 'mine') p.set('scope', v.scope);
   if (v.sort !== 'recent') p.set('sort', v.sort);
+  if (v.deleted) p.set('deleted', '1');
   return p;
 }
 
@@ -154,6 +155,7 @@ function go(change, state = {}, replace = false) {
   if (leaving) { leaving.push(() => go(change, state, replace)); return; }
   if (typing) typed(); // so that going back leads to it
   const v = {...view(), q: $('q').value.trim(), ...change}, p = filterOf(v);
+  if (v.groups) p.set('view', 'groups');
   if (v.design) p.set('design', v.design);
   const address = '/' + (p.size ? '?' + p : '');
   if (address === location.pathname + location.search) return;
@@ -166,11 +168,14 @@ function route() {
   const v = view();
   if ($('q').value.trim() !== v.q) $('q').value = v.q;
   $('sort').value = v.sort;
+  $('deleted').checked = v.deleted;
   if (!me) return;
   drawIndex();
+  drawGroups();
   if (list.filter !== filterOf(v).toString()) doing(load)();
-  if (index.scope !== v.scope) doing(loadIndex)();
+  if (index.scope !== v.scope || index.deleted !== v.deleted) doing(loadIndex)();
   if (v.design !== shown?.id) v.design ? doing(openDesign)(v.design) : $('design').close();
+  else if (shown?.d) drawDesign(); // what is deleted may be shown now, or no longer
 }
 addEventListener('popstate', () => {
   const then = leaving || [];
@@ -287,8 +292,11 @@ function watchEnd() {
 
 function drawCards() {
   const {designs, total} = list, v = view(), filtered = v.q || v.tags.length || v.folder;
-  $('count').textContent = plural(total, 'design');
+  if (!v.groups) $('count').textContent = plural(total, 'design');
+  for (const d of designs) known.set(d.id, d);
   keep($('cards'), designs, card);
+  drawHeading();
+  drawSelection();
   watchEnd();
   if (total) $('none').replaceChildren();
   else if (filtered) $('none').replaceChildren('No design matches.', button('Show all', () => { $('q').value = ''; go({q: '', tags: [], folder: ''}); }));
@@ -296,15 +304,286 @@ function drawCards() {
   else $('none').replaceChildren('You have no designs yet. Files that arrive in your folder show up here by themselves.');
 }
 
+// goneOn is the day a deleted file leaves the folder for good.
+const keepDeleted = 30 * 864e5;
+const goneOn = deleted => day(new Date(deleted).getTime() + keepDeleted);
+const deletedLabel = f => el('span', {className: 'del', title: 'It is still in your folder until then. Only you see it.'}, `Deleted · gone for good on ${goneOn(f.deleted)}`);
+
 function card(d) {
   const f = d.current, about = [f.version, day(d.modified), d.versions > 1 && plural(d.versions, 'version'), d.exports > 0 && plural(d.exports, 'export'), !d.mine && el('span', {}, 'by ', named(d.owner))];
-  return el('a', {className: 'c', href: '/?design=' + encodeURIComponent(d.id), onclick: e => {
+  // A click ticks a design of the person's own, and a double click opens it, as does Enter. What can't be ticked opens at once.
+  const can = d.mine && !me.read_only, open = () => go({design: d.id}, {opened: true});
+  const toggle = () => { picked.has(d.id) ? picked.delete(d.id) : picked.add(d.id); drawSelection(); };
+  const pick = can && el('input', {type: 'checkbox', className: 'pick', tabIndex: -1, ariaLabel: 'Tick ' + nameOf(d),
+    onclick: e => e.stopPropagation(), ondblclick: e => e.stopPropagation(), onchange: toggle});
+  return el('a', {className: d.deleted ? 'c gone' : 'c', title: can ? 'Click to tick, double-click to open' : '',
+    ondblclick: e => { if (can) { e.preventDefault(); open(); } },
+    onkeydown: e => {
+      if (!can || e.repeat || e.target !== e.currentTarget) return;
+      if (e.key === 'Enter') { e.preventDefault(); open(); } else if (e.key === ' ') { e.preventDefault(); toggle(); }
+    }, href: '/?design=' + encodeURIComponent(d.id), onclick: e => {
     if (e.ctrlKey || e.metaKey || e.shiftKey) return; // in another tab
     e.preventDefault();
-    go({design: d.id}, {opened: true});
-  }}, el('div', {className: 'p'}, picture(f, 'Preview of ' + nameOf(d))),
+    can ? toggle() : open();
+  }}, pick, el('div', {className: 'p'}, picture(f, 'Preview of ' + nameOf(d))),
   el('div', {className: 't'}, el('b', {}, nameOf(d)), el('span', {className: 'd'}, ...dotted(about)),
-    d.tags.length ? el('div', {}, ...d.tags.map(tagLabel)) : ''));
+    d.deleted ? el('div', {}, deletedLabel(f)) : '',
+    d.tags.length || d.folders.length ? el('div', {}, ...innermost(d.folders).map(folderLabel), ...d.tags.map(tagLabel)) : ''));
+}
+
+// A folder is a group that a design is in by where its files are. Nobody sets it, so it looks unlike a tag.
+const folderLabel = folder => el('span', {className: 'tag folder', title: 'In this folder. Move the design to change that.'}, '▸ ' + visible(folder));
+// innermost leaves out the folders that others of the list are in.
+const innermost = folders => folders.filter(f => !folders.some(g => g.startsWith(f + '/')));
+
+// ---- Ticked designs: move, delete, restore ----
+
+const picked = new Set(); // IDs of designs, from the list or from any group
+const known = new Map(); // the designs that a tile was made for, by ID, as they last came from the server
+let groupEpoch = 0; // counts what the person did to designs, so that the groups show their designs anew
+
+function drawSelection() {
+  for (const id of [...picked]) if (!known.get(id)?.mine) picked.delete(id);
+  for (const box of document.querySelectorAll('.pick')) box.checked = picked.has(box.closest('[data-id]').dataset.id);
+  const chosen = [...picked].map(id => known.get(id)), anyGone = chosen.some(d => d.deleted), anyThere = chosen.some(d => !d.deleted);
+  $('selection').hidden = !picked.size;
+  document.body.classList.toggle('picking', picked.size > 0);
+  $('sel-count').textContent = plural(picked.size, 'design') + ' ticked';
+  $('sel-move').hidden = $('sel-delete').hidden = !anyThere;
+  if ($('tagging').open) drawTagging();
+  $('sel-restore').hidden = !anyGone;
+}
+
+// The index follows a move only when the files have been still for some seconds.
+const follows = ' The list follows in a few seconds.';
+
+// each asks for the same of several things, one after the other, and gives what could not be done.
+async function each(things, ask) {
+  const failed = [];
+  for (const thing of things) {
+    try { await ask(thing); } catch (e) {
+      if (!(e instanceof Refused) || e.status === 401) throw e;
+      failed.push(e.message);
+    }
+  }
+  return failed;
+}
+
+const showDeleted = () => button('Show deleted', () => go({deleted: true}));
+
+// Deleting a file that others see takes "public" off its design, and restoring does not put it back.
+const unshared = ' What was public is not shared any more: add “public” again to share it.';
+
+async function deleteDesigns(ids) {
+  const wasPublic = ids.some(id => known.get(id)?.tags.includes('public'));
+  const failed = await each(ids, id => api('designs/' + encodeURIComponent(id), {method: 'DELETE'}));
+  picked.clear();
+  groupEpoch++;
+  await refresh();
+  if (failed.length) tell(`${plural(ids.length - failed.length, 'design')} deleted. ${failed[0]}`, true);
+  else tell(`${plural(ids.length, 'design')} deleted. The files stay in your folder for 30 days, and you can restore them until then.${wasPublic ? unshared : ''}`, false, !view().deleted && showDeleted());
+}
+
+async function restoreDesigns(ids) {
+  const failed = await each(ids, id => api('designs/' + encodeURIComponent(id) + '/restore', {method: 'POST'}));
+  picked.clear();
+  groupEpoch++;
+  await refresh();
+  failed.length ? tell(failed[0], true) : tell(`${plural(ids.length, 'design')} restored.`);
+}
+
+let moving = null; // what the dialog is to move: designs or one file
+
+function openMove(what, text) {
+  moving = what;
+  $('m-what').replaceChildren(...[text].flat());
+  $('m-folder').value = '';
+  $('move').showModal();
+  $('m-folder').focus();
+}
+
+$('m-form').onsubmit = doing(async e => {
+  e.preventDefault();
+  const folder = $('m-folder').value.trim().replace(/^\/+|\/+$/g, '') || '.', body = JSON.stringify({folder}), what = moving;
+  const post = path => api(path, {method: 'POST', body, headers: {'Content-Type': 'application/json'}});
+  $('move').close();
+  if (what.file) {
+    await post(`files/${what.file.id}/move`);
+    tell(['“', named(base(what.file.path)), '” is in ', named(folderName(folder)), ' now.' + follows]);
+    return;
+  }
+  let done = 0;
+  const left = [];
+  const failed = await each(what.designs, async id => {
+    const r = await (await post('designs/' + encodeURIComponent(id) + '/move')).json();
+    done += r.done.length;
+    left.push(...r.left);
+  });
+  picked.clear();
+  groupEpoch++;
+  drawSelection();
+  const problems = [...left.map(f => [named(f.path), ': ', f.message]), ...failed.map(m => [m])];
+  if (problems.length) tell([`${plural(done, 'file')} moved to `, named(folderName(folder)), `. ${plural(problems.length, 'file')} stayed: `, ...problems[0], problems.length > 1 ? ` (and ${problems.length - 1} more)` : ''], true);
+  else tell([`${plural(done, 'file')} moved to `, named(folderName(folder)), '.' + follows]);
+});
+
+$('sel-move').onclick = () => {
+  const ids = [...picked].filter(id => !known.get(id)?.deleted);
+  openMove({designs: ids}, `${plural(ids.length, 'design')}, with all versions, exports and notes.`);
+};
+$('sel-delete').onclick = doing(() => deleteDesigns([...picked].filter(id => !known.get(id)?.deleted)));
+$('sel-restore').onclick = doing(() => restoreDesigns([...picked].filter(id => known.get(id)?.deleted)));
+$('sel-none').onclick = () => { picked.clear(); drawSelection(); };
+
+// ---- Tags of the ticked designs ----
+
+const chosenDesigns = () => [...picked].map(id => known.get(id)).filter(Boolean);
+
+function drawTagging() {
+  const designs = chosenDesigns(), counts = new Map();
+  for (const d of designs) for (const tag of d.tags) counts.set(tag, (counts.get(tag) || 0) + 1);
+  $('g-what').textContent = plural(designs.length, 'design') + ' ticked.';
+  const tags = [...counts].sort(([a], [b]) => a.localeCompare(b));
+  $('g-has').replaceChildren(...tags.length ? tags.map(([tag, n]) => {
+    const label = tagLabel(tag);
+    label.append(n < designs.length ? ` on ${n}` : '', button('×', doing(() => tagAll('DELETE', tag)), {ariaLabel: 'Remove the tag ' + tag + ' from all', title: 'Remove from all'}));
+    return label;
+  }) : [el('span', {className: 'd'}, 'They have no tags yet.')]);
+}
+
+// tagAll adds a tag to each ticked design that lacks it, or removes it from each that has it.
+async function tagAll(method, tag) {
+  const designs = chosenDesigns().filter(d => d.tags.includes(tag) === (method === 'DELETE'));
+  const failed = await each(designs, async d => {
+    const {tags} = await (await api(`designs/${encodeURIComponent(d.id)}/tags/${encodeURIComponent(tag)}`, {method})).json();
+    d.tags = tags; // a tile in a group is made anew only below
+  });
+  groupEpoch++;
+  await refresh();
+  drawTagging();
+  if (failed.length) tell(failed[0], true);
+}
+
+$('sel-tag').onclick = () => { $('g-tag').value = ''; drawTagging(); $('tagging').showModal(); $('g-tag').focus(); };
+$('g-form').onsubmit = doing(async e => {
+  e.preventDefault();
+  const tag = $('g-tag').value.trim().replace(/^#/, '').toLowerCase();
+  if (!tag) return;
+  if (tag === 'public') { tell('Add “public” on each design by itself: there you see what others would get.', true); return; }
+  await tagAll('PUT', tag);
+  $('g-tag').value = '';
+});
+
+// ---- Groups: the tags and the folders, each with some of what is in it ----
+
+const stripSize = 6;
+
+// Each strip asks for its designs when it comes into view.
+const stripSeen = new IntersectionObserver(entries => {
+  for (const e of entries) if (e.isIntersecting) { stripSeen.unobserve(e.target); doing(fillStrip)(e.target); }
+}, {rootMargin: '300px'});
+
+async function fillStrip(strip) {
+  const {query, count} = strip.dataset, {designs} = await get(`designs?${query}&limit=${stripSize}`);
+  // The same tiles as in the list: a click ticks one, and what is ticked can be from several groups.
+  strip.replaceChildren(...designs.map(d => {
+    if (!picked.has(d.id) || !$('tagging').open) known.set(d.id, d);
+    const tile = card(known.get(d.id));
+    tile.dataset.id = d.id;
+    return tile;
+  }), count > designs.length ? button(`${count - designs.length} more`, () => strip.previousSibling.click(), {className: 'more'}) : '');
+  drawSelection();
+}
+
+function groupRow(g) {
+  const open = () => go({groups: false, tags: g.tag === undefined ? [] : [g.tag], folder: g.folder || '', q: g.q || ''});
+  const strip = el('div', {className: 'strip', data: {query: g.query, count: g.count}});
+  stripSeen.observe(strip);
+  return el('div', {className: 'g'}, button([g.name, el('i', {}, g.of ? `${g.count} of ${plural(g.of, 'design')} match` : plural(g.count, 'design'))], () => { $('q').value = g.q || ''; open(); }), strip);
+}
+
+// With words in the search box, the groups are those whose name has all of them, and those with a design that the
+// search finds. The first are shown whole, and of the others what was found.
+let groupSearch = {key: '', designs: null}, groupTurn = 0;
+
+async function searchGroups(key, query) {
+  const turn = ++groupTurn, designs = await all('designs?' + query, 'designs');
+  if (turn !== groupTurn) return;
+  groupSearch = {key, designs};
+  drawGroups();
+}
+
+function drawGroups() {
+  const v = view(), on = v.groups;
+  $('groups').hidden = !on;
+  $('cards').hidden = $('none').hidden = $('more').hidden = $('tags').hidden = on;
+  // Within one group neither is where the person is.
+  const inGroup = !on && (v.tags.length > 0 || !!v.folder);
+  for (const b of $('mode').children) b.ariaPressed = String(!inGroup && !!b.dataset.groups === on);
+  if (!on) {
+    $('groups-none').textContent = '';
+    $('count').textContent = plural(list.total, 'design');
+    return;
+  }
+  $('heading').replaceChildren();
+  const scope = 'scope=' + v.scope + (v.deleted ? '&deleted=1' : '');
+  let tags = index.tags.filter(t => t.tag).sort((a, b) => a.tag.localeCompare(b.tag))
+    .map(t => ({id: 't' + t.tag, epoch: groupEpoch, name: '#' + t.tag, tag: t.tag, count: t.count, query: `${scope}&tag=${encodeURIComponent(t.tag)}`, has: d => d.tags.includes(t.tag)}));
+  let none = index.tags.filter(t => !t.tag && t.count).map(t => ({id: 'none', epoch: groupEpoch, name: 'No tags', tag: '', count: t.count, query: `${scope}&tag=`, has: d => !d.tags.length}));
+  let folders = index.folders.map(f => ({id: 'f' + f.folder, epoch: groupEpoch, name: '▸ ' + folderName(f.folder), folder: f.folder, count: f.count, query: `${scope}&folder=${encodeURIComponent(f.folder)}`,
+    has: d => f.folder === '.' ? d.folder === '.' : d.folders.includes(f.folder)}));
+  if (v.q) {
+    const words = v.q.toLowerCase().split(/\s+/).filter(Boolean), search = `${scope}&q=${encodeURIComponent(v.q)}`;
+    if (groupSearch.key !== search) doing(searchGroups)(search, search);
+    const found = groupSearch.key === search ? groupSearch.designs : [];
+    const narrow = groups => groups.flatMap(g => {
+      if (g.id !== 'none' && words.every(w => g.name.toLowerCase().includes(w))) return [g];
+      const n = found.filter(g.has).length;
+      return n ? [{...g, of: g.count, count: n, q: v.q, query: `${g.query}&q=${encodeURIComponent(v.q)}`}] : [];
+    });
+    [tags, none, folders] = [narrow(tags), narrow(none), narrow(folders)];
+  }
+  const title = (id, text) => ({id, title: text});
+  const items = [...tags.length || none.length ? [title('h-tags', 'Tags')] : [], ...tags, ...none, ...folders.length ? [title('h-folders', 'Folders')] : [], ...folders];
+  const nothing = !tags.length && !none.length && !folders.length, waiting = v.q && groupSearch.key !== `${scope}&q=${encodeURIComponent(v.q)}`;
+  keep($('groups'), index.scope === v.scope && index.deleted === v.deleted && !nothing ? items : [], g => g.title ? el('h3', {}, g.title) : groupRow(g));
+  $('count').textContent = waiting ? '' : plural(tags.length + none.length + folders.length, 'group');
+  $('groups-none').textContent = !nothing ? '' : waiting ? 'Searching…' : v.q ? 'No group matches, and none has a design that does.' : 'There is nothing to group yet.';
+}
+// Either button leads out of a single group as well: to all designs, or to all groups.
+const home = groups => { $('q').value = ''; go({groups, tags: [], folder: '', q: ''}); };
+for (const b of $('mode').children) b.onclick = () => home(!!b.dataset.groups);
+$('home').onclick = e => {
+  if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+  e.preventDefault();
+  home(false);
+};
+
+// The heading names the group whose designs are listed, when that is one tag or one folder.
+function drawHeading() {
+  const v = view(), names = [...v.tags.map(t => t ? '#' + t : 'No tags'), ...v.folder ? ['▸ ' + folderName(v.folder)] : []];
+  if (v.groups || !names.length) { $('heading').replaceChildren(); return; }
+  $('heading').replaceChildren(button('‹ All designs', () => home(false)), button('‹ All groups', () => home(true)),
+    el('h2', {}, names.join(' + ')), el('span', {className: 'd'}, plural(list.total, 'design')));
+}
+$('sel-all').onclick = () => {
+  const shown = view().groups ? [...$('groups').querySelectorAll('.c[data-id]')].map(c => known.get(c.dataset.id)) : list.designs;
+  for (const d of shown) if (d?.mine) picked.add(d.id);
+  drawSelection();
+};
+$('deleted').onchange = () => go({deleted: $('deleted').checked});
+
+// fileActions are the buttons to move, delete or restore one file of the person's own.
+function fileActions(f, mine, small = true) {
+  if (!mine || me.read_only) return '';
+  const className = small ? 'mini' : '', act = (method, path) => doing(async () => { await api(`files/${f.id}${path}`, {method}); await refresh(); });
+  if (f.deleted) return el('span', {}, deletedLabel(f), button('Restore', act('POST', '/restore'), {className, data: {part: 'restore' + f.id}}));
+  return el('span', {}, button('Move…', () => openMove({file: f}, ['“', named(base(f.path)), '” alone. Its design stays where its newest version is.']), {className, data: {part: 'move' + f.id}}),
+    button('Delete', doing(async () => {
+      await api('files/' + f.id, {method: 'DELETE'});
+      await refresh();
+      tell(['“', named(base(f.path)), '” is deleted. It stays in your folder for 30 days, and you can restore it until then.' + (f.shared ? unshared : '')], false, !view().deleted && showDeleted());
+    }), {className, data: {part: 'delete' + f.id}}));
 }
 
 const tagLabel = tag => el('span', {className: tag === 'public' ? 'tag public' : 'tag'}, '#' + tag);
@@ -312,20 +591,22 @@ const tagLabel = tag => el('span', {className: tag === 'public' ? 'tag public' :
 // ---- Tags and folders ----
 
 const fewTags = 30;
-let index = {scope: null, tags: [], folders: []}, mineTags = [], mineFolders = [], everyTag = false;
+let index = {scope: null, deleted: false, tags: [], folders: []}, mineTags = [], mineFolders = [], everyTag = false;
 
 async function loadIndex() {
-  const {scope} = view();
-  const [tags, folders] = await Promise.all([all('tags?scope=' + scope, 'tags'), all('folders?scope=' + scope, 'folders')]);
-  if (scope !== view().scope) return;
-  index = {scope, tags, folders};
+  const {scope, deleted} = view(), ask = '?scope=' + scope + (deleted ? '&deleted=1' : '');
+  const [tags, folders] = await Promise.all([all('tags' + ask, 'tags'), all('folders' + ask, 'folders')]);
+  if (scope !== view().scope || deleted !== view().deleted) return;
+  index = {scope, deleted, tags, folders};
   if (scope === 'mine') {
     mineTags = tags.map(t => t.tag).filter(Boolean);
     mineFolders = folders.map(f => f.folder).filter(f => f !== '.');
     $('known-tags').replaceChildren(...[...new Set(['public', ...mineTags])].map(value => el('option', {value})));
     $('known-folders').replaceChildren(...mineFolders.map(value => el('option', {value})));
   }
+  groupSearch = {key: '', designs: null}; // the designs may have changed too
   drawIndex();
+  drawGroups();
 }
 
 function drawIndex() {
@@ -395,7 +676,8 @@ for (const dialog of document.querySelectorAll('dialog')) {
   };
   let began = false;
   dialog.addEventListener('pointerdown', e => { began = beside(e); });
-  dialog.addEventListener('click', e => { if (began && beside(e) && dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close(); });
+  // Not the second click of a double click: that opened the dialog, from a tile that opens at one click.
+  dialog.addEventListener('click', e => { if (began && e.detail < 2 && beside(e) && dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close(); });
   dialog.addEventListener('close', () => { if (dialog.contains($('note'))) { $('note').hidden = true; document.body.append($('note')); } });
 }
 
@@ -421,9 +703,9 @@ let shown = null; // the open design: its id, what is known of it, its viewer, a
 
 async function openDesign(id) {
   closeViewer();
-  const known = list.designs.find(d => d.id === id);
+  const tile = known.get(id);
   shown = {id, turn: 0, version: null, picked: false, d: null};
-  $('d-name').textContent = known ? nameOf(known) : '';
+  $('d-name').textContent = tile ? nameOf(tile) : '';
   $('d-about').textContent = 'Loading…';
   $('t-version').textContent = $('t-text').textContent = '';
   $('d-tag').value = '';
@@ -485,12 +767,25 @@ function openedNothing() {
 }
 
 function drawDesign() {
-  const at = shown, {d} = at, isPublic = d.tags.includes('public');
+  const at = shown, all = at.d, isPublic = all.tags.includes('public'), withDeleted = view().deleted;
+  // What is deleted is left out unless the person asks for it. A design of which everything is deleted is shown as it is.
+  const seen = files => withDeleted || all.deleted ? files || [] : (files || []).filter(f => !f.deleted);
+  const d = {...all, versions: seen(all.versions), exports: seen(all.exports), loose_exports: seen(all.loose_exports), notes: seen(all.notes), conflicts: seen(all.conflicts)};
+  const every = [all.versions, all.exports, all.loose_exports, all.notes, all.conflicts || []].flat(), hiddenNow = every.filter(f => f.deleted).length;
+  const own = d.mine && !me.read_only;
+  $('d-actions').replaceChildren(...own ? [
+    all.deleted ? '' : button('Move…', () => openMove({designs: [d.id]}, ['“', named(nameOf(d)), '”, with all versions, exports and notes.'])),
+    all.deleted ? '' : button('Delete', doing(async () => { await deleteDesigns([d.id]); })),
+    every.some(f => f.deleted) ? button(all.deleted ? 'Restore' : 'Restore all', doing(() => restoreDesigns([d.id]))) : '',
+    all.deleted ? deletedLabel(all.current) : '',
+    hiddenNow && !withDeleted && !all.deleted ? button(`Show ${plural(hiddenNow, 'deleted file')}`, () => go({deleted: true}), {className: 'mini'}) : '',
+  ] : []);
   $('three').hidden = false;
   $('d-name').textContent = nameOf(d);
   $('d-about').replaceChildren(...dotted([d.folder !== '.' && named(d.folder), plural(d.versions.length, 'version'), !d.mine && el('span', {}, 'shared by ', named(d.owner))]));
   $('d-stale').hidden = !d.stale;
 
+  $('d-folders').replaceChildren(...innermost(d.folders || []).map(folderLabel));
   keep($('d-has'), d.tags.map(id => ({id, design: d.id, mine: d.mine})), ({id: tag, mine}) => {
     const label = tagLabel(tag);
     if (mine) label.append(button('×', doing(() => changeTag(at, 'DELETE', tag)), {ariaLabel: 'Remove the tag ' + tag, title: 'Remove', data: {part: 'x'}}));
@@ -505,7 +800,7 @@ function drawDesign() {
   const of = (files, id) => files.filter(f => f.from === id);
   keep($('d-versions'), d.versions.map(file => ({id: file.id, design: d.id, file, exports: of(d.exports, file.id), notes: of(d.notes, file.id), folder: d.folder, mine: d.mine, isPublic})), versionRow);
 
-  const rest = {design: d.id, folder: d.folder, isPublic}, lists = [
+  const rest = {design: d.id, folder: d.folder, isPublic, mine: d.mine}, lists = [
     {id: 'conflicts', title: 'Conflicting copies', files: d.conflicts || [], hint: 'Syncthing made these, as two computers changed a file at the same time. Compare them with the versions above.'},
     {id: 'loose', title: 'Exports of a version that is gone', files: d.loose_exports},
     {id: 'notes', title: 'Other notes', notes: d.notes.filter(n => !d.versions.some(v => v.id === n.from))},
@@ -530,8 +825,8 @@ const where = (f, folder) => named(folderOf(f.path) === folder ? base(f.path) : 
 const hrefOf = f => '/api/v1/files/' + f.id;
 
 function fileList(files, design) {
-  return el('ul', {}, ...files.map(f => el('li', {className: 'f'}, el('a', {href: hrefOf(f), title: 'Download', data: {download: '', part: f.id}}, where(f, design.folder)),
-    el('span', {className: 'd'}, ` ${day(f.modified)} · ${size(f.size)} `), others(f, design))));
+  return el('ul', {}, ...files.map(f => el('li', {className: f.deleted ? 'f gone' : 'f'}, el('a', {href: hrefOf(f), title: 'Download', data: {download: '', part: f.id}}, where(f, design.folder)),
+    el('span', {className: 'd'}, ` ${day(f.modified)} · ${size(f.size)} `), others(f, design), fileActions(f, design.mine))));
 }
 
 const longestNote = 1e6;
@@ -544,13 +839,13 @@ function note(f, design) {
     try {
       text.textContent = f.size > longestNote ? 'This note is too long to show here.' : await (await api('files/' + f.id)).text() || '(empty)';
     } catch (e) { text.textContent = e.message; delete text.dataset.asked; }
-  }}, el('summary', {data: {part: 's' + f.id}}, 'Notes: ', where(f, design.folder)), text, link, ' ', others(f, design));
+  }}, el('summary', {data: {part: 's' + f.id}}, 'Notes: ', where(f, design.folder)), text, link, ' ', others(f, design), fileActions(f, design.mine));
 }
 
 function versionRow(v) {
   const f = v.file, {status, reason, detail} = f.conversion, label = f.version || 'Original';
   const preview = picture(f, `Preview of ${label}`), again = v.mine && (status === 'failed' || status === 'waiting' && reason);
-  return el('div', {className: 'v'},
+  return el('div', {className: f.deleted ? 'v gone' : 'v'},
     status === 'ready' ? button(preview, () => {
       shown.picked = true;
       showVersion(f);
@@ -563,15 +858,18 @@ function versionRow(v) {
       el('div', {className: 'actions'},
         el('a', {className: 'button', href: hrefOf(f), data: {download: '', part: 'get'}}, 'Download'),
         status === 'ready' ? button('Export 3MF', () => openExport(v), {data: {part: '3mf'}}) : '',
-        again ? button('Try again', doing(async () => { await api(`files/${f.id}/retry`, {method: 'POST'}); await refresh(); }), {data: {part: 'again'}}) : ''),
+        again ? button('Try again', doing(async () => { await api(`files/${f.id}/retry`, {method: 'POST'}); await refresh(); }), {data: {part: 'again'}}) : '',
+        fileActions(f, v.mine, false)),
       v.exports.length ? el('details', {open: v.exports.length < 6, data: {part: 'exports'}}, el('summary', {data: {part: 'more'}}, plural(v.exports.length, 'export')), fileList(v.exports, v)) : '',
       ...v.notes.map(n => note(n, v))));
 }
 
 // chooseVersion shows the newest version that has a 3D view, unless the person has picked one.
 function chooseVersion() {
-  const {d, version, picked} = shown, ready = d.versions.filter(v => v.conversion.status === 'ready');
-  const f = picked && d.versions.find(v => v.id === version?.id) || ready[0];
+  // Of the versions that are listed: a deleted one only if those are asked for.
+  const {d, version, picked} = shown, versions = d.versions.filter(v => view().deleted || !v.deleted);
+  const ready = versions.filter(v => v.conversion.status === 'ready');
+  const f = picked && versions.find(v => v.id === version?.id) || ready.find(v => !v.deleted) || ready[0];
   $('three').classList.toggle('none', !f);
   if (!f) {
     shown.loading?.abort();

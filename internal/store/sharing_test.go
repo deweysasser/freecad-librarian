@@ -112,7 +112,7 @@ func TestReplacedDesignIsNoLongerPublic(t *testing.T) {
 			l.tag(l.ann, id, "kitchen", "public")
 			l.replace(l.ann, c.next...)
 			assert.Contains(t, l.design(l.ann, id).Tags, "kitchen")
-			_, err := l.Design(ctx, Viewer{l.bob}, id)
+			_, err := l.Design(ctx, Viewer{Account: l.bob}, id)
 			if c.public {
 				assert.NoError(t, err)
 			} else {
@@ -124,8 +124,8 @@ func TestReplacedDesignIsNoLongerPublic(t *testing.T) {
 
 // One file takes the place of another: the path is known, and the content has its own past.
 func TestExportMovedOverAnother(t *testing.T) {
-	designs := entries("open/Jar v1.FCStd", "shut/Jar v1.FCStd", "shut/Pot v1.FCStd")
-	const open, shut, pot = "open/Jar v1.stl", "shut/Jar v1.stl", "shut/Pot v1.stl"
+	designs := entries("open/Jar v1.FCStd", "shut/Jug v1.FCStd", "shut/Pot v1.FCStd")
+	const open, shut, pot = "open/Jar v1.stl", "shut/Jug v1.stl", "shut/Pot v1.stl"
 	for name, c := range map[string]struct {
 		steps  [][]Entry
 		shared bool
@@ -185,7 +185,7 @@ func TestDesignMovedOverAPublicOne(t *testing.T) {
 			for _, step := range c.steps {
 				l.replace(l.ann, step...)
 			}
-			_, err := l.Design(ctx, Viewer{l.bob}, id)
+			_, err := l.Design(ctx, Viewer{Account: l.bob}, id)
 			if c.public {
 				assert.NoError(t, err)
 			} else {
@@ -209,7 +209,8 @@ func (l *lib) flagged(account, id string) (shared, shareable []string) {
 	return shared, shareable
 }
 
-// Publishing a design is agreeing to share the files it has, whatever their past.
+// A public design shares what is in its folder. When that gets another name it is public no more, and publishing it
+// is agreeing to share the files it has, whatever their past.
 func TestPublishAfterFolderRename(t *testing.T) {
 	l := newLib(t)
 	names := []string{"Jar v1.FCStd", "Jar v1-Lid.stl", "Jar v1.md"}
@@ -230,6 +231,7 @@ func TestPublishAfterFolderRename(t *testing.T) {
 	shared, shareable := l.flagged(l.ann, id)
 	assert.Empty(t, shared)
 	assert.Equal(t, all, shareable)
+	assert.NotContains(t, l.design(l.ann, id).Tags, Public)
 
 	l.tag(l.ann, id, "public")
 	check := func() {
@@ -364,7 +366,7 @@ func TestContentIsSharedNotPaths(t *testing.T) {
 			}
 			for range 2 { // and it stays so
 				got := files(nil)
-				if d, err := l.Design(ctx, Viewer{l.bob}, id); err == nil {
+				if d, err := l.Design(ctx, Viewer{Account: l.bob}, id); err == nil {
 					got = files{}
 					for _, f := range allFiles(d) {
 						got[f.Path] = f.SHA256
@@ -379,12 +381,13 @@ func TestContentIsSharedNotPaths(t *testing.T) {
 				l.now = l.now.Add(91 * day)
 				put(last)
 			}
-			// Publishing again shares all that is there now, but for conflicts.
+			// Publishing again shares all that is in the design's folder now, but for conflicts.
 			require.NoError(t, l.RemoveTag(ctx, l.ann, id, "public"))
 			l.tag(l.ann, id, "public")
 			mine, bobs := l.design(l.ann, id), l.design(l.bob, id)
 			mine.Conflicts = nil
-			assert.Equal(t, paths(allFiles(mine)), paths(allFiles(bobs)))
+			there := slices.DeleteFunc(paths(allFiles(mine)), func(p string) bool { return path.Dir(p) != mine.Folder })
+			assert.Equal(t, there, paths(allFiles(bobs)))
 		})
 	}
 }
@@ -401,16 +404,16 @@ func TestHiddenVersion(t *testing.T) {
 	before := l.design(l.bob, id)
 	l.replace(l.ann, v1, v2)
 	assert.Equal(t, before, l.design(l.bob, id))
-	p, err := l.Search(ctx, Viewer{l.bob}, Query{})
+	p, err := l.Search(ctx, Viewer{Account: l.bob}, Query{})
 	require.NoError(t, err)
 	assert.Equal(t, []Card{before.Card}, p.Designs)
 	assert.Empty(t, l.found(l.bob, Query{Words: []string{"v2"}}))
 	mine := l.design(l.ann, id)
 	assert.Equal(t, "JAR", mine.Name)
 	assert.Len(t, mine.Versions, 2)
-	_, err = l.File(ctx, Viewer{l.bob}, mine.Versions[0].ID)
+	_, err = l.File(ctx, Viewer{Account: l.bob}, mine.Versions[0].ID)
 	assert.Equal(t, ErrNotFound, err)
-	f, err := l.File(ctx, Viewer{l.bob}, mine.Versions[1].ID)
+	f, err := l.File(ctx, Viewer{Account: l.bob}, mine.Versions[1].ID)
 	require.NoError(t, err)
 	assert.True(t, f.Current, "as far as Bob can tell")
 
@@ -421,7 +424,7 @@ func TestHiddenVersion(t *testing.T) {
 	require.Len(t, mine.Exports, 1)
 	assert.Equal(t, mine.Versions[0].ID, mine.Exports[0].From)
 	assert.True(t, mine.Exports[0].Withheld)
-	_, err = l.File(ctx, Viewer{l.bob}, mine.Exports[0].ID)
+	_, err = l.File(ctx, Viewer{Account: l.bob}, mine.Exports[0].ID)
 	assert.Equal(t, ErrNotFound, err)
 }
 
@@ -448,7 +451,11 @@ func TestHiddenVersionHoldsExportsBack(t *testing.T) {
 			l.replace(l.ann, append(had, entry("Jar v1-Foot.stl"))...)
 			theirs := l.design(l.bob, id)
 			theirs.Versions = nil
-			assert.ElementsMatch(t, []string{"Jar v2-Lid.stl", "Jar v1.md"}, paths(allFiles(theirs)))
+			want := []string{"Jar v2-Lid.stl", "Jar v1.md"}
+			if reason == "folder" { // what was made from a version in another folder is not for others either
+				want = want[1:]
+			}
+			assert.ElementsMatch(t, want, paths(allFiles(theirs)))
 		})
 	}
 }
@@ -471,10 +478,10 @@ func TestMigrationOfGrants(t *testing.T) {
 
 func TestSameContentPublishedTwice(t *testing.T) {
 	l := newLib(t)
-	l.replace(l.ann, as("a/Jar.FCStd", "J"), as("a/Jar.stl", "L"), as("b/Jar.FCStd", "J"), as("b/Jar.stl", "L"))
-	a, b := l.find(l.ann, "a", "Jar"), l.find(l.ann, "b", "Jar")
+	l.replace(l.ann, as("a/Jar.FCStd", "J"), as("a/Jar.stl", "L"), as("b/Jug.FCStd", "J"), as("b/Jug.stl", "L"))
+	a, b := l.find(l.ann, "a", "Jar"), l.find(l.ann, "b", "Jug")
 	l.tag(l.ann, a, "public")
-	_, err := l.Design(ctx, Viewer{l.bob}, b)
+	_, err := l.Design(ctx, Viewer{Account: l.bob}, b)
 	assert.Equal(t, ErrNotFound, err)
 	l.tag(l.ann, b, "public")
 	assert.Len(t, allFiles(l.design(l.bob, a)), 2)
@@ -550,7 +557,7 @@ func TestExportCount(t *testing.T) {
 	id := l.find(l.ann, "a", "Jar")
 	l.tag(l.ann, id, "public")
 	for viewer, want := range map[string]int{l.ann: 3, l.bob: 2} {
-		page, err := l.Search(ctx, Viewer{viewer}, Query{})
+		page, err := l.Search(ctx, Viewer{Account: viewer}, Query{})
 		require.NoError(t, err)
 		require.Len(t, page.Designs, 1)
 		assert.Equal(t, want, page.Designs[0].Exports)
@@ -572,7 +579,7 @@ func TestPublishOnlyWhatWasListed(t *testing.T) {
 		t.Helper()
 		require.ErrorIs(t, l.Publish(ctx, l.ann, id, before), ErrOutOfDate)
 		assert.Empty(t, l.design(l.ann, id).Tags)
-		_, err := l.Design(ctx, Viewer{l.bob}, id)
+		_, err := l.Design(ctx, Viewer{Account: l.bob}, id)
 		assert.ErrorIs(t, err, ErrNotFound)
 	}
 	l.replace(l.ann, jar, lid) // one more
@@ -595,9 +602,9 @@ func TestPublishOnlyWhatWasListed(t *testing.T) {
 func TestUnseenVersion(t *testing.T) {
 	l := newLib(t)
 	unseen := func(p string) Entry { return Entry{Path: p, Kind: KindDesign, Unseen: true} }
-	had := entries("Jar v1.FCStd", "Jar v1-Lid.stl", "Kitchen/Jar v1.FCStd")
+	had := entries("Jar v1.FCStd", "Jar v1-Lid.stl", "Kitchen/Jug v1.FCStd")
 	l.replace(l.ann, had...)
-	id, other := l.find(l.ann, ".", "Jar"), l.find(l.ann, "Kitchen", "Jar")
+	id, other := l.find(l.ann, ".", "Jar"), l.find(l.ann, "Kitchen", "Jug")
 	l.tag(l.ann, id, Public)
 	l.tag(l.ann, other, Public)
 	had = append(had, entry("Jar v1-Rim.stl")) // shared by itself, as it is new
@@ -607,14 +614,14 @@ func TestUnseenVersion(t *testing.T) {
 	// Only that changes, and it is noticed.
 	assert.True(t, l.replace(l.ann, append(had, unseen("Jar v2.FCStd"))...))
 	assert.False(t, l.replace(l.ann, append(had, unseen("Jar v2.FCStd"))...))
-	had = append(had, entry("Jar v2-Lid.stl"), entry("Kitchen/Jar v3-Lid.stl"))
-	l.replace(l.ann, append(had, unseen("Jar v2.FCStd"), unseen("Kitchen/Jar v3.FCStd"))...)
+	had = append(had, entry("Jar v2-Lid.stl"), entry("Kitchen/Jug v3-Lid.stl"))
+	l.replace(l.ann, append(had, unseen("Jar v2.FCStd"), unseen("Kitchen/Jug v3.FCStd"))...)
 	assert.ElementsMatch(t, []string{"Jar v1.FCStd", "Jar v1-Lid.stl"}, paths(allFiles(l.design(l.bob, id))))
-	assert.ElementsMatch(t, []string{"Kitchen/Jar v1.FCStd"}, paths(allFiles(l.design(l.bob, other))))
+	assert.ElementsMatch(t, []string{"Kitchen/Jug v1.FCStd"}, paths(allFiles(l.design(l.bob, other))))
 	assert.Len(t, allFiles(l.design(l.ann, id)), 4, "its owner has all")
 
 	// When it can be read, nothing comes back by itself.
-	l.replace(l.ann, append(had, entry("Jar v2.FCStd"), entry("Kitchen/Jar v3.FCStd"))...)
+	l.replace(l.ann, append(had, entry("Jar v2.FCStd"), entry("Kitchen/Jug v3.FCStd"))...)
 	theirs := l.design(l.bob, id)
 	theirs.Versions = nil
 	assert.ElementsMatch(t, []string{"Jar v1-Lid.stl"}, paths(allFiles(theirs)))

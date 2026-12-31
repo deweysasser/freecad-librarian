@@ -49,7 +49,7 @@ func (s *Store) AddTag(ctx context.Context, account, design, tag string) error {
 func (s *Store) Publish(ctx context.Context, account, design string, listed []File) error {
 	return s.addTag(ctx, account, design, Public, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT `+fileColumns(`0`, `''`)+` FROM files f JOIN designs d ON d.id = f.design
-			WHERE d.id = ? AND `+publishable("f"), design)
+			WHERE d.id = ? AND `+publishable("f")+` AND NOT `+withdrawn("f"), design)
 		now, err := collect(rows, err, scanFile)
 		if err != nil {
 			return err
@@ -102,19 +102,21 @@ func (s *Store) RemoveTag(ctx context.Context, account, design, tag string) erro
 	})
 }
 
-// grantAll shares what a design has now, and agrees to what that links to, and nothing else.
+// grantAll shares what a design has now, and agrees to what that links to, and nothing else. What its owner has
+// deleted is not shared, nor what shows that: see withdrawn. A deleted version is then one that others don't see, so
+// what holdBack does for those holds here as well, also once the file is removed.
 func grantAll(ctx context.Context, tx *sql.Tx, design string) error {
 	if err := revoke(ctx, tx, design); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO agreed (design, path)
 		SELECT DISTINCT d.id, l.path FROM links l JOIN files f ON f.id = l.file JOIN designs d ON d.id = f.design
-		WHERE d.id = ? AND `+publishable("f"), design); err != nil {
+		WHERE d.id = ? AND `+publishable("f")+` AND NOT `+withdrawn("f"), design); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO grants (design, sha256, kind)
 		SELECT d.id, f.sha256, '' FROM files f JOIN designs d ON d.id = f.design
-		WHERE d.id = ? AND `+publishable("f")+` ON CONFLICT DO NOTHING`, design)
+		WHERE d.id = ? AND `+publishable("f")+` AND NOT `+withdrawn("f")+` ON CONFLICT DO NOTHING`, design)
 	return err
 }
 
@@ -124,8 +126,20 @@ func unpublish(ctx context.Context, tx *sql.Tx, design string) error {
 	if err := revoke(ctx, tx, design); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE design = ? AND tag = ?`, design, Public)
-	return err
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE design = ? AND tag = ?`, design, Public); err != nil {
+		return err
+	}
+	// Its folder was held while it was public, and is that of its current version again.
+	var was, is string
+	err := tx.QueryRowContext(ctx, `SELECT d.folder, coalesce((SELECT f.folder FROM files f
+		WHERE f.design = d.id AND f.kind = '`+KindDesign+`' ORDER BY f.rank LIMIT 1), d.folder) FROM designs d WHERE d.id = ?`, design).Scan(&was, &is)
+	if err != nil || was == is {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE designs SET folder = ? WHERE id = ?`, is, design); err != nil {
+		return err
+	}
+	return otherFolder(ctx, tx, design)
 }
 
 func revoke(ctx context.Context, tx *sql.Tx, design string) error {

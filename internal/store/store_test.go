@@ -72,9 +72,11 @@ func TestOddNames(t *testing.T) {
 	l := newLib(t)
 	l.replace(l.ann, entries("v2.FCStd", "a/v2.FCStd", "Cafe\u0301 v1.FCStd", "Caf\u00c9 v2.FCStd",
 		"Tür #1 & 50%.FCStd", "bad \xff v1.FCStd", "bad \xfe v1.FCStd")...)
-	assert.Len(t, l.found(l.ann, Query{}), 6)
+	assert.Len(t, l.found(l.ann, Query{}), 5, "files with no name but a version are one design too")
 	assert.Len(t, l.design(l.ann, l.find(l.ann, ".", "Caf\u00c9")).Versions, 2)
-	assert.Equal(t, "v2", l.design(l.ann, l.find(l.ann, "a", "")).Versions[0].Version)
+	nameless := l.design(l.ann, l.find(l.ann, "a", ""))
+	assert.Equal(t, "v2", nameless.Versions[0].Version)
+	assert.Equal(t, []string{"a/v2.FCStd", "v2.FCStd"}, paths(nameless.Versions))
 }
 
 func TestExportsNotesAndConflicts(t *testing.T) {
@@ -109,7 +111,7 @@ func TestReplaceTheSame(t *testing.T) {
 	es[1].SHA256 = "new"
 	id := l.design(l.ann, l.find(l.ann, ".", "Jar")).Versions[0].ID
 	assert.True(t, l.replace(l.ann, es...))
-	f, err := l.File(ctx, Viewer{l.ann}, id)
+	f, err := l.File(ctx, Viewer{Account: l.ann}, id)
 	require.NoError(t, err)
 	assert.Equal(t, "new", f.SHA256, "a file keeps its ID when it is saved again")
 	assert.Equal(t, l.ann, f.Account)
@@ -214,7 +216,7 @@ func TestTags(t *testing.T) {
 		assert.Equal(t, ErrBadTag, l.AddTag(ctx, l.ann, jar, bad), "%q", bad)
 		assert.Equal(t, ErrBadTag, l.RemoveTag(ctx, l.ann, jar, bad), "%q", bad)
 	}
-	tags, err := l.Tags(ctx, Viewer{l.ann}, ScopeMine)
+	tags, err := l.Tags(ctx, Viewer{Account: l.ann}, ScopeMine)
 	require.NoError(t, err)
 	assert.Equal(t, []TagCount{{Untagged, 1}, {"a_b.c:d/e-9", 1}, {"kitchen", 2}, {strings.Repeat("x", 50), 1}}, tags)
 	assert.Equal(t, []string{"Cup"}, l.found(l.ann, Query{Tags: []string{Untagged}}))
@@ -260,11 +262,11 @@ func TestSearch(t *testing.T) {
 	}
 	assert.Equal(t, []string{"Snake_case", "Snakescase"}, l.found(l.ann, Query{Folder: "sub", Sort: SortName}))
 	assert.Equal(t, []string{"Café", "Snakescase", "Snake_case", "Jar"}, l.found(l.ann, Query{}), "last saved first")
-	folders, err := l.Folders(ctx, Viewer{l.ann}, "")
+	folders, err := l.Folders(ctx, Viewer{Account: l.ann}, "")
 	require.NoError(t, err)
 	assert.Equal(t, []FolderCount{{".", 2}, {"sub", 2}}, folders)
 
-	p, err := l.Search(ctx, Viewer{l.ann}, Query{Words: []string{"jar"}})
+	p, err := l.Search(ctx, Viewer{Account: l.ann}, Query{Words: []string{"jar"}})
 	require.NoError(t, err)
 	c := p.Designs[0]
 	assert.Equal(t, "Ann", c.Owner)
@@ -275,10 +277,10 @@ func TestSearch(t *testing.T) {
 	for _, q := range []Query{{Scope: "all"}, {Sort: "size"}, {Cursor: "!"}, {Cursor: "e30"},
 		{Words: []string{strings.Repeat("x", 101)}}, {Tags: []string{"publ\u0130c"}},
 		{Words: make([]string, maxTerms+1)}, {Tags: make([]string, maxTerms+1)}} {
-		_, err := l.Search(ctx, Viewer{l.ann}, q)
+		_, err := l.Search(ctx, Viewer{Account: l.ann}, q)
 		assert.Equal(t, ErrBadQuery, err)
 	}
-	_, err = l.Tags(ctx, Viewer{l.ann}, "all")
+	_, err = l.Tags(ctx, Viewer{Account: l.ann}, "all")
 	assert.Equal(t, ErrBadQuery, err)
 }
 
@@ -298,7 +300,7 @@ func TestCursor(t *testing.T) {
 		for i := range 11 {
 			e := entry(fmt.Sprintf("Jar%c.FCStd", 'a'+i))
 			if i > 5 {
-				e = entry(fmt.Sprintf("%d/Pot \xff.FCStd", i)) // one name, one time
+				e = entry(fmt.Sprintf("%d/Pot%d \xff.FCStd", i, i)) // one time, and names that sort alike but for a digit
 			}
 			es = append(es, e)
 		}
@@ -306,7 +308,7 @@ func TestCursor(t *testing.T) {
 		seen, q := map[string]int{}, Query{Sort: sort, Limit: 2}
 		for n := 0; ; n++ {
 			require.Less(t, n, 10)
-			p, err := l.Search(ctx, Viewer{l.ann}, q)
+			p, err := l.Search(ctx, Viewer{Account: l.ann}, q)
 			require.NoError(t, err)
 			for _, c := range p.Designs {
 				seen[c.Folder+c.Name]++
@@ -314,7 +316,7 @@ func TestCursor(t *testing.T) {
 			if q.Cursor = p.Next; q.Cursor == "" {
 				break
 			}
-			_, err = l.Search(ctx, Viewer{l.ann}, Query{Sort: map[string]string{SortRecent: SortName, SortName: SortRecent}[sort], Cursor: q.Cursor})
+			_, err = l.Search(ctx, Viewer{Account: l.ann}, Query{Sort: map[string]string{SortRecent: SortName, SortName: SortRecent}[sort], Cursor: q.Cursor})
 			assert.Equal(t, ErrBadQuery, err, "a cursor from the other order")
 			extra := entry(fmt.Sprintf("Extra%d.FCStd", n))
 			extra.ModTime = noon.Add(time.Hour)

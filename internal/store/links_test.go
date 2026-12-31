@@ -99,7 +99,7 @@ func TestMigrationAddsLinks(t *testing.T) {
 	require.NoError(t, err)
 	defer s.Close()
 	sees := func() bool {
-		_, err := s.File(ctx, Viewer{b.ID}, "f")
+		_, err := s.File(ctx, Viewer{Account: b.ID}, "f")
 		return err == nil
 	}
 	assert.False(t, sees())
@@ -185,7 +185,7 @@ func TestAgreedLinksAtRandom(t *testing.T) {
 					want = want && agreed[x]
 					assert.Equal(t, public && !agreed[x], slices.Contains(f.Unagreed, x), "seed %d, step %d", seed, step)
 				}
-				_, err := l.File(ctx, Viewer{l.bob}, f.ID)
+				_, err := l.File(ctx, Viewer{Account: l.bob}, f.ID)
 				require.Equal(t, want, err == nil, "seed %d, step %d: %s", seed, step, f.Path)
 				require.Equal(t, want, *f.Shared)
 				if any = any || want; want {
@@ -194,7 +194,7 @@ func TestAgreedLinksAtRandom(t *testing.T) {
 					hidden++
 				}
 			}
-			_, err := l.Design(ctx, Viewer{l.bob}, id)
+			_, err := l.Design(ctx, Viewer{Account: l.bob}, id)
 			require.Equal(t, any, err == nil)
 			require.Equal(t, any, len(l.found(l.bob, Query{})) == 1)
 		}

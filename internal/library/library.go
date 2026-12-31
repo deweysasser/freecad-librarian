@@ -96,9 +96,10 @@ func (l *Library) Run(ctx context.Context) error {
 	running.Go(func() {
 		for ctx.Err() == nil {
 			l.cleanReplaced(time.Now())
+			l.purge(ctx, time.Now())
 			select {
 			case <-ctx.Done():
-			case <-time.After(24 * time.Hour):
+			case <-time.After(time.Hour):
 			}
 		}
 	})
